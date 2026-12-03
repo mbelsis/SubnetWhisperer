@@ -575,6 +575,32 @@ Differences from the proposal above:
   downloadable from the new **Agent Setup** page and served by the MCP server
   as the resource `skill://subnet-whisperer/SKILL.md`.
 - **Compose guard** (section 7.1).
+- **Security audit** starter actions (14, read-only, 38 starter actions in
+  total): users, password policy, auditd, logging and forwarding, insecure
+  services, SSH, firewall, updates, SUID files, SELinux/AppArmor, kernel
+  settings, failed logins, cron. They work within the default policy
+  (`getent shadow` printing names only, `sshd -T`, `iptables-save`), and the
+  skill has a matching playbook.
+- The policy also checks `$(...)` and backticks inside double quotes, found by
+  scanning the raw command, since the tokenizer drops quote types.
+- Command templates may be up to 4000 characters. Longer ones are refused
+  instead of silently cut.
+- **Incident investigation** (17 read-only `ir_*` starter actions, 55 in total).
+  They print `REC<TAB>kind<TAB>key=value` records next to the human lines.
+  The new MCP tool `analyze_batches` correlates the records of the agent's own
+  batches (`ir_analysis.py`, pure Python): logins of one user or source across
+  many hosts in a time window (the Subnet Whisperer login account is labelled
+  `info`), password sprays and brute forces that worked, account changes on
+  several hosts, hash outliers per package version, modified package files,
+  items found on few hosts, and suspicious flags. It returns the distinct hashes
+  for the agent to look up online itself; servers never call out. Containment
+  is left to people.
+- **Policy exemptions** per read action (`Action.policy_exempt_paths`): explicit
+  protected paths the action may use (for example `/root/.ssh/`), shown with a
+  badge and in `list_actions`; ignored for write actions; over-broad entries
+  refused.
+- The investigation scripts drop sudo's log lines of their own commands before
+  searching the logs, since sudo logs the whole script text.
 
 ### Phase 3: optional extras
 

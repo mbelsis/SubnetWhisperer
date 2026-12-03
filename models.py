@@ -448,12 +448,21 @@ class Action(db.Model):
     timeout_seconds = db.Column(db.Integer, default=30, nullable=False)
     max_output_bytes = db.Column(db.Integer)  # optional, below AGENT_MAX_OUTPUT_BYTES
     enabled = db.Column(db.Boolean, default=False, nullable=False)
+    # JSON list of deny-policy path rules this (read) action may still use, e.g. /root/.ssh/
+    policy_exempt_paths = db.Column(db.Text)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     def parameter_definitions(self):
         loaded = _load_json(self.parameters)
         return loaded if isinstance(loaded, list) else []
+
+    def exempt_paths(self):
+        """Policy exemptions; they only ever apply to read actions."""
+        loaded = _load_json(self.policy_exempt_paths)
+        if self.risk != 'read' or not isinstance(loaded, list):
+            return []
+        return [p for p in loaded if isinstance(p, str)]
 
 
 class AgentToken(db.Model):

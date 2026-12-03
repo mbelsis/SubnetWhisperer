@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import shlex
 import threading
@@ -23,13 +24,14 @@ from datetime import datetime, timedelta
 
 import audit
 import compose_guard
+import ir_analysis
 import ssh_utils
 from agent_actions import (ArgumentError, DEFAULT_POLICY, MAX_TEXT_BYTES, PHASE1_STARTER_NAMES,
                            STARTER_ACTIONS, check_command_policy, check_path_rules, path_denied,
                            render_command, stdin_parameter, validate_arguments, wrap_sudo)
 from app import app as flask_app, db
-from models import (Action, ActionRun, AgentGrant, AgentToken, AuditEvent, Host, HostGroup,
-                    PolicyRule, get_setting, set_setting)
+from models import (Action, ActionRun, AgentGrant, AgentToken, AuditEvent, CredentialSet, Host,
+                    HostGroup, PolicyRule, get_setting, set_setting)
 from security_utils import mask_command_output, mask_sensitive_data, redact_literal, sanitize_command
 from subnet_utils import disallowed_targets, ip_in_networks, parse_network_list
 
@@ -322,6 +324,7 @@ def action_summary(action):
         'parameters': action.parameter_definitions(),
         'risk': action.risk,
         'runs_as_root': bool(action.use_sudo),
+        'policy_exemptions': action.exempt_paths(),
         'timeout_seconds': action.timeout_seconds,
     }
 
@@ -383,6 +386,45 @@ def tool_list_runs(agent, source_ip, status=None, limit=20, batch_id=None):
     return {'runs': [r.to_dict(include_output=False) for r in runs]}
 
 
+def tool_analyze_batches(agent, source_ip, batch_ids, window_minutes=20, min_hosts=3):
+    """Correlate the investigation records of the agent's own batches across hosts."""
+    tool = 'analyze_batches'
+    check_call_allowed(agent, source_ip, tool)
+    if isinstance(batch_ids, str):
+        batch_ids = [batch_ids]
+    if not isinstance(batch_ids, list) or not batch_ids or len(batch_ids) > 50 or \
+            not all(isinstance(b, str) and re.fullmatch(r'[0-9a-f]{16}', b) for b in batch_ids):
+        deny(agent, source_ip, 'batch_ids must be a list of 1 to 50 batch ids from run_action_on_hosts', tool)
+    try:
+        window_minutes = max(1, min(int(window_minutes or 20), 7 * 24 * 60))
+        min_hosts = max(2, min(int(min_hosts or 3), 1000))
+    except (TypeError, ValueError):
+        deny(agent, source_ip, 'window_minutes and min_hosts must be numbers', tool)
+    runs = (ActionRun.query.filter(ActionRun.agent_token_id == agent.id, ActionRun.batch_id.in_(batch_ids))
+            .order_by(ActionRun.id).all())
+    if not runs:
+        deny(agent, source_ip, 'no runs of yours with these batch ids', tool)
+    host_ids = {r.host_id for r in runs if r.host_id}
+    own_users = {}
+    if host_ids:
+        for name, username in (db.session.query(Host.name, CredentialSet.username)
+                               .join(CredentialSet, Host.credential_set_id == CredentialSet.id)
+                               .filter(Host.id.in_(host_ids))):
+            own_users[name] = username
+    result = ir_analysis.analyze(
+        [{'host': r.host_name, 'action': r.action_name, 'stdout': r.stdout or ''} for r in runs],
+        window_minutes=window_minutes, min_hosts=min_hosts, own_users=own_users)
+    result['runs'] = len(runs)
+    result['runs_truncated'] = sorted({r.host_name for r in runs if r.truncated})
+    result['runs_not_succeeded'] = sorted({f"{r.host_name}:{r.action_name}:{r.status}" for r in runs
+                                           if r.status != 'succeeded'})
+    result['note'] = ('Findings are computed from output of the servers, which a compromised server can '
+                      'falsify; they are leads for a person to judge, not verdicts. ' + UNTRUSTED_OUTPUT_NOTE)
+    agent_logger.info("agent=%s ip=%s event=analyze batches=%s findings=%s", _q(agent.name), source_ip or '-',
+                      ','.join(batch_ids), json.dumps(result['summary'], sort_keys=True))
+    return result
+
+
 AgentRef = namedtuple('AgentRef', 'id name actor')
 
 
@@ -403,6 +445,7 @@ def _prepare(agent, source_ip, tool, action, arguments, host_name=None):
         'timeout': action.timeout_seconds or 30,
         'max_output': min(action.max_output_bytes or AGENT_MAX_OUTPUT_BYTES, AGENT_MAX_OUTPUT_BYTES),
         'definitions': definitions, 'values': values, 'command': command,
+        'exempt': action.exempt_paths(),
         'text': values.get(text_def['name']) if text_def else None,
         'text_check': text_def.get('check') if text_def else None,
         'public_values': public_values(definitions, values),
@@ -427,13 +470,13 @@ def host_refusal(host, plan, rules):
     except ValueError:
         return 'host address is invalid'
     commands, paths = policy_for(rules, host.id, {g.id for g in host.groups})
-    reason = check_command_policy(plan['command'], commands, paths)
+    reason = check_command_policy(plan['command'], commands, paths, plan['exempt'])
     if reason:
         return reason
     for d in plan['definitions']:
         if d['type'] == 'path':
             pattern = path_denied(plan['values'][d['name']], paths)
-            if pattern:
+            if pattern and not path_denied(plan['values'][d['name']], plan['exempt']):
                 return f"path {plan['values'][d['name']]} is denied by policy ({pattern})"
     return None
 
@@ -632,7 +675,7 @@ def run_on_host(agent, source_ip, host, plan, rules, batch_id=None, audit_each=T
                 except ArgumentError as e:
                     raise _Refused(f"{value} resolves to {real}, which {e}") from None
                 pattern = path_denied(real, paths)
-                if pattern:
+                if pattern and not path_denied(real, plan['exempt']):
                     raise _Refused(f"{value} resolves to {real}, which is denied by policy ({pattern})")
             resolved[d['name']] = real or value
 
@@ -729,6 +772,7 @@ def seed_starter_actions():
             category=spec.get('category'), command_template=spec['command_template'],
             parameters=json.dumps(spec.get('parameters', []), indent=2),
             use_sudo=spec.get('use_sudo', False), risk=spec.get('risk', 'read'),
+            policy_exempt_paths=json.dumps(spec['policy_exempt_paths']) if spec.get('policy_exempt_paths') else None,
             timeout_seconds=spec.get('timeout_seconds', 30), enabled=False))
         created += 1
     db.session.commit()

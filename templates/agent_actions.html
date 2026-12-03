@@ -18,7 +18,8 @@
         <td><code class="small">{{ a.command_template }}</code></td>
         <td>{% for p in a.parameter_definitions() %}<span class="badge bg-secondary me-1">{{ p.name }}: {{ p.type }}</span>{% endfor %}</td>
         <td>{% if a.risk == 'write' %}<span class="badge bg-danger">write</span>{% else %}<span class="badge bg-info text-dark">read</span>{% endif %}
-            {% if a.use_sudo %}<span class="badge bg-warning text-dark">sudo</span>{% endif %}</td>
+            {% if a.use_sudo %}<span class="badge bg-warning text-dark">sudo</span>{% endif %}
+            {% if a.exempt_paths() %}<span class="badge bg-primary" title="May read paths the deny policy protects: {{ a.exempt_paths()|join(', ') }}">policy exempt</span>{% endif %}</td>
         <td>{% if a.enabled %}<span class="badge bg-success">enabled</span>{% else %}<span class="badge bg-secondary">disabled</span>{% endif %}</td>
         <td class="text-end text-nowrap">
             <a class="btn btn-sm btn-outline-primary" href="{{ url_for('agent_action_edit', action_id=a.id) }}">Edit</a>

@@ -23,6 +23,8 @@ from security_utils import _split_simple_commands, _strip_prefixes, _tokenize, s
 
 PARAM_TYPES = ('enum', 'int', 'path', 'pattern', 'text')
 RISKS = ('read', 'write')
+# Longest command template an admin can save (the security_audit starter is about 3300)
+MAX_TEMPLATE_LENGTH = 4000
 MAX_TEXT_BYTES = 1024 * 1024
 NAME_RE = re.compile(r'^[a-z][a-z0-9_]{0,31}$')
 ACTION_NAME_RE = re.compile(r'^[a-z][a-z0-9_]{1,63}$')
@@ -397,6 +399,9 @@ def validate_action(name, template, definitions):
     errors = []
     if not isinstance(name, str) or not ACTION_NAME_RE.match(name):
         errors.append('Name must be 2-64 lowercase letters, digits or _, starting with a letter.')
+    if len(template or '') > MAX_TEMPLATE_LENGTH:
+        return errors + [f'The command template is {len(template)} characters; the limit is '
+                         f'{MAX_TEMPLATE_LENGTH}.'], [], None
     param_errors = validate_parameter_definitions(definitions)
     errors.extend(param_errors)
     segments, template_errors = parse_template(template)
@@ -440,10 +445,75 @@ def command_programs(command):
     return [argv[0] for argv in command_argvs(command)]
 
 
+def _matching_paren(text, start):
+    """Index of the ')' closing the '(' at text[start - 1], skipping quoted text; len(text) if none."""
+    depth, i, quote = 1, start, None
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == '\\' and quote == '"':
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c == '\\':
+            i += 1
+        elif c in '\'"':
+            quote = c
+        elif c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return len(text)
+
+
+def command_substitutions(command):
+    """Bodies of $(...) and `...` that the shell runs, also inside double quotes.
+
+    The tokenizer drops quote types, so "$(cmd)" (runs) and '$(cmd)' (literal) look
+    the same after it; this scans the raw text instead. Unbalanced text counts to the
+    end, so a mistake makes the check stricter, not weaker.
+    """
+    bodies, i, in_double = [], 0, False
+    while i < len(command):
+        c = command[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c == "'" and not in_double:
+            end = command.find("'", i + 1)
+            i = len(command) if end < 0 else end + 1
+            continue
+        if c == '"':
+            in_double = not in_double
+        elif command.startswith('$((', i):
+            end = _matching_paren(command, i + 3)
+            i = _matching_paren(command, end + 1) + 1 if end < len(command) else end
+            continue
+        elif command.startswith('$(', i):
+            end = _matching_paren(command, i + 2)
+            bodies.append(command[i + 2:end])
+            i = end + 1
+            continue
+        elif c == '`':
+            end = command.find('`', i + 1)
+            end = len(command) if end < 0 else end
+            bodies.append(command[i + 1:end])
+            i = end + 1
+            continue
+        i += 1
+    return bodies
+
+
 def command_argvs(command, _depth=0):
     """Every simple command as argv, with the program name stripped of its folder (best effort)."""
     tokens, _ = _tokenize(command.replace('\n', ' ; '))
     programs = []
+    if _depth < 4:
+        for body in command_substitutions(command):
+            programs.extend(command_argvs(body, _depth + 1))
     for argv in _split_simple_commands(tokens):
         argv = [t for t in argv if t != '$']
         while argv and argv[0] in _SHELL_KEYWORDS:
@@ -459,10 +529,13 @@ def command_argvs(command, _depth=0):
     return programs
 
 
-def command_paths(command):
-    """Absolute paths written literally in a command line (also in --opt=/path)."""
+def command_paths(command, _depth=0):
+    """Absolute paths written literally in a command line (also in --opt=/path and in $(...))."""
     tokens, _ = _tokenize(command.replace('\n', ' ; '))
     paths = []
+    if _depth < 4:
+        for body in command_substitutions(command):
+            paths.extend(command_paths(body, _depth + 1))
     for tok in tokens:
         for part in (tok, tok.split('=', 1)[1] if '=' in tok else ''):
             if part.startswith('/') and not part.startswith('//'):
@@ -520,17 +593,45 @@ def validate_policy_value(kind, value):
     return None
 
 
-def check_command_policy(command, denied_programs, denied_paths):
-    """Reason the command is refused by the deny policy, or None."""
+def check_command_policy(command, denied_programs, denied_paths, exempt_paths=()):
+    """Reason the command is refused by the deny policy, or None.
+
+    exempt_paths: path patterns the action is explicitly allowed to use (read actions
+    only, set by an admin); a written path matching one of them is not checked.
+    """
     for argv in command_argvs(command):
         pattern = program_denied(argv, denied_programs)
         if pattern:
             return f"command '{pattern}' is denied by policy"
     for path in command_paths(command):
         pattern = path_denied(path, denied_paths)
-        if pattern:
+        if pattern and not path_denied(path, exempt_paths):
             return f"path {path} is denied by policy ({pattern})"
     return None
+
+
+MAX_EXEMPTIONS = 30
+
+
+def validate_exemptions(paths, risk):
+    """Errors for an action's policy exemptions (a list of path patterns)."""
+    if not paths:
+        return []
+    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        return ['Policy exemptions must be a list of paths.']
+    errors = []
+    if risk != 'read':
+        errors.append('Only read actions can have policy exemptions.')
+    if len(paths) > MAX_EXEMPTIONS:
+        errors.append(f'At most {MAX_EXEMPTIONS} policy exemptions.')
+    for path in paths:
+        if path in ('/', '/*', '*', '/**') or path.startswith('*'):
+            errors.append(f'Exemption {path}: too broad; name the files or folders the action reads.')
+            continue
+        error = validate_policy_value('path', path)
+        if error:
+            errors.append(f'Exemption {path}: {error}')
+    return errors
 
 
 def render_command(template, values):
@@ -687,6 +788,376 @@ STARTER_ACTIONS = [
          description='Create or update the containers of a compose project (docker compose up -d), '
                      'then show their status.'),
 ]
+
+
+# ---------------------------------------------------------------------------
+# Security audit starter actions (read-only, run as root)
+#
+# Each script is one line (newlines are refused in commands) built from the
+# fragments below. Lines of output start with OK, WARN, FAIL or INFO so that
+# people and agents can scan them; "== title" lines start a section.
+# Templates use {{ }} for literal braces (awk programs, ${var%%x}).
+# Commands and paths the default deny policy forbids are avoided on purpose:
+# /etc/shadow is read through `getent shadow` and only user names are printed,
+# never hashes; sshd settings come from `sshd -T` instead of /etc/ssh/;
+# firewall rules come from iptables-save instead of iptables/nft/ufw.
+# ---------------------------------------------------------------------------
+
+def _script(*parts):
+    return ' '.join(p.strip() for p in parts)
+
+
+_LOGIN_SHELL_AWK = "awk -F: '$7 !~ /(nologin|false|sync|shutdown|halt)$/ {{print $1}}'"
+
+_SEC_USERS = _script(
+    'echo "== accounts with a login shell (user uid home shell)";',
+    "getent passwd | awk -F: '$7 !~ /(nologin|false|sync|shutdown|halt)$/ {{print $1, $3, $6, $7}}';",
+    'echo "== UID 0 accounts";',
+    "getent passwd | awk -F: '$3 == 0 && $1 != \"root\" {{print \"FAIL UID 0 account:\", $1; n++}} "
+    "END {{if (!n) print \"OK only root has UID 0\"}}';",
+    'echo "== admin groups";',
+    'for g in sudo wheel admin; do getent group "$g"; done;',
+    'echo "== passwords (user names only, never hashes)";',
+    's=$(getent shadow 2>/dev/null);',
+    'if [ -z "$s" ]; then echo "INFO password status not available (getent shadow not supported)";',
+    "else printf '%s\\n' \"$s\" | awk -F: '$2 == \"\" {{print \"FAIL empty password for user\", $1; f++}} "
+    "$2 ~ /^[!*]/ {{l++}} END {{if (!f) print \"OK no account with an empty password\"; "
+    "print \"INFO accounts locked or without password login:\", l+0}}'; fi;",
+    'echo "== last logins";',
+    'if command -v lastlog >/dev/null 2>&1; then lastlog | grep -v "Never logged in" | head -n 30;',
+    'else last -n 20 2>/dev/null || echo "INFO no login records"; fi',
+)
+
+_SEC_PASSWORD_POLICY = _script(
+    'echo "== login.defs";',
+    "grep -E '^[[:space:]]*(PASS_MAX_DAYS|PASS_MIN_DAYS|PASS_MIN_LEN|PASS_WARN_AGE|ENCRYPT_METHOD|UMASK)[[:space:]]' "
+    '/etc/login.defs 2>/dev/null || echo "INFO /etc/login.defs not found";',
+    "m=$(awk '$1 == \"PASS_MAX_DAYS\" {{print $2}}' /etc/login.defs 2>/dev/null);",
+    'if [ -z "$m" ] || [ "$m" -gt 365 ] 2>/dev/null; then echo "WARN passwords do not expire within a year (PASS_MAX_DAYS ${{m:-unset}})";',
+    'else echo "OK PASS_MAX_DAYS $m"; fi;',
+    'echo "== password quality";',
+    "q=$(grep -hvE '^[[:space:]]*(#|$)' /etc/security/pwquality.conf /etc/security/pwquality.conf.d/*.conf 2>/dev/null);",
+    'if [ -n "$q" ]; then echo "$q"; else echo "WARN no pwquality settings"; fi;',
+    'echo "== PAM modules for quality, history and lockout";',
+    "p=$(grep -hE '^[^#]*pam_(faillock|tally2|pwquality|cracklib|pwhistory|passwdqc)' /etc/pam.d/* 2>/dev/null | sort -u);",
+    'if [ -n "$p" ]; then echo "$p"; else echo "WARN no lockout or password quality module in PAM"; fi;',
+    "if ! printf '%s' \"$p\" | grep -qE 'pam_(faillock|tally2)'; then echo \"WARN no lockout after failed logins (pam_faillock)\"; fi;",
+    'echo "== password expiry per login user";',
+    'if command -v chage >/dev/null 2>&1; then',
+    'for u in $(getent passwd | ' + _LOGIN_SHELL_AWK + '); do',
+    "printf '%s: ' \"$u\"; chage -l \"$u\" 2>/dev/null | grep -E 'Password expires|Maximum number' | tr -s ' \\t' ' ' | tr '\\n' ';'; echo; done;",
+    'else echo "INFO chage not available"; fi',
+)
+
+_SEC_AUDITD = _script(
+    'if ! command -v auditctl >/dev/null 2>&1; then echo "FAIL auditd is not installed (auditctl not found)"; exit 0; fi;',
+    'echo "== service";',
+    'systemctl is-active auditd 2>/dev/null || rc-service auditd status 2>/dev/null || echo "INFO service state unknown";',
+    'echo "== status";',
+    'auditctl -s 2>&1;',
+    "if auditctl -s 2>/dev/null | grep -qE '^enabled 0'; then echo \"FAIL auditing is disabled (enabled 0)\"; fi;",
+    'r=$(auditctl -l 2>/dev/null | grep -v "^No rules");',
+    "n=$(printf '%s\\n' \"$r\" | grep -c .);",
+    'if [ "$n" -eq 0 ]; then echo "FAIL no audit rules loaded"; else echo "OK $n audit rules loaded"; fi;',
+    'echo "== recommended rules";',
+    'for k in passwd group shadow gshadow sudoers; do',
+    "if printf '%s\\n' \"$r\" | grep -q -- \"/etc/$k\"; then echo \"OK rule for /etc/$k\"; else echo \"WARN no rule for /etc/$k\"; fi; done;",
+    "printf '%s\\n' \"$r\" | grep -qE 'adjtimex|settimeofday|clock_settime' && echo 'OK time changes audited' || echo 'WARN time changes not audited';",
+    "printf '%s\\n' \"$r\" | grep -qE 'lastlog|faillog|faillock|wtmp' && echo 'OK logins audited' || echo 'WARN logins not audited';",
+    "printf '%s\\n' \"$r\" | grep -qE 'execve' && echo 'INFO program executions are audited' || echo 'INFO program executions are not audited';",
+    'echo "== rules (first 60)";',
+    "printf '%s\\n' \"$r\" | head -n 60",
+)
+
+_SEC_LOGGING = _script(
+    'echo "== log daemons";',
+    "d=$(ps -A -o comm= 2>/dev/null | grep -xE 'rsyslogd|syslog-ng|syslogd|systemd-journal|systemd-journald' | sort -u);",
+    'if [ -n "$d" ]; then echo "OK running: $(echo $d)"; else echo "FAIL no syslog or journald process running"; fi;',
+    'echo "== forwarding to a remote log server";',
+    "f=$(grep -hsE '^[^#]*(@@?[^[:space:]]|omfwd|omrelp|target=)' /etc/rsyslog.conf /etc/rsyslog.d/*.conf;",
+    "grep -hsE '^[^#]*(network|tcp|udp|syslog)[[:space:]]*\\(' /etc/syslog-ng/syslog-ng.conf /etc/syslog-ng/conf.d/*.conf;",
+    "ps -A -o args= 2>/dev/null | grep -E '[s]yslogd .*-R');",
+    'u=$(systemctl is-active systemd-journal-upload 2>/dev/null);',
+    'if [ -n "$f" ]; then echo "OK forwarding configured:"; echo "$f";',
+    'elif [ "$u" = active ]; then echo "OK systemd-journal-upload is active";',
+    'else echo "WARN logs are not forwarded to a remote server"; fi;',
+    'echo "== journald";',
+    "grep -hsE '^[^#]*(Storage|ForwardToSyslog|SystemMaxUse|MaxRetentionSec)=' /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf;",
+    'if [ -d /var/log/journal ]; then echo "INFO journal is persistent"; else echo "INFO journal is not stored on disk (/var/log/journal missing)"; fi;',
+    'echo "== rotation";',
+    'if command -v logrotate >/dev/null 2>&1 || [ -f /etc/logrotate.conf ]; then echo "OK logrotate present"; else echo "WARN logrotate not found"; fi',
+)
+
+_RISKY_PORTS = '21|23|69|111|161|162|512|513|514|2049|6000|6001'
+_SEC_INSECURE = _script(
+    'echo "== risky ports listening";',
+    'l=$(ss -tulpn 2>/dev/null || netstat -tulpn 2>/dev/null);',
+    "r=$(printf '%s\\n' \"$l\" | grep -E '[:.](" + _RISKY_PORTS + ")[[:space:]]');",
+    'if [ -n "$r" ]; then echo "WARN listening on a risky port (21 ftp, 23 telnet, 69 tftp, 111 rpcbind, 161 snmp, 512-514 r-services or syslog, 2049 nfs, 6000 X11):"; echo "$r";',
+    'else echo "OK none of the ports ' + _RISKY_PORTS.replace('|', ',') + ' is listening"; fi;',
+    'echo "== insecure services and processes";',
+    'n=0; for s in telnet.socket inetutils-telnetd vsftpd proftpd pure-ftpd tftpd-hpa tftp.socket rsh.socket rlogin.socket rexec.socket xinetd inetd rpcbind nfs-server snmpd ypserv; do',
+    'if [ "$(systemctl is-active "$s" 2>/dev/null)" = active ]; then echo "WARN service running: $s"; n=$((n+1)); fi; done;',
+    "p=$(ps -A -o comm= 2>/dev/null | grep -xE 'in.telnetd|telnetd|vsftpd|proftpd|pure-ftpd|in.tftpd|tftpd|xinetd|inetd|rpcbind|snmpd|ypserv|rshd|rlogind' | sort -u);",
+    'if [ -n "$p" ]; then for x in $p; do echo "WARN process running: $x"; done; elif [ "$n" -eq 0 ]; then echo "OK no telnet, ftp, tftp, r-services, rpcbind, snmp or NIS running"; fi;',
+    'echo "== insecure packages installed";',
+    "k='telnetd|inetutils-telnetd|telnet-server|telnet|vsftpd|proftpd|proftpd-basic|pure-ftpd|ftp|tftpd-hpa|tftp-server|rsh-server|rsh-client|rsh|xinetd|ypserv|nis';",
+    'if command -v dpkg-query >/dev/null 2>&1; then i=$(dpkg-query -W -f \'${{Package}} ${{Status}}\\n\' 2>/dev/null | awk \'/ installed$/ {{print $1}}\' | grep -xE "$k");',
+    'elif command -v rpm >/dev/null 2>&1; then i=$(rpm -qa --qf \'%{{NAME}}\\n\' 2>/dev/null | grep -xE "$k");',
+    'elif command -v apk >/dev/null 2>&1; then i=$(apk info 2>/dev/null | grep -xE "$k"); fi;',
+    'if [ -n "$i" ]; then for x in $i; do echo "WARN package installed: $x"; done; else echo "OK none of the insecure packages is installed"; fi',
+)
+
+_SEC_SSH = _script(
+    'c=$(sshd -T 2>/dev/null || /usr/sbin/sshd -T 2>/dev/null);',
+    'if [ -z "$c" ]; then echo "INFO sshd -T gave no output (sshd not installed, or its configuration has errors)"; exit 0; fi;',
+    'echo "== effective sshd settings (Match blocks not applied)";',
+    "printf '%s\\n' \"$c\" | awk '"
+    '$1 == "permitrootlogin" {{print (($2 == "no") ? "OK" : (($2 ~ /prohibit-password|without-password|forced-commands-only/) ? "WARN" : "FAIL")), "PermitRootLogin", $2}}; '
+    '$1 == "passwordauthentication" {{print (($2 == "no") ? "OK" : "WARN"), "PasswordAuthentication", $2}}; '
+    '$1 == "kbdinteractiveauthentication" {{print (($2 == "no") ? "OK" : "INFO"), "KbdInteractiveAuthentication", $2}}; '
+    '$1 == "permitemptypasswords" {{print (($2 == "no") ? "OK" : "FAIL"), "PermitEmptyPasswords", $2}}; '
+    '$1 == "pubkeyauthentication" {{print (($2 == "yes") ? "OK" : "WARN"), "PubkeyAuthentication", $2}}; '
+    '$1 == "maxauthtries" {{print (($2 + 0 <= 4) ? "OK" : "WARN"), "MaxAuthTries", $2}}; '
+    '$1 == "x11forwarding" {{print (($2 == "no") ? "OK" : "WARN"), "X11Forwarding", $2}}; '
+    '$1 == "permituserenvironment" {{print (($2 == "no") ? "OK" : "WARN"), "PermitUserEnvironment", $2}}; '
+    '$1 == "hostbasedauthentication" {{print (($2 == "no") ? "OK" : "WARN"), "HostbasedAuthentication", $2}}; '
+    '$1 == "ignorerhosts" {{print (($2 == "yes") ? "OK" : "WARN"), "IgnoreRhosts", $2}}; '
+    '$1 == "logingracetime" {{print (($2 + 0 <= 60) ? "OK" : "WARN"), "LoginGraceTime", $2}}; '
+    '$1 == "clientaliveinterval" {{print (($2 + 0 > 0) ? "OK" : "INFO"), "ClientAliveInterval", $2}}; '
+    '$1 == "ciphers" {{print (($2 ~ /cbc|arcfour|3des/) ? "WARN" : "OK"), "Ciphers", $2}}; '
+    '$1 == "macs" {{print (($2 ~ /md5|-96|hmac-sha1(,|$)|umac-64(,|$)/) ? "WARN" : "OK"), "MACs", $2}}; '
+    '$1 == "kexalgorithms" {{print (($2 ~ /group1-sha1|group14-sha1|group-exchange-sha1/) ? "WARN" : "OK"), "KexAlgorithms", $2}}; '
+    '$1 ~ /^(allowusers|allowgroups|denyusers|denygroups|port|listenaddress)$/ {{print "INFO", $0}}'
+    "'",
+)
+
+_SEC_FIREWALL = _script(
+    'echo "== firewall services";',
+    'a=""; for s in firewalld ufw nftables netfilter-persistent iptables; do',
+    'st=$(systemctl is-active "$s" 2>/dev/null); if [ "$st" = active ]; then echo "INFO $s: active"; a="$a $s"; fi; done;',
+    'echo "== rules (iptables-save; nftables rules are not listed: the default deny policy forbids nft)";',
+    'if command -v iptables-save >/dev/null 2>&1; then',
+    "r=$(iptables-save 2>/dev/null); printf '%s\\n' \"$r\" | awk '/^\\*/ {{t = $1}} "
+    '/^:/ && t == "*filter" {{print "INFO chain", substr($1, 2), "policy", $2; if ($1 == ":INPUT") p = $2}} '
+    '/^-A/ {{n++}} END {{print "INFO iptables rules:", n + 0; '
+    'if (n == 0 && p != "DROP") print "FAIL no filtering: no rules and INPUT policy", (p == "" ? "ACCEPT" : p); '
+    "else print \"OK packet filtering rules are loaded\"}}';",
+    'if command -v ip6tables-save >/dev/null 2>&1; then echo "INFO ip6tables rules: $(ip6tables-save 2>/dev/null | grep -c \'^-A\')"; fi;',
+    'elif [ -n "$a" ]; then echo "INFO iptables-save not available; active:$a";',
+    'else echo "FAIL no firewall service active and iptables-save not available"; fi',
+)
+
+_SEC_UPDATES = _script(
+    'echo "== pending updates (from the package lists as last refreshed; nothing is refreshed or installed)";',
+    'if command -v apt >/dev/null 2>&1; then',
+    "u=$(apt list --upgradable 2>/dev/null | grep -v '^Listing'); s=$(printf '%s\\n' \"$u\" | grep -i -- '-security');",
+    "echo \"INFO upgradable packages: $(printf '%s\\n' \"$u\" | grep -c .)\";",
+    "if [ -n \"$s\" ]; then echo \"WARN security updates: $(printf '%s\\n' \"$s\" | grep -c .)\"; printf '%s\\n' \"$s\" | head -n 40;",
+    'else echo "OK no pending security updates"; fi;',
+    'elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then',
+    'm=$(command -v dnf || command -v yum); s=$($m -q updateinfo list --security 2>/dev/null);',
+    "if [ -n \"$s\" ]; then echo \"WARN security updates: $(printf '%s\\n' \"$s\" | grep -c .)\"; printf '%s\\n' \"$s\" | head -n 40; else echo \"OK no pending security updates\"; fi;",
+    'elif command -v zypper >/dev/null 2>&1; then zypper -q list-patches --category security 2>/dev/null | head -n 40;',
+    "elif command -v apk >/dev/null 2>&1; then u=$(apk version -l '<' 2>/dev/null | tail -n +2);",
+    "if [ -n \"$u\" ]; then echo \"WARN upgradable packages: $(printf '%s\\n' \"$u\" | grep -c .)\"; printf '%s\\n' \"$u\" | head -n 40; else echo \"OK all packages up to date\"; fi;",
+    'else echo "INFO no supported package manager found"; fi;',
+    'echo "== reboot";',
+    'if [ -f /var/run/reboot-required ]; then echo "WARN reboot required"; cat /var/run/reboot-required.pkgs 2>/dev/null | head -n 20;',
+    'elif command -v needs-restarting >/dev/null 2>&1 && ! needs-restarting -r >/dev/null 2>&1; then echo "WARN reboot required (needs-restarting)";',
+    'else echo "OK no reboot flagged"; fi;',
+    'echo "INFO running kernel $(uname -r)"',
+)
+
+_USUAL_SUID = ('/(usr/)?s?bin/(su|sudo|sudoedit|passwd|chsh|chfn|newgrp|gpasswd|mount|umount|pkexec|crontab|at|chage|'
+               'expiry|wall|write|bsd-write|ssh-agent|fusermount3?|ping6?|traceroute6?(\\.iputils)?|dotlockfile|'
+               'unix_chkpwd|pam_timestamp_check|mount\\.nfs|mount\\.cifs|userhelper|busybox|bbsuid|Xorg|staprun|'
+               'newuidmap|newgidmap|mlocate|plocate|ssh-keysign|postdrop|postqueue|utempter|sg)|'
+               '/usr/lib(exec)?/.*(ssh-keysign|dbus-daemon-launch-helper|polkit-agent-helper-1|snap-confine|'
+               'Xorg\\.wrap|dmcrypt-get-device|utempter)')
+_SEC_SUID = _script(
+    'echo "== SUID/SGID files outside the usual list (root filesystem only)";',
+    "s=$(find / -xdev -type f \\( -perm -4000 -o -perm -2000 \\) 2>/dev/null | grep -vxE '" + _USUAL_SUID + "' | sort);",
+    "if [ -n \"$s\" ]; then echo \"WARN unusual SUID/SGID files: $(printf '%s\\n' \"$s\" | grep -c .)\"; printf '%s\\n' \"$s\" | head -n 100;",
+    'else echo "OK only the usual SUID/SGID files"; fi;',
+    'echo "== world-writable folders without the sticky bit";',
+    "w=$(find / -xdev -type d -perm -0002 ! -perm -1000 2>/dev/null | head -n 50);",
+    'if [ -n "$w" ]; then echo "WARN world-writable folders without sticky bit:"; echo "$w"; else echo "OK none"; fi;',
+    'echo "== world-writable files";',
+    "f=$(find / -xdev -type f -perm -0002 2>/dev/null | head -n 50);",
+    'if [ -n "$f" ]; then echo "WARN world-writable files:"; echo "$f"; else echo "OK none"; fi;',
+    'echo "== files without an owner";',
+    "o=$(find / -xdev \\( -nouser -o -nogroup \\) 2>/dev/null | head -n 50);",
+    'if [ -n "$o" ]; then echo "WARN files without a known owner or group:"; echo "$o"; else echo "OK none"; fi',
+)
+
+_SEC_MAC = _script(
+    'if command -v getenforce >/dev/null 2>&1; then m=$(getenforce 2>/dev/null);',
+    'if [ "$m" = Enforcing ]; then echo "OK SELinux enforcing"; elif [ "$m" = Permissive ]; then echo "WARN SELinux permissive (logs only)"; else echo "WARN SELinux $m"; fi;',
+    'sestatus 2>/dev/null | head -n 12;',
+    'elif [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ]; then echo "OK AppArmor enabled";',
+    "aa-status 2>/dev/null | grep -E 'profiles are (loaded|in enforce mode|in complain mode)|processes (are unconfined|have profiles)';",
+    'else echo "WARN no mandatory access control (neither SELinux nor AppArmor is active)"; fi',
+)
+
+_SEC_KERNEL = _script(
+    'echo "== kernel hardening settings (recommended values after =)";',
+    'for k in kernel.randomize_va_space=2 kernel.kptr_restrict=1,2 kernel.dmesg_restrict=1 kernel.yama.ptrace_scope=1,2,3',
+    'fs.protected_hardlinks=1 fs.protected_symlinks=1 fs.suid_dumpable=0 net.ipv4.tcp_syncookies=1',
+    'net.ipv4.conf.all.rp_filter=1,2 net.ipv4.conf.all.accept_redirects=0 net.ipv4.conf.all.send_redirects=0',
+    'net.ipv4.conf.all.accept_source_route=0 net.ipv4.conf.all.log_martians=1 net.ipv4.icmp_echo_ignore_broadcasts=1',
+    'net.ipv6.conf.all.accept_redirects=0 net.ipv4.ip_forward=0; do',
+    'key=${{k%%=*}}; want=${{k#*=}}; v=$(sysctl -n "$key" 2>/dev/null);',
+    'if [ -z "$v" ]; then echo "INFO $key not available";',
+    "elif printf ',%s,' \"$want\" | grep -q \",$v,\"; then echo \"OK $key = $v\";",
+    'elif [ "$key" = net.ipv4.ip_forward ]; then echo "INFO $key = $v (normal on Docker hosts and routers)";',
+    'else echo "WARN $key = $v (recommended: $want)"; fi; done',
+)
+
+_SEC_FAILED_LOGINS = _script(
+    'h={hours};',
+    'if command -v journalctl >/dev/null 2>&1 && journalctl -q -n 1 >/dev/null 2>&1; then',
+    'src="journal, last $h hours"; l=$(journalctl -q --no-pager --since "-${{h}}h" -t sshd -t sshd-session 2>/dev/null);',
+    'else src=""; for f in /var/log/auth.log /var/log/secure /var/log/messages; do if [ -r "$f" ]; then src="$f, last 20000 lines"; l=$(tail -n 20000 "$f" | grep -E "sshd"); break; fi; done; fi;',
+    'if [ -z "$src" ]; then echo "INFO no SSH log found (no journal, auth.log, secure or messages)"; exit 0; fi;',
+    'echo "== source: $src";',
+    "f=$(printf '%s\\n' \"$l\" | grep -E 'Failed password|Failed publickey|Invalid user|authentication failure|maximum authentication attempts');",
+    "n=$(printf '%s\\n' \"$f\" | grep -c .); a=$(printf '%s\\n' \"$l\" | grep -cE 'Accepted (password|publickey|keyboard-interactive)');",
+    'if [ "$n" -gt 100 ]; then echo "WARN failed SSH logins: $n"; else echo "INFO failed SSH logins: $n"; fi;',
+    'echo "INFO successful SSH logins: $a";',
+    'echo "== top source addresses of failures";',
+    "printf '%s\\n' \"$f\" | grep -oE 'from [0-9a-fA-F:.]+' | awk '{{print $2}}' | sort | uniq -c | sort -rn | head -n 10;",
+    'echo "== top user names tried";',
+    "printf '%s\\n' \"$f\" | sed -nE 's/.*(Invalid user|Failed [a-z]+ for( invalid user)?) ([^ ]+) from.*/\\3/p' | sort | uniq -c | sort -rn | head -n 10;",
+    'echo "== successful logins (latest 10)";',
+    "printf '%s\\n' \"$l\" | grep -E 'Accepted (password|publickey|keyboard-interactive)' | tail -n 10;",
+    'echo "== current sessions";',
+    'who 2>/dev/null || echo "INFO who not available"',
+)
+
+_SEC_CRON = _script(
+    'echo "== system crontab and cron.d (comments removed)";',
+    "grep -HvE '^[[:space:]]*(#|$)' /etc/crontab /etc/cron.d/* 2>/dev/null || echo \"INFO none\";",
+    'echo "== cron folders";',
+    'ls -l /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/periodic 2>/dev/null;',
+    'echo "== user crontabs";',
+    'n=0; for f in /var/spool/cron/crontabs/* /var/spool/cron/*; do [ -f "$f" ] || continue; n=$((n+1));',
+    "echo \"-- $f\"; grep -vE '^[[:space:]]*(#|$)' \"$f\"; done;",
+    '[ "$n" -eq 0 ] && echo "INFO no user crontabs";',
+    'echo "== cron files changed in the last 7 days";',
+    'c=$(find /etc/crontab /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /var/spool/cron -type f -mtime -7 2>/dev/null);',
+    'if [ -n "$c" ]; then echo "WARN recently changed:"; echo "$c"; else echo "OK none"; fi;',
+    'echo "== systemd timers";',
+    'systemctl list-timers --all --no-pager 2>/dev/null | head -n 30 || echo "INFO systemd not available"',
+)
+
+# One call: the most important check of each area, then a count of findings.
+_SEC_AUDIT = _script(
+    'o=$(',
+    "getent passwd | awk -F: '$3 == 0 && $1 != \"root\" {{print \"FAIL users: UID 0 account\", $1; n++}} END {{if (!n) print \"OK users: only root has UID 0\"}}';",
+    's=$(getent shadow 2>/dev/null); if [ -n "$s" ]; then',
+    "printf '%s\\n' \"$s\" | awk -F: '$2 == \"\" {{print \"FAIL users: empty password for user\", $1; f++}} END {{if (!f) print \"OK users: no empty passwords\"}}';",
+    'else echo "INFO users: password status not available"; fi;',
+    'if command -v auditctl >/dev/null 2>&1; then',
+    'r=$(auditctl -l 2>/dev/null | grep -vc "^No rules"); if [ "$r" -gt 0 ]; then echo "OK auditd: $r rules"; else echo "FAIL auditd: no rules loaded"; fi;',
+    'else echo "FAIL auditd: not installed"; fi;',
+    "ps -A -o comm= 2>/dev/null | grep -qxE 'rsyslogd|syslog-ng|syslogd|systemd-journal|systemd-journald' && echo 'OK logging: log daemon running' || echo 'FAIL logging: no log daemon running';",
+    "if grep -hsqE '^[^#]*(@@?[^[:space:]]|omfwd|omrelp|target=)' /etc/rsyslog.conf /etc/rsyslog.d/*.conf || grep -hsqE '^[^#]*(network|tcp|udp)[[:space:]]*\\(' /etc/syslog-ng/syslog-ng.conf /etc/syslog-ng/conf.d/*.conf || ps -A -o args= 2>/dev/null | grep -qE '[s]yslogd .*-R' || [ \"$(systemctl is-active systemd-journal-upload 2>/dev/null)\" = active ];",
+    "then echo 'OK logging: forwarded to a remote server'; else echo 'WARN logging: not forwarded'; fi;",
+    "p=$({{ ss -tuln 2>/dev/null || netstat -tuln 2>/dev/null; }} | grep -oE '[:.](21|23|69|111|512|513|2049)[[:space:]]' | tr -d ' :.' | sort -u | tr '\\n' ' ');",
+    'if [ -n "$p" ]; then echo "WARN services: risky ports listening: $p"; else echo "OK services: no telnet, ftp, tftp, rpcbind, r-services or nfs ports"; fi;',
+    "c=$(sshd -T 2>/dev/null || /usr/sbin/sshd -T 2>/dev/null); if [ -n \"$c\" ]; then printf '%s\\n' \"$c\" | awk '",
+    '$1 == "permitrootlogin" {{print (($2 == "no") ? "OK" : "WARN"), "ssh: PermitRootLogin", $2}}; '
+    '$1 == "passwordauthentication" {{print (($2 == "no") ? "OK" : "WARN"), "ssh: PasswordAuthentication", $2}}; '
+    '$1 == "permitemptypasswords" {{print (($2 == "no") ? "OK" : "FAIL"), "ssh: PermitEmptyPasswords", $2}}' "'; "
+    'else echo "INFO ssh: sshd -T not available"; fi;',
+    'if command -v iptables-save >/dev/null 2>&1 && [ "$(iptables-save 2>/dev/null | grep -c \'^-A\')" -gt 0 ]; then echo "OK firewall: rules loaded";',
+    'elif [ "$(systemctl is-active firewalld 2>/dev/null)" = active ] || [ "$(systemctl is-active ufw 2>/dev/null)" = active ] || [ "$(systemctl is-active nftables 2>/dev/null)" = active ]; then echo "OK firewall: service active";',
+    'else echo "FAIL firewall: no rules and no firewall service"; fi;',
+    'if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = Enforcing ] || [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ]; then echo "OK mac: SELinux or AppArmor active"; else echo "WARN mac: no SELinux or AppArmor"; fi;',
+    'if [ -f /var/run/reboot-required ]; then echo "WARN updates: reboot required"; else echo "OK updates: no reboot flagged"; fi;',
+    'v=$(sysctl -n kernel.randomize_va_space 2>/dev/null); if [ "$v" = 2 ]; then echo "OK kernel: full ASLR"; else echo "WARN kernel: randomize_va_space=${{v:-unknown}}"; fi',
+    ');',
+    "printf '%s\\n' \"$o\";",
+    "echo \"== summary: $(printf '%s\\n' \"$o\" | grep -c '^FAIL') FAIL, $(printf '%s\\n' \"$o\" | grep -c '^WARN') WARN, $(printf '%s\\n' \"$o\" | grep -c '^OK') OK\"",
+)
+
+_AUDIT_NOTE = ' Read-only; runs as root. Lines start with OK, WARN, FAIL or INFO.'
+
+SECURITY_ACTIONS = [
+    dict(name='security_audit', title='Security audit summary', category='Security audit', use_sudo=True,
+         timeout_seconds=90, command_template=_SEC_AUDIT,
+         description='Quick security check of one server in one call: UID 0 accounts, empty passwords, auditd '
+                     'rules, logging and forwarding, risky listening ports, SSH root and password login, '
+                     'firewall, SELinux/AppArmor, pending reboot, ASLR; ends with a count of FAIL/WARN/OK. '
+                     'Start here, then use the other security_* actions for details.' + _AUDIT_NOTE),
+    dict(name='security_users', title='Local users and accounts', category='Security audit', use_sudo=True,
+         command_template=_SEC_USERS,
+         description='Accounts with a login shell, extra UID 0 accounts, sudo/wheel/admin group members, '
+                     'accounts with an empty password, locked accounts, last logins. Password status is read '
+                     'with getent shadow and only user names are printed, never password hashes.' + _AUDIT_NOTE),
+    dict(name='security_password_policy', title='Password policy', category='Security audit', use_sudo=True,
+         command_template=_SEC_PASSWORD_POLICY,
+         description='Password ageing (login.defs), quality rules (pwquality), PAM lockout and history modules, '
+                     'and password expiry of each user with a login shell.' + _AUDIT_NOTE),
+    dict(name='security_auditd', title='Audit daemon (auditd)', category='Security audit', use_sudo=True,
+         command_template=_SEC_AUDITD,
+         description='Whether auditd is installed, running and enabled, how many rules are loaded, whether '
+                     'changes to passwd/group/shadow/sudoers, time changes and logins are audited, and the '
+                     'first 60 rules.' + _AUDIT_NOTE),
+    dict(name='security_logging', title='Logging and log forwarding', category='Security audit', use_sudo=True,
+         command_template=_SEC_LOGGING,
+         description='Which log daemons run (rsyslog, syslog-ng, syslogd, journald), whether logs are forwarded '
+                     'to a remote server and where to, journald storage settings, and log rotation.' + _AUDIT_NOTE),
+    dict(name='security_insecure_services', title='Insecure services', category='Security audit', use_sudo=True,
+         command_template=_SEC_INSECURE,
+         description='Telnet, FTP, TFTP, rsh/rlogin/rexec, rpcbind/NFS, SNMP, NIS and X11: listening ports, '
+                     'running services and processes, and installed packages.' + _AUDIT_NOTE),
+    dict(name='security_ssh', title='SSH server settings', category='Security audit', use_sudo=True,
+         command_template=_SEC_SSH,
+         description='Effective sshd settings from sshd -T, checked against common hardening advice: root login, '
+                     'password and empty-password login, MaxAuthTries, X11 forwarding, weak ciphers, MACs and key '
+                     'exchange. Match blocks are not applied.' + _AUDIT_NOTE),
+    dict(name='security_firewall', title='Firewall status', category='Security audit', use_sudo=True,
+         command_template=_SEC_FIREWALL,
+         description='Active firewall services (firewalld, ufw, nftables, iptables), chain policies and rule '
+                     'counts from iptables-save. Rules managed only by nft are not listed, because the default '
+                     'deny policy forbids the nft command.' + _AUDIT_NOTE),
+    dict(name='security_updates', title='Pending security updates', category='Security audit', use_sudo=True,
+         timeout_seconds=120, command_template=_SEC_UPDATES,
+         description='Pending updates and security updates (apt, dnf/yum, zypper, apk) from the package lists as '
+                     'they were last refreshed (nothing is refreshed or installed), and whether a reboot is '
+                     'required.' + _AUDIT_NOTE),
+    dict(name='security_suid_files', title='SUID and world-writable files', category='Security audit',
+         use_sudo=True, timeout_seconds=180, command_template=_SEC_SUID,
+         description='SUID/SGID programs outside the usual list, world-writable folders without the sticky bit, '
+                     'world-writable files and files without an owner, on the root filesystem only. Can take '
+                     'a minute on large disks.' + _AUDIT_NOTE),
+    dict(name='security_mac', title='SELinux / AppArmor', category='Security audit', use_sudo=True,
+         command_template=_SEC_MAC,
+         description='Whether SELinux (and its mode) or AppArmor (and its profiles) is active.' + _AUDIT_NOTE),
+    dict(name='security_kernel', title='Kernel hardening settings', category='Security audit', use_sudo=True,
+         command_template=_SEC_KERNEL,
+         description='Security-related sysctl values (ASLR, kernel pointer and dmesg restrictions, ptrace, '
+                     'protected links, core dumps of SUID programs, SYN cookies, redirects, source routing, '
+                     'reverse path filtering, IP forwarding) against recommended values.' + _AUDIT_NOTE),
+    dict(name='security_failed_logins', title='Failed and successful SSH logins', category='Security audit',
+         use_sudo=True, command_template=_SEC_FAILED_LOGINS,
+         parameters=[{'name': 'hours', 'type': 'int', 'min': 1, 'max': 720, 'default': 24,
+                      'description': 'How far back to look in the journal (hours)'}],
+         description='Failed SSH logins with the top source addresses and user names tried, successful logins and '
+                     'current sessions, from the journal or auth.log/secure/messages.' + _AUDIT_NOTE),
+    dict(name='security_cron', title='Scheduled jobs (cron and timers)', category='Security audit', use_sudo=True,
+         command_template=_SEC_CRON,
+         description='System crontab and cron.d entries, cron folders, every user crontab, cron files changed in '
+                     'the last 7 days and systemd timers. Reads the cron files directly (the crontab command is '
+                     'denied by the default policy). Commands in crontabs can contain secrets: output is masked '
+                     'like all output, but review who gets this action.' + _AUDIT_NOTE),
+]
+
+from ir_actions import IR_ACTIONS  # noqa: E402 (incident investigation, separate module)
+
+STARTER_ACTIONS = STARTER_ACTIONS + SECURITY_ACTIONS + IR_ACTIONS
 
 PHASE1_STARTER_NAMES = ('disk_usage', 'memory_usage', 'uptime_load', 'os_release', 'listening_ports',
                         'service_status', 'failed_units', 'tail_log', 'recent_logins')

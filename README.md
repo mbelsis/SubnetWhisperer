@@ -14,7 +14,7 @@ A web-based tool for scanning subnets, running commands over SSH and analysing t
 - **Result Analysis**: view and filter scan results with charts and statistics
 - **Export**: CSV (protected against spreadsheet formula injection), JSON or PDF
 - **Scheduled Scans**: recurring scans run by a background scheduler
-- **Agent Access (MCP)**: AI agents check and fix servers (health, services, logs, Docker, Docker Compose) through admin-defined actions on an MCP server, limited by grants and a deny policy, without ever seeing SSH credentials; includes an Agent Skill (see [MCP.md](MCP.md))
+- **Agent Access (MCP)**: AI agents check and fix servers (health, services, logs, Docker, Docker Compose, security audit) through admin-defined actions on an MCP server, limited by grants and a deny policy, without ever seeing SSH credentials; includes an Agent Skill (see [MCP.md](MCP.md))
 - **Encrypted Credential Storage**: SSH passwords, keys, key passphrases and sudo passwords are encrypted with Fernet
 - **Multiple Credential Sets**: saved credential sets are tried in priority order
 - **Customizable Theme**: dark and light mode
@@ -87,6 +87,8 @@ SubnetWhisperer/
 ├── agent_service.py          # Agent tokens, grants, limits, execution and agent logging
 ├── agent_admin.py            # Admin pages: agents, hosts, actions, deny policy, setup, Agent Activity
 ├── compose_guard.py          # Refuses agent compose edits that add host access
+├── ir_actions.py             # Incident-investigation starter actions (read-only)
+├── ir_analysis.py            # Correlates investigation results across hosts (analyze_batches)
 ├── agent_skill/subnet-whisperer/SKILL.md  # Agent Skill template (downloadable, also an MCP resource)
 ├── MCP.md                    # Agent access guide
 ├── audit.py, retention.py    # Audit trail and retention clean-up
@@ -429,13 +431,16 @@ The scheduler runs in the background inside the web process and checks for due s
 
 AI agents (Claude Code, Claude Desktop or any MCP client) can check and fix your servers through Subnet Whisperer's **MCP server**, without ever seeing an SSH password, key or sudo password. Think of it as a PAM broker for agents:
 
-- **Actions** are the only commands an agent can run. An admin writes them as command templates with typed parameters; the agent picks one and fills in the values. 24 starter actions are included, created disabled:
+- **Actions** are the only commands an agent can run. An admin writes them as command templates with typed parameters; the agent picks one and fills in the values. 55 starter actions are included, created disabled:
   - server health, disk, memory, services and logs;
   - Docker container health, logs and restarting failed containers;
-  - safe Docker Compose read, edit and apply.
+  - safe Docker Compose read, edit and apply;
+  - a **security audit**: users and empty passwords, password policy, auditd, logging and log forwarding, insecure services (telnet, ftp, ...), SSH settings, firewall, updates, SUID files, SELinux/AppArmor, kernel settings, failed logins and cron;
+  - **incident investigation** (read-only) to find break-ins across many servers: suspicious processes and network sockets, backdoor users and SSH keys, persistence, kernel modules, web shells, modified packages and binary hashes, log, audit and firewall tampering, logins. The `analyze_batches` tool correlates the results: the same user or address logging in to many servers within minutes, brute forces that worked, binaries whose hash differs from the other servers, things found on only a few servers. The agent reports, people decide.
 - **Hosts and host groups** define where agents may work. **Tokens** identify each agent. **Grants** say which actions an agent may run on which groups, including write actions.
 - A **deny policy** lists commands and paths no agent may ever use, globally, per group or per host, for example `reboot`, `docker system prune`, `/etc/shadow` or `/root/`.
   - Paths are checked again on the server after following symlinks.
+  - A read action can be given explicit **policy exemptions** for the protected paths it needs (for example `authorized_keys` for the investigation actions).
   - Compose edits that would add host access, such as privileged mode or host mounts, are refused.
 - **Bulk runs**: one call can run an action on a whole group of servers in parallel. There is no per-run approval: control comes from the rules above.
 - **Agent Skill**: [`agent_skill/subnet-whisperer/SKILL.md`](agent_skill/subnet-whisperer/SKILL.md) teaches agents the workflow, the safety rules and playbooks. Download it from **Admin › Agent Setup** or let agents read it from the MCP server.

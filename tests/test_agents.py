@@ -252,6 +252,57 @@ class PolicyAndComposeTestCase(unittest.TestCase):
         with self.assertRaises(self.cg.ComposeError):
             new(base, '- a list')
 
+    def test_command_substitution_inside_quotes_is_checked(self):
+        check = self.aa.check_command_policy
+        for command in ('echo "$(reboot)"', 'echo "a $(reboot) b"', 'echo `reboot`', 'echo "`reboot`"',
+                        'v="$(sh -c reboot)"', 'echo "$(echo "$(reboot)")"',
+                        'grep x | echo "$(printf \')\' ; reboot)"'):
+            with self.subTest(command=command):
+                self.assertIsNotNone(check(command, ['reboot'], []))
+        self.assertIsNotNone(check('[ "$(cat /etc/shadow)" = x ]', [], ['/etc/shadow']))
+        for command in ("echo '$(reboot)'", "awk '{print $(NF)}'", 'echo $((1+2))', 'echo "\\$(reboot)"'):
+            with self.subTest(command=command):
+                self.assertIsNone(check(command, ['reboot'], []))
+
+    def test_template_length_limit(self):
+        long = 'echo ' + 'x' * self.aa.MAX_TEMPLATE_LENGTH
+        errors, _, preview = self.aa.validate_action('too_long', long, [])
+        self.assertIn('limit is', errors[0])
+        self.assertIsNone(preview)
+
+    def test_starter_scripts_are_valid_shell_and_fit(self):
+        import shutil
+        import subprocess
+        shells = [s for s in ('sh', 'bash', 'dash') if shutil.which(s)]
+        for spec in self.aa.STARTER_ACTIONS:
+            with self.subTest(action=spec['name']):
+                self.assertLessEqual(len(spec['command_template']), self.aa.MAX_TEMPLATE_LENGTH)
+                command = self.aa.render_command(spec['command_template'],
+                                                 self.aa.sample_values(spec.get('parameters', [])))
+                for shell in shells:
+                    result = subprocess.run([shell, '-n', '-c', command], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, f'{shell}: {result.stderr}')
+
+    def test_security_audit_actions(self):
+        security = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Security audit']
+        self.assertEqual(len(security), 14)
+        ir = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Incident investigation']
+        self.assertEqual(len(ir), 17)
+        for spec in ir:
+            with self.subTest(action=spec['name']):
+                self.assertEqual(spec.get('risk', 'read'), 'read')
+                self.assertEqual(self.aa.validate_exemptions(spec.get('policy_exempt_paths', []), 'read'), [])
+                self.assertNotIn('authorized_keys"; cat', spec['command_template'])
+        for spec in security:
+            with self.subTest(action=spec['name']):
+                self.assertEqual(spec.get('risk', 'read'), 'read')
+                self.assertTrue(spec['use_sudo'])
+                self.assertIn('OK, WARN, FAIL or INFO', spec['description'])
+        users = next(a for a in security if a['name'] == 'security_users')['command_template']
+        self.assertIn('getent shadow', users)
+        self.assertNotIn('/etc/shadow', users)  # never names the denied path
+        self.assertNotIn('print $2', users)  # never prints the password field
+
     def test_default_actions_pass_default_policy(self):
         commands = [c for c, _ in self.aa.DEFAULT_POLICY['command']]
         paths = [p for p, _ in self.aa.DEFAULT_POLICY['path']]
@@ -262,10 +313,131 @@ class PolicyAndComposeTestCase(unittest.TestCase):
                 errors, _, preview = self.aa.validate_action(spec['name'], spec['command_template'],
                                                              spec.get('parameters', []))
                 self.assertEqual(errors, [])
-                self.assertIsNone(self.aa.check_command_policy(preview, commands, paths))
+                self.assertIsNone(self.aa.check_command_policy(preview, commands, paths,
+                                                                spec.get('policy_exempt_paths', ())))
                 self.assertIn(spec.get('risk', 'read'), self.aa.RISKS)
         for name in ('server_health', 'docker_health', 'docker_restart_failed', 'compose_write'):
             self.assertIn(name, names)
+
+
+class IncidentAnalysisTestCase(unittest.TestCase):
+    """ir_analysis: correlation of investigation records across hosts (pure)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib
+        import sys
+        sys.modules.pop('ir_analysis', None)
+        cls.ia = importlib.import_module('ir_analysis')
+
+    @staticmethod
+    def rec(kind, **fields):
+        return 'REC\t' + kind + ''.join(f'\t{k}={v}' for k, v in fields.items())
+
+    def run_for(self, host, *records, action='ir_auth_events'):
+        return {'host': host, 'action': action, 'stdout': 'INFO header\n' + '\n'.join(records) + '\n'}
+
+    def kinds(self, result):
+        return [f['kind'] for f in result['findings']]
+
+    def test_parse_records_ignores_other_lines(self):
+        text = 'OK fine\nREC\tlogin\tuser=a\tsrc=1.2.3.4\nREC\t\tbad\nREC\tx\tnoequals\tk=v=w\n'
+        self.assertEqual(self.ia.parse_records(text),
+                         [('login', {'user': 'a', 'src': '1.2.3.4'}), ('x', {'k': 'v=w'})])
+
+    def test_same_user_on_many_hosts_in_a_short_time(self):
+        runs = [self.run_for(f'h{i}', self.rec('login', ts=f'2026-12-03T10:{i:02d}:00+00:00', user='deploy',
+                                                src='10.0.0.9', result='accepted', method='publickey'))
+                for i in range(5)]
+        result = self.ia.analyze(runs, window_minutes=20, min_hosts=3)
+        spread = [f for f in result['findings'] if f['kind'] == 'login_spread']
+        self.assertEqual(len(spread), 1)
+        self.assertEqual(spread[0]['severity'], 'high')
+        self.assertEqual(len(spread[0]['hosts']), 5)
+        self.assertIn('user deploy logged in to 5 hosts within 20 minutes', spread[0]['title'])
+        self.assertIn('source_spread', self.kinds(result))
+        # spread over hours: not within the window
+        slow = [self.run_for(f'h{i}', self.rec('login', ts=f'2026-12-03T{10 + i}:00:00+00:00', user='deploy',
+                                               src='10.0.0.9', result='accepted')) for i in range(5)]
+        self.assertNotIn('login_spread', self.kinds(self.ia.analyze(slow, window_minutes=20, min_hosts=3)))
+        # Subnet Whisperer's own account is labelled info, not high
+        own = self.ia.analyze(runs, own_users={f'h{i}': 'deploy' for i in range(5)})
+        spread = [f for f in own['findings'] if f['kind'] == 'login_spread'][0]
+        self.assertEqual(spread['severity'], 'info')
+        self.assertTrue(spread['own_account'])
+        self.assertNotIn('source_spread', self.kinds(own))
+
+    def test_public_source_on_several_hosts_is_high(self):
+        runs = [self.run_for(h, self.rec('login', ts='Dec  3 10:00:00', user=u, src='203.0.113.50',
+                                         result='accepted')) for h, u in (('a', 'backup'), ('b', 'root'))]
+        finding = [f for f in self.ia.analyze(runs)['findings'] if f['kind'] == 'source_spread'][0]
+        self.assertEqual(finding['severity'], 'high')
+        self.assertIn('203.0.113.50 (public address) logged in to 2 hosts', finding['title'])
+
+    def test_brute_force_success_and_spray(self):
+        runs = [
+            self.run_for('a', self.rec('failsum', src='198.51.100.7', count=40, first='2026-12-03T09:00:00+00:00',
+                                       last='2026-12-03T09:30:00+00:00', users='root,admin,'),
+                         self.rec('login', ts='2026-12-03T09:31:00+00:00', user='admin', src='198.51.100.7',
+                                  result='accepted', method='password')),
+            self.run_for('b', self.rec('failsum', src='198.51.100.7', count=12, first='2026-12-03T09:05:00+00:00',
+                                       last='2026-12-03T09:20:00+00:00', users='root,')),
+            self.run_for('c', self.rec('failsum', src='198.51.100.7', count=3, first='2026-12-03T09:05:00+00:00',
+                                       last='2026-12-03T09:06:00+00:00', users='root,')),
+        ]
+        result = self.ia.analyze(runs)
+        brute = [f for f in result['findings'] if f['kind'] == 'brute_force_success']
+        self.assertEqual([f['hosts'] for f in brute], [['a']])
+        spray = [f for f in result['findings'] if f['kind'] == 'password_spray'][0]
+        self.assertEqual(spray['hosts'], ['a', 'b', 'c'])
+        self.assertEqual(spray['severity'], 'high')  # it succeeded somewhere
+        self.assertIn('logged in successfully on a', spray['title'])
+
+    def test_hash_outlier_compares_same_package_version_only(self):
+        def h(host, sha, ver='1:9.2p1-2'):
+            return self.run_for(host, self.rec('hash', path='/usr/sbin/sshd', sha256=sha, pkg='openssh-server', ver=ver),
+                                action='ir_binary_hashes')
+        runs = [h('a', 'aa'), h('b', 'aa'), h('c', 'aa'), h('d', 'ff'), h('e', 'bb', ver='1:9.6p1-1')]
+        result = self.ia.analyze(runs)
+        outliers = [f for f in result['findings'] if f['kind'] == 'hash_outlier']
+        self.assertEqual(len(outliers), 1)
+        self.assertEqual(outliers[0]['hosts'], ['d'])
+        self.assertEqual({(e['sha256'], e['hosts']) for e in result['hashes_to_check']},
+                         {('aa', 3), ('ff', 1), ('bb', 1)})
+
+    def test_rare_items_and_flags(self):
+        runs = []
+        for i in range(6):
+            records = [self.rec('listen', proto='tcp', port='22', proc='sshd'),
+                       self.rec('user', name='ops', uid='1000', flag='')]
+            if i == 4:
+                records += [self.rec('listen', proto='tcp', port='4444', proc='bash', flag='shell_socket'),
+                            self.rec('key', user='root', fp='SHA256:evil', comment='x@kali', flag='recent'),
+                            self.rec('proc', pid='77', exe='/dev/shm/.x', comm='[kworker/0:1]',
+                                     flag='deleted_exe,fake_kthread')]
+            runs.append(self.run_for(f'h{i}', *records, action='ir_network'))
+        result = self.ia.analyze(runs)
+        rare = [f for f in result['findings'] if f['kind'] == 'rare']
+        self.assertTrue(any('4444' in f['title'] and f['hosts'] == ['h4'] for f in rare))
+        self.assertFalse(any('port 22' in f['title'] or ' 22 ' in f['title'] for f in rare))
+        flags = {f['kind'] for f in result['findings'] if f['kind'].startswith('flag:')}
+        self.assertTrue({'flag:shell_socket', 'flag:deleted_exe', 'flag:fake_kthread', 'flag:recent'} <= flags)
+        self.assertEqual(result['findings'][0]['severity'], 'high')  # sorted by severity
+        self.assertEqual(result['hosts'], [f'h{i}' for i in range(6)])
+
+    def test_same_new_user_on_several_hosts(self):
+        runs = [self.run_for(h, self.rec('acct', ts='2026-12-03T03:1%d:00+00:00' % i, action='new_user', user='sysupd'),
+                             action='ir_users') for i, h in enumerate(('a', 'b', 'c'))]
+        finding = [f for f in self.ia.analyze(runs)['findings'] if f['kind'] == 'account_spread'][0]
+        self.assertEqual(finding['severity'], 'high')
+        self.assertIn('new user for sysupd on 3 hosts within 2 minutes', finding['title'])
+
+    def test_package_modified_is_merged_across_hosts(self):
+        runs = [self.run_for(h, self.rec('modified', path='/usr/bin/ps', pkg='procps', detail='checksum differs'),
+                             action='ir_package_integrity') for h in ('a', 'b')]
+        mods = [f for f in self.ia.analyze(runs)['findings'] if f['kind'] == 'package_modified']
+        self.assertEqual(len(mods), 1)
+        self.assertEqual(mods[0]['hosts'], ['a', 'b'])
 
 
 # ---------------------------------------------------------------------------
@@ -715,7 +887,7 @@ class AgentAccessTestCase(unittest.TestCase):
         ])
         self.assertEqual({t.name for t in tools.tools},
                          {'list_groups', 'list_hosts', 'list_actions', 'run_action', 'run_action_on_hosts',
-                          'get_run', 'list_runs'})
+                          'get_run', 'list_runs', 'analyze_batches'})
         self.assertFalse(hosts.is_error)
         self.assertEqual({h['name'] for h in hosts.structured_content['hosts']}, {'web1', 'db1'})
         self.assertFalse(run.is_error)
@@ -1163,6 +1335,80 @@ class AgentAccessTestCase(unittest.TestCase):
         resources, content = asyncio.run(go())
         self.assertIn('skill://subnet-whisperer/SKILL.md', [str(r.uri) for r in resources.resources])
         self.assertIn('name: subnet-whisperer', content.contents[0].text)
+
+    def test_policy_exemption_lets_read_action_use_protected_path(self):
+        m = self.models
+        with self.app.app_context():
+            keys = m.Action.query.filter_by(name='ir_ssh_keys').one()
+            self.assertEqual(keys.exempt_paths(), ['/root/.ssh/', '/home/*/.ssh/'])
+            self.assertIn('/root/.ssh/authorized_keys', keys.command_template)
+        calls = self.fake_ssh(stdout='REC\tkey\tuser=root\tfp=SHA256:x\n')
+        self.grant('ir_ssh_keys')
+        result = self.call('run_action', 'web1', 'ir_ssh_keys', {})
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.assertIn('/root/.ssh/authorized_keys', calls['command'])
+        listed = {a['name']: a for a in self.call('list_actions')['actions']}
+        self.assertEqual(listed['ir_ssh_keys']['policy_exemptions'], ['/root/.ssh/', '/home/*/.ssh/'])
+        # a write action never gets the exemption, even if one is stored
+        with self.app.app_context():
+            keys = m.Action.query.filter_by(name='ir_ssh_keys').one()
+            keys.risk = 'write'
+            self.db.session.commit()
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'denied by policy'):
+            self.call('run_action', 'web1', 'ir_ssh_keys', {})
+        # exemptions are per path: another protected path in the same action is still refused
+        with self.app.app_context():
+            keys = m.Action.query.filter_by(name='ir_ssh_keys').one()
+            keys.risk = 'read'
+            keys.command_template += '; cat /etc/shadow'
+            self.db.session.commit()
+        with self.assertRaisesRegex(self.svc.AgentDenied, '/etc/shadow is (denied|blocked)'):
+            self.call('run_action', 'web1', 'ir_ssh_keys', {})
+
+    def test_action_form_exemptions(self):
+        self.login()
+        form = {'name': 'read_root_keys', 'title': 'Keys', 'command_template': 'ls -l /root/.ssh/authorized_keys',
+                'parameters': '[]', 'timeout_seconds': '30', 'risk': 'read', 'exempt_paths': ''}
+        page = self.client.post('/agents/actions/new', data=form).get_data(as_text=True)
+        self.assertIn('conflicts with the deny policy', page)
+        form['exempt_paths'] = '/root/.ssh/\n'
+        self.assertEqual(self.client.post('/agents/actions/new', data=form).status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(self.models.Action.query.filter_by(name='read_root_keys').one().exempt_paths(),
+                             ['/root/.ssh/'])
+        bad = dict(form, name='write_root_keys', risk='write')
+        self.assertIn('Only read actions can have policy exemptions',
+                      self.client.post('/agents/actions/new', data=bad).get_data(as_text=True))
+        broad = dict(form, name='everything', exempt_paths='/')
+        self.assertIn('too broad', self.client.post('/agents/actions/new', data=broad).get_data(as_text=True))
+        self.assertIn('policy exempt', self.client.get('/agents/actions').get_data(as_text=True))
+
+    def test_analyze_batches_tool(self):
+        m = self.models
+        with self.app.app_context():
+            cred_id = m.CredentialSet.query.one().id
+            web = m.HostGroup.query.filter_by(name='web').one()
+            for i in range(2, 5):
+                host = m.Host(name=f'web{i}', address=f'10.0.0.{10 + i}', credential_set_id=cred_id)
+                host.groups.append(web)
+                self.db.session.add(host)
+            self.db.session.commit()
+        self.grant('ir_auth_events')
+        stdout = ('REC\tlogin\tts=2026-12-03T10:00:00+00:00\tuser=intruder\tsrc=203.0.113.9\tresult=accepted\n'
+                  'REC\tlogin\tts=2026-12-03T10:01:00+00:00\tuser=deploy\tsrc=10.0.0.5\tresult=accepted\n')
+        self.fake_ssh(stdout=stdout)
+        batch = self.call('run_action_on_hosts', 'ir_auth_events', None, 'web', {}, 2000)
+        self.assertEqual(batch['summary'], {'succeeded': 4})
+        result = self.call('analyze_batches', [batch['batch_id']], 20, 3)
+        titles = ' | '.join(f['title'] for f in result['findings'])
+        self.assertIn('user intruder logged in to 4 hosts', titles)
+        self.assertIn('203.0.113.9 (public address)', titles)
+        self.assertEqual(result['runs'], 4)
+        self.assertIn('not verdicts', result['note'])
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'batch_ids'):
+            self.call('analyze_batches', ['not-a-batch'], 20, 3)
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'no runs of yours'):
+            self.call('analyze_batches', ['0123456789abcdef'], 20, 3)
 
 
 if __name__ == '__main__':

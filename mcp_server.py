@@ -272,6 +272,22 @@ async def list_runs(ctx: Context, status: str | None = None, limit: int = 20,
     return await _call(ctx, agent_service.tool_list_runs, status, limit, batch_id)
 
 
+@mcp.tool(annotations=READ_ONLY)
+async def analyze_batches(batch_ids: list[str], ctx: Context, window_minutes: int = 20,
+                          min_hosts: int = 3) -> dict[str, Any]:
+    """Correlate the results of your investigation batches across hosts (incident response).
+
+    Give the batch_id values returned by run_action_on_hosts for ir_* actions. Returns
+    findings ranked high/medium/low/info: the same user logging in to min_hosts or more
+    hosts within window_minutes, the same source address on several hosts, failed logins
+    followed by a success, binaries whose hash differs from hosts with the same package
+    version, files modified since their package was installed, items found on only a few
+    hosts (users, SSH keys, ports, persistence, modules, programs), and flags set by the
+    actions. Also returns hashes_to_check: distinct binary hashes to look up. Findings are
+    leads for the user to judge, not verdicts."""
+    return await _call(ctx, agent_service.tool_analyze_batches, batch_ids, window_minutes, min_hosts)
+
+
 @mcp.resource(SKILL_URI, name='subnet-whisperer-skill', title='How to work with Subnet Whisperer',
               description='Agent Skill: rules and playbooks (server health, Docker, Docker Compose)',
               mime_type='text/markdown')

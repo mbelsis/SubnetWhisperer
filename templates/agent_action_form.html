@@ -27,7 +27,7 @@
         <div class="col-12"><label class="form-label" for="description">Description (shown to the agent)</label>
             <textarea class="form-control" id="description" name="description" rows="2" maxlength="2000">{{ form.description }}</textarea></div>
         <div class="col-12"><label class="form-label" for="command_template">Command template</label>
-            <input class="form-control font-monospace" id="command_template" name="command_template" required maxlength="2000" value="{{ form.command_template }}" placeholder="tail -n {lines} -- {file}">
+            <input class="form-control font-monospace" id="command_template" name="command_template" required maxlength="4000" value="{{ form.command_template }}" placeholder="tail -n {lines} -- {file}">
             <div class="form-text">Write <code>{name}</code> where a parameter goes, as a separate word and not inside quotes; the value is quoted automatically. Use <code>--</code> before parameters so they cannot be read as options. Write <code>{{ '{{' }}</code> / <code>{{ '}}' }}</code> for literal braces.</div></div>
         <div class="col-12"><label class="form-label" for="parameters">Parameters (JSON)</label>
             <textarea class="form-control font-monospace" id="parameters" name="parameters" rows="8">{{ form.parameters }}</textarea>
@@ -43,6 +43,9 @@
         <div class="col-md-3"><label class="form-label" for="max_output_bytes">Max output (bytes)</label>
             <input class="form-control" id="max_output_bytes" name="max_output_bytes" type="number" min="0" value="{{ form.max_output_bytes }}" placeholder="default">
             <div class="form-text">Per stream; empty = AGENT_MAX_OUTPUT_BYTES.</div></div>
+        <div class="col-12"><label class="form-label" for="exempt_paths">Policy exemptions (read actions only)</label>
+            <textarea class="form-control font-monospace" id="exempt_paths" name="exempt_paths" rows="3" placeholder="/root/.ssh/authorized_keys&#10;/home/*/.ssh/authorized_keys">{{ form.exempt_paths }}</textarea>
+            <div class="form-text">Paths the <a href="{{ url_for('agent_policy') }}">deny policy</a> protects that this action may still read, one per line (same syntax as path rules; a folder ends with /). Use it for investigation actions that must look at protected places. Name exactly what the action reads, and prefer actions that print metadata (fingerprints, dates, sizes) rather than contents. Ignored for write actions.</div></div>
         <div class="col-md-2"><label class="form-label" for="risk">Risk</label>
             <select class="form-select" id="risk" name="risk">
                 <option value="read" {% if form.risk == 'read' %}selected{% endif %}>read: only looks</option>

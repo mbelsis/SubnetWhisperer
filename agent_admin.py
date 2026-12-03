@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 
 import agent_service
 import audit
-from agent_actions import (ACTION_NAME_RE, RISKS, check_command_policy, parse_parameters_json,
+from agent_actions import (ACTION_NAME_RE, MAX_TEMPLATE_LENGTH, RISKS, validate_exemptions, check_command_policy, parse_parameters_json,
                            validate_action, validate_policy_value)
 from app import admin_required, app, db
 from models import (Action, ActionRun, AgentGrant, AgentToken, CredentialSet, Host, HostGroup,
@@ -353,6 +353,7 @@ def _action_audit(action):
     return dict(action_name=action.name, command_template=action.command_template,
                 parameters=action.parameter_definitions() or None, use_sudo=action.use_sudo,
                 risk=action.risk, category=action.category, enabled=action.enabled,
+                policy_exemptions=action.exempt_paths() or None,
                 timeout_seconds=action.timeout_seconds)
 
 
@@ -373,19 +374,23 @@ def agent_action_edit(action_id=None):
         'enabled': action.enabled if action else False,
         'timeout_seconds': action.timeout_seconds if action else 30,
         'max_output_bytes': (action.max_output_bytes or '') if action else '',
+        'exempt_paths': '\n'.join(json.loads(action.policy_exempt_paths or '[]')) if action else '',
     }
     errors, warnings, preview = [], [], None
     if request.method == 'POST':
         form.update(
             name=_form_text('name', 64), title=_form_text('title', 120),
             description=_form_text('description', 2000),
-            command_template=(request.form.get('command_template') or '').strip()[:2000],
+            command_template=(request.form.get('command_template') or '').strip()[:MAX_TEMPLATE_LENGTH + 1],
             parameters=(request.form.get('parameters') or '').strip()[:20000] or '[]',
             use_sudo=request.form.get('use_sudo') == 'on', enabled=request.form.get('enabled') == 'on',
             risk=request.form.get('risk') if request.form.get('risk') in RISKS else 'read',
             category=_form_text('category', 64),
             timeout_seconds=request.form.get('timeout_seconds') or 30,
-            max_output_bytes=request.form.get('max_output_bytes') or '')
+            max_output_bytes=request.form.get('max_output_bytes') or '',
+            exempt_paths=(request.form.get('exempt_paths') or '')[:8000])
+        exempt = [line.strip() for line in form['exempt_paths'].splitlines() if line.strip()]
+        errors.extend(validate_exemptions(exempt, form['risk']))
         definitions, param_errors = parse_parameters_json(form['parameters'])
         errors.extend(param_errors)
         if not form['title']:
@@ -403,7 +408,7 @@ def agent_action_edit(action_id=None):
             more_errors, warnings, preview = validate_action(form['name'], form['command_template'], definitions)
             errors.extend(more_errors)
             if preview and not more_errors:
-                reason = _global_policy_conflict(preview)
+                reason = _global_policy_conflict(preview, exempt)
                 if reason:
                     errors.append(f"The command conflicts with the deny policy for all hosts: {reason}. "
                                   "Change the command or the policy.")
@@ -419,6 +424,7 @@ def agent_action_edit(action_id=None):
             action.use_sudo, action.enabled = form['use_sudo'], form['enabled']
             action.timeout_seconds, action.max_output_bytes = timeout, max_output or None
             action.risk, action.category = form['risk'], form['category'] or None
+            action.policy_exempt_paths = json.dumps(exempt) if exempt else None
             if is_new:
                 db.session.add(action)
             try:
@@ -500,10 +506,10 @@ def agent_run_detail(run_id):
 # Deny policy
 # ---------------------------------------------------------------------------
 
-def _global_policy_conflict(command):
+def _global_policy_conflict(command, exempt=()):
     rules = PolicyRule.query.filter_by(scope='global').all()
     return check_command_policy(command, [r.value for r in rules if r.kind == 'command'],
-                                [r.value for r in rules if r.kind == 'path'])
+                                [r.value for r in rules if r.kind == 'path'], exempt)
 
 
 @app.route('/agents/policy', methods=['GET', 'POST'])

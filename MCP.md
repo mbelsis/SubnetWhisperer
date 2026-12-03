@@ -149,7 +149,7 @@ its parameters. They never write commands themselves.
 
 ### 5.1 Starter actions
 
-On first start, 24 actions are created **disabled**. Review them and enable the ones you want.
+On first start, 55 actions are created **disabled**. Review them and enable the ones you want.
 After an upgrade, new starter actions are added once; actions you deleted are not re-created.
 
 | Category | Actions |
@@ -159,8 +159,104 @@ After an upgrade, new starter actions are added once; actions you deleted are no
 | Logs | `tail_log` (files under `/var/log/`) |
 | Docker | `docker_containers`, `docker_health`, `docker_stats`, `docker_logs`, `docker_log_errors`, `docker_restart` *(write)*, `docker_restart_failed` *(write)* |
 | Docker Compose | `compose_projects`, `compose_read`, `compose_validate`, `compose_write` *(write)*, `compose_apply` *(write)* |
+| Security audit | `security_audit` (summary in one call), `security_users`, `security_password_policy`, `security_auditd`, `security_logging`, `security_insecure_services`, `security_ssh`, `security_firewall`, `security_updates`, `security_suid_files`, `security_mac`, `security_kernel`, `security_failed_logins`, `security_cron` |
+| Incident investigation | `ir_triage` (one call), `ir_processes`, `ir_network`, `ir_sessions`, `ir_users`, `ir_ssh_keys`, `ir_persistence`, `ir_kernel_modules`, `ir_web_shells`, `ir_package_integrity`, `ir_binary_hashes`, `ir_recent_changes`, `ir_log_tampering`, `ir_audit_tampering`, `ir_firewall_tampering`, `ir_auth_events`, `ir_containers` |
 
-### 5.2 Creating your own action
+### 5.2 Security audit actions
+
+All 14 are read-only and run as root. Their output lines start with `OK`, `WARN`, `FAIL` or `INFO`, so a person or an agent can scan them. `security_audit` checks the most important item of each area in one call and ends with `== summary: N FAIL, N WARN, N OK`. Run it on a whole group with `run_action_on_hosts`, then use the detail actions where it finds problems:
+
+| Action | Checks |
+|---|---|
+| `security_users` | Accounts with a login shell, extra UID 0 accounts, sudo/wheel/admin members, empty passwords, locked accounts, last logins |
+| `security_password_policy` | `login.defs` ageing, pwquality, PAM lockout (`pam_faillock`) and history, expiry per user (`chage`) |
+| `security_auditd` | auditd installed, running and enabled; rule count; rules for passwd/group/shadow/sudoers, time changes, logins |
+| `security_logging` | rsyslog / syslog-ng / syslogd / journald running, **forwarding to a remote server and where**, journald storage, logrotate |
+| `security_insecure_services` | Telnet, FTP, TFTP, r-services, rpcbind/NFS, SNMP, NIS, X11: listening ports, services, processes, installed packages |
+| `security_ssh` | Effective sshd settings (`sshd -T`): root and password login, empty passwords, MaxAuthTries, X11, weak ciphers, MACs, key exchange |
+| `security_firewall` | Active firewall services, chain policies and rule counts (`iptables-save`) |
+| `security_updates` | Pending (security) updates for apt, dnf/yum, zypper, apk, from the lists as last refreshed; reboot required |
+| `security_suid_files` | Unusual SUID/SGID programs, world-writable folders without sticky bit, world-writable files, files without owner (root filesystem; can take a minute) |
+| `security_mac` | SELinux mode or AppArmor profiles |
+| `security_kernel` | ASLR, pointer and dmesg restrictions, ptrace, protected links, SUID core dumps, SYN cookies, redirects, source routing, rp_filter, IP forwarding |
+| `security_failed_logins` | Failed SSH logins in the last `hours` (default 24), top source addresses and user names, successful logins, current sessions |
+| `security_cron` | `/etc/crontab`, `cron.d`, cron folders, user crontabs, cron files changed in 7 days, systemd timers |
+
+They work with the default deny policy without exceptions:
+- **Password status** is read with `getent shadow`, not by opening `/etc/shadow`. Only user names are printed, never password hashes.
+  - This means the action reaches data the policy protects by path. If you do not want that, leave `security_users` disabled, or add the command rule `getent shadow`.
+  - On Alpine (musl), `getent` has no shadow database, so the check reports "not available".
+- **SSH settings** come from `sshd -T`, not from `/etc/ssh/`.
+- **Firewall rules** come from `iptables-save`, because `iptables`, `nft` and `ufw` are denied. Rules managed only by nftables are not listed.
+- **Cron** is read from the cron files, because `crontab` is denied.
+- **Sudo rules** are not read, because `/etc/sudoers` is denied.
+
+Output that looks like a secret (`password: ...`) is masked like all output. Crontabs can contain secrets, so think about who gets `security_cron`.
+
+### 5.3 Incident investigation actions
+
+17 read-only actions help a security team find signs of a break-in on many servers at once. They
+change nothing: no process is killed, no service restarted, nothing that would warn an attacker.
+Each prints human lines (`OK`, `WARN`, `FAIL`, `INFO`) and **records** for correlation:
+
+```
+REC<TAB>proc<TAB>pid=812<TAB>user=root<TAB>comm=.k<TAB>exe=/var/tmp/.k<TAB>flag=deleted_exe,tmp_exe,fake_kthread<TAB>args=[kworker/u8:2] -lk 4444
+```
+
+| Action | Looks for |
+|---|---|
+| `ir_triage` | The strongest signs in one call: programs running from deleted files, temporary folders or disguised as `[kernel threads]`, `ld.so.preload`, extra UID 0 accounts, shells with network sockets, `authorized_keys` and persistence files changed in 7 days, auditing off, emptied logs, history linked to `/dev/null`, promiscuous interfaces. Ends with a FAIL/WARN/OK count. |
+| `ir_processes` | Every running program with flags `deleted_exe`, `tmp_exe`, `fake_kthread`, `ld_preload_env`, `hidden_proc` (in `/proc` but not in `ps`); `ld.so.preload`; top CPU (miners) |
+| `ir_network` | Listeners and established connections with their program; shells or interpreters with sockets (reverse and bind shells); connections to common mining/backdoor ports; promiscuous interfaces; `/etc/hosts` and DNS servers |
+| `ir_sessions` | Who is logged in, SSH, screen and tmux sessions, last logins |
+| `ir_users` | Login and flagged accounts (`uid0`, `empty_password`, `system_shell`, `sudo_member`, `recent` password change); account changes found in the logs (new users, group additions, password changes). Never prints password hashes. |
+| `ir_ssh_keys` | Every `authorized_keys` of root and the users: fingerprint, type, comment, options (`command=` flagged), change date. Never prints the keys. |
+| `ir_persistence` | One record per file in systemd units, init scripts, `rc.local`, cron and at, shell startup files, `ld.so.preload`, udev, MOTD, sudoers, PAM; flags `recent`, `tmp_target` (runs something from `/tmp`, `/dev/shm`, a hidden folder), `suspicious_command` (reverse shells, download-and-run, base64); sudo `NOPASSWD` rules; timers |
+| `ir_kernel_modules` | Kernel taint; modules that are out-of-tree, unsigned or outside the kernel folder; modules in `/sys/module` but missing from `/proc/modules` |
+| `ir_web_shells` | Scripts changed recently under web roots and files with typical web-shell code |
+| `ir_package_integrity` | Files that differ from their package (`dpkg --verify`, `rpm -V`, `apk audit`), configuration excluded. Slow: minutes. |
+| `ir_binary_hashes` | SHA-256 of critical programs (sshd, sudo, su, login, ps, ls, ss, bash, cron, systemd, curl, ...) and `pam_unix.so`, with package and version |
+| `ir_recent_changes` | Timeline of files changed in the last `hours` in `/etc`, program and library folders, `/usr/local`, `/opt`, spools, `/boot`; every SUID/SGID file; file capabilities |
+| `ir_log_tampering` | Empty or missing `wtmp` and auth logs, journal verification, history files linked to `/dev/null` or emptied, suspicious commands in history (matching lines only), history disabled in startup files |
+| `ir_audit_tampering` | Auditing disabled or without rules, auditd start/stop times, `CONFIG_CHANGE` and `DAEMON_END` events, commands that stopped auditd |
+| `ir_firewall_tampering` | Filter policies and rule count, an `INPUT` rule accepting everything, firewall services started or stopped, firewall files changed, firewall commands in the logs |
+| `ir_auth_events` | Accepted SSH logins (user, source, method, key fingerprint), failed logins summed per source, sudo commands, su sessions |
+| `ir_containers` | Docker containers with privileged mode, host namespaces, `/` or Docker socket mounts; images |
+
+**Correlating many servers.** Run the actions on a group with `run_action_on_hosts`, then pass
+the batch ids to the MCP tool **`analyze_batches`**. It reads the records of the agent's own runs
+and returns findings across hosts, each with a severity, the hosts and the evidence:
+
+| Finding | Meaning |
+|---|---|
+| `login_spread` | The same user logged in to at least `min_hosts` hosts within `window_minutes`. A service or automation account, or someone moving between servers. Logins by the account Subnet Whisperer itself uses on those hosts are marked `own_account` with severity `info`. |
+| `source_spread` | One source address logged in to several hosts (`high` if the address is public) |
+| `password_spray`, `brute_force_success` | One source failing on several hosts; failures followed by a successful login |
+| `account_spread`, `account_change` | The same new user or group change on several hosts; one on a single host |
+| `hash_outlier`, `hash_mismatch` | A program whose SHA-256 differs from other hosts with the same package version |
+| `package_modified` | A file that differs from its package |
+| `rare` | A user, SSH key, listener, persistence file, program, module, SUID file or capability present on only a few hosts of the group (at most 20% of at least 3) |
+| `flag:<name>` | Suspicious properties reported by the hosts, merged across hosts |
+
+`analyze_batches` also returns `hashes_to_check`: the distinct hashes with path, package and
+version. **Servers never call out.** If the agent can browse the web, it looks the hashes up
+itself (for example VirusTotal, CIRCL hashlookup, the distribution's package checksums). Only
+hashes are sent, never files.
+
+Findings are leads, not verdicts. The agent reports them; people decide on containment. The
+skill's playbook "Investigate a possible break-in" walks an agent through this.
+
+**Protected paths.** Some checks must read places the default deny policy protects:
+`authorized_keys` under `/root/.ssh/` and `/home/*/.ssh/`, root's shell files and history,
+`/etc/sudoers`, and `/boot/`. These actions name the paths they need as **policy exemptions**
+(section 7), visible on the action's page. They print fingerprints, metadata and matching
+evidence lines, not key material or password hashes.
+
+**Limits.** A rootkit can make a server lie to `ps`, `ss`, `ls` and `sha256sum`: a clean result
+is weaker evidence than a dirty one, and differences between servers are the strongest signal.
+Log lines and file names may be written by an attacker; the agent treats them as data.
+
+### 5.4 Creating your own action
 
 Go to **Admin › Actions › New action** and fill in:
 
@@ -169,7 +265,7 @@ Go to **Admin › Actions › New action** and fill in:
 | **Name** | What agents call, for example `nginx_reload`. Lowercase letters, digits and `_`. |
 | **Title** and **Description** | Shown to the agent. Say what the action does and how to read its output. |
 | **Category** | Groups actions in the list and for agents, for example `Docker`. |
-| **Command template** | The command, with `{parameter}` placeholders. |
+| **Command template** | The command, with `{parameter}` placeholders. One line, at most 4000 characters. |
 | **Parameters (JSON)** | The parameter definitions, see below. |
 | **Risk** | `read` (only looks) or `write` (changes something). Shown to admins and agents. |
 | **Run as root (sudo)** | The whole command runs through `sudo sh -c`. The sudo password comes from the host's credential set and is sent on stdin. |
@@ -190,7 +286,7 @@ Parameters:
 ]
 ```
 
-### 5.3 Parameter types
+### 5.5 Parameter types
 
 | Type | Definition | Accepts |
 |---|---|---|
@@ -347,6 +443,20 @@ Example: allow `docker_restart` everywhere, but add `docker restart` for the hos
 **When a rule matches**, the run is refused: status `refused`, a log line and an audit event.
 The agent is told why. In a bulk run, only that host is refused; the others run.
 
+**Policy exemptions.** A **read** action can list paths it may use even though a global path
+rule denies them, in the field **Policy exemptions** of the action form (one path per line, the
+same syntax as path rules). Example: `ir_ssh_keys` lists `/root/.ssh/` and `/home/*/.ssh/` so it
+can print key fingerprints.
+- An exemption covers only the listed paths; any other denied path in the same command is still
+  refused, and command rules still apply.
+- Write actions cannot have exemptions; if an action is changed to `write`, its exemptions stop
+  applying.
+- Entries that cover everything (`/`, `*`, `/**`) are refused. At most 30 per action.
+- Actions with exemptions show a **policy exempt** badge in the action list and on the agent's
+  page, and the exemptions are returned by `list_actions`.
+- Path parameters resolved on the server (`readlink -f`) are checked against the same
+  exemptions.
+
 **Limit.** The policy checks what the command *says*. A command that reaches a denied path
 indirectly (for example `grep -r password /etc`) is not seen. Do not grant such broad actions,
 and keep the SSH account's own permissions tight.
@@ -447,8 +557,9 @@ template. It contains:
   - read before you write and check afterwards;
   - try write actions on one or two hosts before the rest;
   - report every change;
-- playbooks: checking server health, checking Docker health and restarting failed containers,
-  and fixing a compose service with a rollback plan;
+- playbooks: checking server health, auditing server security, investigating a possible
+  break-in across many servers, checking Docker health and restarting failed containers, and
+  fixing a compose service with a rollback plan;
 - what to do when no action fits: describe the action an admin could add.
 
 **Install it**
@@ -512,11 +623,12 @@ immediately. Agents that already installed the zip need the new version.
 |---|---|---|
 | `list_groups` | | Granted groups: name, description, number of hosts, actions allowed |
 | `list_hosts` | `group`, `limit` (≤1000, default 200), `offset` | `total` and hosts: name, description, groups, actions |
-| `list_actions` | | Actions: name, title, category, description, parameters, `risk`, `runs_as_root`, timeout |
+| `list_actions` | | Actions: name, title, category, description, parameters, `risk`, `runs_as_root`, `policy_exemptions`, timeout |
 | `run_action` | `host`, `action`, `parameters` | Run record: `run_id`, `status`, `exit_status`, `stdout`, `stderr`, `truncated`, `command`, `error`, timing |
 | `run_action_on_hosts` | `action`, `group` and/or `hosts`, `parameters`, `max_output_per_host` (200–16000) | `batch_id`, `summary` of statuses, one short result per host |
 | `get_run` | `run_id` | The full run record, including full output |
 | `list_runs` | `status`, `limit`, `batch_id` | The agent's own recent runs, without output |
+| `analyze_batches` | `batch_ids` (1–50), `window_minutes` (default 20), `min_hosts` (default 3) | Findings across hosts from the records of the agent's own incident-investigation runs (section 5.3), `hashes_to_check`, a summary by severity |
 
 Run statuses:
 - `succeeded`;
