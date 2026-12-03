@@ -44,6 +44,18 @@ From the repository root, with the app's virtualenv active (`source .venv/bin/ac
 python -m unittest discover -s tests -v
 ```
 
+## Agent Access End-to-End Test
+
+[tests/e2e/](tests/e2e/README.md) builds a lab of Debian, Rocky Linux 9, CentOS 7, Alpine and
+Docker hosts, configures agent access through the web UI and runs about 200 checks as an AI agent
+over MCP. It runs in CI (`.github/workflows/tests.yml`); locally:
+
+```bash
+uv sync
+tests/e2e/run.sh                  # about 15 minutes
+E2E_VMS=1 tests/e2e/run.sh        # also Ubuntu 24.04 and Rocky 9 VMs (Vagrant, VirtualBox)
+```
+
 ## Docker Integration Tests
 
 There is also a separate integration test layer that uses two real Linux SSH containers:

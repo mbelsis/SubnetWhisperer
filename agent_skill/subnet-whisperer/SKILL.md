@@ -47,7 +47,14 @@ an enum must be one of the listed values).
 - **Read before you write.** Check the current state with read actions before a `write`
   action, and check again afterwards to confirm the result.
 - **Start small on many servers.** For a write action across a group, run it on one or two
-  hosts first, check the result, then the rest.
+  hosts first, check the result, then the rest. The server enforces this too: in a bulk call
+  with a write action, the first hosts of your list are the canary and the others run only
+  if the canary succeeded, then in waves. Hosts not run come back as `skipped`, and the
+  result's `rollout` says why. Put hosts you know well first.
+- **When changes keep failing, stop.** After repeated failed changes the server pauses that
+  write action for you (the refusal says so). Find the cause on the failed hosts with
+  `get_run`, report it to the user, and do not try other actions to get the same change
+  done. An administrator resumes it.
 - **Say what you changed.** Summarise every write action you ran: host, action,
   parameters, result.
 
@@ -200,7 +207,8 @@ Example request: "Move all Linux servers to the new DNS servers 10.1.1.10 and 10
    hosts. For DNS, use a `test_name` that only the new servers can answer: an internal name,
    not one from `/etc/hosts`. Read the output: every check should say `OK`.
 3. **Roll out** to the remaining hosts with `run_action_on_hosts` (`hosts=[...]` for the
-   ones that still need it). Each action backs up, verifies and **undoes its own change**
+   ones that still need it). The server runs them in waves and stops if changes keep
+   failing; report `skipped` hosts and the `rollout.reason`. Each action backs up, verifies and **undoes its own change**
    when the check fails, so failed hosts are left as they were.
 4. **Verify**: run the read action again and `analyze_batches` with the new batch. A later
    batch wins for the same host, so the inventory shows the current state.

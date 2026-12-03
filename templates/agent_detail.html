@@ -12,6 +12,21 @@
     </div>
 </div>
 
+{% if paused %}
+<div class="alert alert-warning d-flex align-items-start">
+    <div class="me-3">
+        <strong>Write actions paused for this agent.</strong>
+        These changes failed {{ failure_limit }} or more times in the last {{ failure_window }} minutes, so the agent
+        cannot run them until the window has passed:
+        {% for name, n in paused|dictsort %}<code>{{ name }}</code> ({{ n }} failed){{ ', ' if not loop.last }}{% endfor %}.
+        Look at the failed runs first; resume when the cause is fixed.
+    </div>
+    <form method="POST" action="{{ url_for('agent_resume_writes', agent_id=agent.id) }}" class="ms-auto">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-warning text-nowrap" type="submit">Resume</button>
+    </form>
+</div>
+{% endif %}
 <div class="card mb-4">
     <div class="card-header">Grants: which actions this agent may run on which host groups</div>
     <div class="card-body">

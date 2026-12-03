@@ -131,7 +131,21 @@ def agent_detail(agent_id):
     runs = (ActionRun.query.filter_by(agent_token_id=agent.id)
             .order_by(ActionRun.id.desc()).limit(20).all())
     return render_template('agent_detail.html', agent=agent, groups=groups, actions=actions,
-                           granted=granted, runs=runs, now=datetime.utcnow())
+                           granted=granted, runs=runs, now=datetime.utcnow(),
+                           paused=agent_service.paused_write_actions(agent.id),
+                           failure_limit=agent_service.AGENT_WRITE_FAILURE_LIMIT,
+                           failure_window=agent_service.AGENT_WRITE_FAILURE_WINDOW_MINUTES)
+
+
+@app.route('/agents/<int:agent_id>/resume-writes', methods=['POST'])
+@admin_required
+def agent_resume_writes(agent_id):
+    agent = _get_agent_or_404(agent_id)
+    paused = agent_service.paused_write_actions(agent.id)
+    agent_service.resume_write_actions(agent.id)
+    audit.record('agent.resume_writes', 'agent', agent.id, agent=agent.name, actions=sorted(paused) or None)
+    flash('Earlier failures are forgotten: the paused write actions can run again.', 'success')
+    return redirect(url_for('agent_detail', agent_id=agent.id))
 
 
 @app.route('/agents/<int:agent_id>/grants', methods=['POST'])

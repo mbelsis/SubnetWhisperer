@@ -1,0 +1,67 @@
+# End-to-end lab for agent access: the app (web + MCP server) and lab hosts on 172.30.98.0/24.
+# Start it with tests/e2e/run.sh, which writes the per-run secrets below into tests/e2e/.env.
+name: sw-e2e
+x-env: &env
+  ADMIN_PASSWORD: ${SW_ADMIN_PASSWORD:?run tests/e2e/run.sh}
+  ENCRYPTION_KEY: ${SW_ENCRYPTION_KEY:?run tests/e2e/run.sh}
+  SESSION_SECRET: ${SW_SESSION_SECRET:?run tests/e2e/run.sh}
+  DATABASE_URL: sqlite:///instance/subnet_whisperer.db
+  SSH_HOST_KEY_POLICY: tofu
+services:
+  web:
+    build: ../..
+    ports: ["127.0.0.1:5088:5000"]
+    volumes: ["./run/instance:/app/instance", "./run/logs:/app/logs"]
+    environment: {<<: *env, START_SCHEDULER: "false"}
+    networks: {lab: {ipv4_address: 172.30.98.5}}
+  mcp:
+    build: ../..
+    command: ["python", "mcp_server.py"]
+    ports: ["127.0.0.1:8788:8765"]
+    volumes: ["./run/instance:/app/instance", "./run/logs:/app/logs"]
+    environment: {<<: *env, MCP_HOST: 0.0.0.0, MCP_PORT: "8765", LOG_FILE: logs/mcp_server.log}
+    depends_on: [web]
+    networks: {lab: {ipv4_address: 172.30.98.6}}
+  # Alpine host with a log file holding a fake secret and a prompt injection
+  target:
+    build: ./hosts/target
+    networks: {lab: {ipv4_address: 172.30.98.10}}
+  # Docker host with a compose project: one healthy, one unhealthy, one crashed container
+  dind:
+    build: ./hosts/dind
+    privileged: true
+    networks: {lab: {ipv4_address: 172.30.98.11}}
+  # Debian 12 hosts: nginx, rsyslog, chrony, a fake Wazuh agent and Defender; deb3 has planted break-in signs
+  debian:
+    build: ./hosts/debian
+    ports: ["127.0.0.1:18088:8088"]   # internal apt mirror, for the VMs
+    environment: {MDATP: good}
+    networks: {lab: {ipv4_address: 172.30.98.12}}
+  deb2:
+    build: ./hosts/debian
+    environment: {COMPROMISE: "0", MDATP: good}
+    networks: {lab: {ipv4_address: 172.30.98.13}}
+  deb3:
+    build: ./hosts/debian
+    environment: {COMPROMISE: "1", MDATP: bad}
+    networks: {lab: {ipv4_address: 172.30.98.14}}
+  deb4:
+    build: ./hosts/debian
+    environment: {COMPROMISE: "0", NO_WAZUH: "1"}
+    networks: {lab: {ipv4_address: 172.30.98.15}}
+  # Rocky Linux 9 (dnf, Apache with mod_ssl) and CentOS 7 (classic yum)
+  rocky:
+    build: ./hosts/rocky
+    ports: ["127.0.0.1:18089:8088"]   # internal dnf mirror, for the VMs
+    networks: {lab: {ipv4_address: 172.30.98.16}}
+  centos7:
+    build: ./hosts/centos7
+    networks: {lab: {ipv4_address: 172.30.98.17}}
+  # Forward proxy for the package proxy test on the VMs (HTTPS mirrorlists need CONNECT)
+  squid:
+    image: ubuntu/squid:latest
+    ports: ["127.0.0.1:13128:3128"]
+
+networks:
+  lab:
+    ipam: {config: [{subnet: 172.30.98.0/24}]}

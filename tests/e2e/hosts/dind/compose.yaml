@@ -1,0 +1,13 @@
+services:
+  web:
+    image: alpine:3.20
+    command: ["sh", "-c", "echo web started; while true; do echo request ok; sleep 5; done"]
+    healthcheck: {test: ["CMD", "true"], interval: 5s}
+    volumes: ["./html:/srv/html:ro"]
+  sick:
+    image: alpine:3.20
+    command: ["sh", "-c", "echo ERROR database connection refused; sleep 100000"]
+    healthcheck: {test: ["CMD", "false"], interval: 3s, retries: 1}
+  crasher:
+    image: alpine:3.20
+    command: ["sh", "-c", "echo FATAL config missing; exit 3"]

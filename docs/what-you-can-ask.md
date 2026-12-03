@@ -136,6 +136,21 @@ The agent first shows how many servers have which setting now. It changes one or
 servers, checks them, and then does the rest. It reports any server where the change did not
 work. On such a server the action has already put the old setting back.
 
+Subnet Whisperer also enforces this itself, so it does not depend on the agent being careful:
+the first servers are changed first, and the rest only if those worked. If changes keep
+failing, it stops, leaves the remaining servers untouched, and blocks that change for the agent
+until an administrator looks at it and presses **Resume** on the agent's page.
+
+For example, if you ask for a new DNS server on 50 servers and that DNS server does not answer:
+
+- the first 2 servers try it, see that names no longer resolve, and put the old setting back;
+- the other 48 are not touched, and the agent tells you which servers failed and why;
+- if the agent keeps trying and failing, Subnet Whisperer blocks that change for it until an
+  administrator presses **Resume**.
+
+If the change works on the first 2, the other 48 follow in groups of 20. The details and settings are
+in [MCP.md, section 6.5](../MCP.md#65-staged-rollout-on-many-servers).
+
 What can be changed this way:
 
 | Setting | Example request |

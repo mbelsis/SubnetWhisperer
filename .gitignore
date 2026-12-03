@@ -13,3 +13,7 @@ logs/
 migrations/__pycache__/
 tests/__pycache__/
 tests/.tmp/
+
+# End-to-end lab (tests/e2e/run.sh): run folder, per-run secrets, Vagrant state
+tests/e2e/run/
+tests/e2e/vms/.vagrant/

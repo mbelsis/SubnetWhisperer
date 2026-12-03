@@ -561,7 +561,16 @@ Differences from the proposal above:
   thread pool (`AGENT_PARALLEL_HOSTS`, default 20; at most
   `AGENT_MAX_HOSTS_PER_CALL`, default 1000, hosts per call), shares one
   `batch_id`, returns a status summary with output cut per host, and is
-  audited as one `run.batch` event instead of one event per host. Hosts that
+  audited as one `run.batch` event instead of one event per host. Write actions
+  on more hosts than `AGENT_ROLLOUT_CANARY_HOSTS` (2) are staged: the first
+  hosts of the list run as a canary and must all succeed (and at least one
+  must succeed), then waves of `AGENT_ROLLOUT_WAVE_HOSTS` (20); hosts not run
+  are `skipped`, and the result carries a `rollout` object. A per agent and
+  action failure budget (`AGENT_WRITE_FAILURE_LIMIT` failed changes in
+  `AGENT_WRITE_FAILURE_WINDOW_MINUTES`; a change failed when its command ran
+  and exited non-zero or timed out, not when the host was unreachable) stops
+  a rollout between waves and pauses the action for that agent in later
+  calls, until an admin resumes it (a timestamp in `app_settings`, audited). Hosts that
   are not granted or are refused by policy are listed as `refused` without
   stopping the rest. `list_groups`, and `list_hosts` with group filter and
   paging, were added for large fleets.

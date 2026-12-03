@@ -102,6 +102,7 @@ SubnetWhisperer/
 │   └── js/                   # Page scripts (common helpers, scan, results, theme)
 ├── templates/                # Jinja2 HTML templates
 ├── tests/                    # Unit smoke tests and Docker SSH integration tests
+│   └── e2e/                  # Agent access end to end: lab, run.sh, optional VMs
 │   ├── test_app.py
 │   ├── test_docker_integration.py
 │   ├── run_docker_integration.py
@@ -457,6 +458,7 @@ AI agents (Claude Code, Claude Desktop or any MCP client) can check and fix your
   - Compose edits that would add host access, such as privileged mode or host mounts, are refused.
   - NGINX edits that reach outside the web server, such as a log file in `/etc/cron.d/` or a proxy to the Docker socket, are refused.
 - **Bulk runs**: one call can run an action on a whole group of servers in parallel. There is no per-run approval: control comes from the rules above.
+- **Staged rollout**, enforced by the server for write actions: a canary of the first hosts must succeed before the others start, then waves; a rollout stops when changes keep failing, and an action that fails repeatedly is paused for that agent until an admin resumes it. See [MCP.md, 6.5](MCP.md#65-staged-rollout-on-many-servers).
 - **Agent Skill**: [`agent_skill/subnet-whisperer/SKILL.md`](agent_skill/subnet-whisperer/SKILL.md) teaches agents the workflow, the safety rules and playbooks. Download it from **Admin › Agent Setup** or let agents read it from the MCP server.
 - Every call and every refusal is logged (**Agent Activity**, the audit log, `logs/mcp_server.log`). A **kill switch** stops all agents at once.
 
@@ -615,6 +617,8 @@ To run pipelines while keeping the filter enabled, put them in a script on the t
 ## Testing
 
 See [TESTING.md](TESTING.md) and [tests/README.md](tests/README.md). Tests set `START_SCHEDULER=false`.
+
+Agent access is tested end to end against a lab of Debian, Ubuntu, Rocky Linux, CentOS, Alpine and Docker hosts: [tests/e2e/](tests/e2e/README.md). Unit tests and the end-to-end test run in GitHub Actions on every push and pull request.
 
 ## Troubleshooting
 

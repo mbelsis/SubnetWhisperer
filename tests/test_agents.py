@@ -1561,6 +1561,89 @@ class AgentAccessTestCase(unittest.TestCase):
             with self.assertRaisesRegex(self.svc.AgentDenied, 'too many hosts'):
                 self.call('run_action_on_hosts', 'disk_usage', None, 'web', None, 2000)
 
+    def staged_lab(self, failing=()):
+        """web1..web6 with disk_usage turned into a write action; hosts in `failing` exit 1."""
+        m = self.models
+        with self.app.app_context():
+            cred_id = m.CredentialSet.query.one().id
+            web = m.HostGroup.query.filter_by(name='web').one()
+            for i in range(2, 7):
+                host = m.Host(name=f'web{i}', address=f'10.0.0.{10 + i}', credential_set_id=cred_id)
+                host.groups.append(web)
+                self.db.session.add(host)
+            m.Action.query.filter_by(name='disk_usage').one().risk = 'write'
+            self.db.session.commit()
+        bad = {f'10.0.0.{10 + int(h[3:])}' for h in failing}
+        connected = []
+
+        def try_connect(ip, port, attempts, errors):
+            connected.append(ip)
+            client = mock.MagicMock()
+            client.ip = ip
+            return client, attempts[0]
+
+        def run_command(c, command, timeout=None, stdin_data=None, max_bytes=None):
+            fail = c.ip in bad
+            return {'exit_status': 1 if fail else 0, 'stdout': 'FAIL\n' if fail else 'OK\n', 'stderr': '',
+                    'timed_out': False}
+
+        for p in (mock.patch.object(self.svc.ssh_utils, '_try_connect', side_effect=try_connect),
+                  mock.patch.object(self.svc.ssh_utils, 'run_command', side_effect=run_command),
+                  mock.patch.object(self.svc.ssh_utils, 'check_sudo', return_value=(True, True))):
+            p.start()
+            self.addCleanup(p.stop)
+        return connected
+
+    def test_staged_rollout_canary_then_waves(self):
+        connected = self.staged_lab()
+        with mock.patch.object(self.svc, 'AGENT_ROLLOUT_WAVE_HOSTS', 3):
+            result = self.call('run_action_on_hosts', 'disk_usage', None, 'web', None, 2000)
+        self.assertEqual(result['summary'], {'succeeded': 6})
+        self.assertEqual(result['rollout'], {'staged': True, 'canary': ['web1', 'web2'], 'waves': 3, 'waves_run': 3,
+                                             'stopped': False, 'reason': None, 'skipped': 0})
+        self.assertEqual(connected[:2], ['10.0.0.11', '10.0.0.12'])  # the canary runs first
+        # read actions are not staged
+        with self.app.app_context():
+            self.models.Action.query.filter_by(name='disk_usage').one().risk = 'read'
+            self.db.session.commit()
+        self.assertNotIn('rollout', self.call('run_action_on_hosts', 'disk_usage', None, 'web', None, 2000))
+
+    def test_staged_rollout_stops_when_the_canary_fails(self):
+        connected = self.staged_lab(failing={'web2'})
+        result = self.call('run_action_on_hosts', 'disk_usage', ['web1', 'web2', 'web3', 'web4'], None, None, 2000)
+        by_host = {r['host']: r['status'] for r in result['results']}
+        self.assertEqual(by_host, {'web1': 'succeeded', 'web2': 'failed', 'web3': 'skipped', 'web4': 'skipped'})
+        self.assertTrue(result['rollout']['stopped'])
+        self.assertIn('canary hosts did not all succeed', result['rollout']['reason'])
+        self.assertEqual(sorted(connected), ['10.0.0.11', '10.0.0.12'])  # the others were never touched
+        self.assertIn('run.rollout_stopped', self.audit_actions())
+
+    def test_failure_budget_pauses_a_write_action_until_resumed(self):
+        self.staged_lab(failing={'web3', 'web4', 'web5'})
+        with mock.patch.object(self.svc, 'AGENT_WRITE_FAILURE_LIMIT', 2), \
+                mock.patch.object(self.svc, 'AGENT_ROLLOUT_CANARY_HOSTS', 1), \
+                mock.patch.object(self.svc, 'AGENT_ROLLOUT_WAVE_HOSTS', 1):
+            result = self.call('run_action_on_hosts', 'disk_usage', ['web1', 'web3', 'web4', 'web5', 'web6'],
+                               None, None, 2000)
+            statuses = [r['status'] for r in result['results']]
+            self.assertEqual(statuses, ['succeeded', 'failed', 'failed', 'skipped', 'skipped'])
+            self.assertIn('2 changes failed', result['rollout']['reason'])
+            # small calls cannot get around it: the action is paused for this agent
+            with self.assertRaisesRegex(self.svc.AgentDenied, 'disk_usage is paused for this agent'):
+                self.call('run_action', 'web6', 'disk_usage', {})
+            with self.assertRaisesRegex(self.svc.AgentDenied, 'is paused'):
+                self.call('run_action_on_hosts', 'disk_usage', ['web6'], None, None, 2000)
+            with self.app.app_context():
+                self.assertEqual(self.svc.paused_write_actions(self.agent_id), {'disk_usage': 2})
+            # the administrator sees it on the agent's page and resumes
+            self.login()
+            page = self.client.get(f'/agents/{self.agent_id}').get_data(as_text=True)
+            self.assertIn('Write actions paused', page)
+            self.client.post(f'/agents/{self.agent_id}/resume-writes')
+            self.assertEqual(self.call('run_action', 'web6', 'disk_usage', {})['status'], 'succeeded')
+            self.assertNotIn('Write actions paused', self.client.get(f'/agents/{self.agent_id}').get_data(as_text=True))
+        self.assertIn('agent.resume_writes', self.audit_actions())
+
     def test_list_groups_and_paged_hosts(self):
         groups = {g['name']: g for g in self.call('list_groups')['groups']}
         self.assertEqual(groups['web']['actions'], ['disk_usage', 'tail_log'])

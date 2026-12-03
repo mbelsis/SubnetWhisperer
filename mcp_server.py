@@ -252,7 +252,14 @@ async def run_action_on_hosts(action: str, ctx: Context, group: str | None = Non
     host names. Returns a summary of statuses and one short result per host (stdout cut
     to max_output_per_host characters, 200-16000); use get_run(run_id) for a host's full
     output. Hosts you have no grant for, or where the deny policy refuses the command,
-    are listed with status refused. For write actions, try one or two hosts first."""
+    are listed with status refused.
+
+    Write actions on more hosts than the canary are staged by the server: the first hosts
+    in your list (the canary, 2 by default) run first; the others start only if the canary
+    succeeded, then run in waves. The rollout stops when changes keep failing; hosts not
+    run are listed with status skipped, and the result has a rollout object with the
+    reason. Put hosts you know well first. After repeated failures a write action is paused
+    for you until an administrator resumes it: report the failed hosts to the user."""
     return await _call(ctx, agent_service.tool_run_action_on_hosts, action, hosts, group,
                        parameters, max_output_per_host)
 

@@ -1,0 +1,18 @@
+# Optional VMs for the end-to-end test: Ubuntu 24.04 and Rocky Linux 9 (SELinux enforcing).
+# See tests/e2e/README.md. Start with: vagrant up (from this folder)
+Vagrant.configure("2") do |config|
+  config.vm.define "ubu" do |m|
+    m.vm.box = "bento/ubuntu-24.04"
+    m.vm.hostname = "ubu"
+    m.vm.provision "shell", path: "ubu.sh"
+  end
+  config.vm.define "rockyvm" do |m|
+    m.vm.box = "bento/rockylinux-9"
+    m.vm.hostname = "rockyvm"
+    m.vm.provision "shell", path: "rockyvm.sh"
+  end
+  config.vm.provider "virtualbox" do |vb|
+    vb.memory = 2048
+    vb.cpus = 2
+  end
+end

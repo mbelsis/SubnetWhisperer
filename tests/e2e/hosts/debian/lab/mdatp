@@ -1,0 +1,17 @@
+#!/bin/sh
+# fake mdatp for the lab: answers from /etc/opt/microsoft/mdatp/lab.conf
+C=/etc/opt/microsoft/mdatp/lab.conf
+get() { sed -n "s/^$1=//p" "$C"; }
+case "$1 $2" in
+"health --field") v=$(get "$3"); if [ -n "$v" ]; then echo "$v"; else echo "Unknown field: $3" >&2; exit 1; fi;;
+"health --details")
+  case $3 in
+  definitions) for k in definitions_updated definitions_status definitions_version; do echo "$k : $(get $k)"; done;;
+  scheduled_scan) get scheduled_scan;;
+  esac;;
+"threat policy") echo "Threat type: potentially_unwanted_application"; echo "Action: $(get pua)";;
+"definitions update")
+  sed -i 's/^definitions_status=.*/definitions_status=up_to_date/; s/^definitions_updated_minutes_ago=.*/definitions_updated_minutes_ago=0/; s/^definitions_version=.*/definitions_version=1.421.100.0/; s/^healthy=.*/healthy=true/' "$C"
+  echo "Definitions updated successfully";;
+*) echo "usage: mdatp health|threat|definitions ..." >&2; exit 2;;
+esac

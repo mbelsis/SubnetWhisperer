@@ -1,0 +1,50 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.11"
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run python -m unittest discover -s tests
+        env:
+          START_SCHEDULER: "false"
+
+  # Agent access end to end: the app, the MCP server and 10 lab containers (Debian, Rocky 9,
+  # CentOS 7, Alpine, Docker-in-Docker). The optional VMs (E2E_VMS=1) are not run in CI.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.11"
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: tests/e2e/run.sh
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: |
+            tests/e2e/run/e2e.log
+            tests/e2e/run/compose.log
+            tests/e2e/run/logs/
+          retention-days: 14

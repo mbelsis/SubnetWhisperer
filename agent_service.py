@@ -60,6 +60,15 @@ AGENT_MAX_OUTPUT_BYTES = _env_int('AGENT_MAX_OUTPUT_BYTES', 64 * 1024, minimum=1
 # Bulk runs: hosts per run_action_on_hosts call, and how many run at the same time
 AGENT_MAX_HOSTS_PER_CALL = _env_int('AGENT_MAX_HOSTS_PER_CALL', 1000)
 AGENT_PARALLEL_HOSTS = _env_int('AGENT_PARALLEL_HOSTS', 20)
+# Staged rollout of write actions in bulk runs: the first hosts (canary) run first and must
+# succeed before the others start, then waves; 0 canary hosts turns staging off
+AGENT_ROLLOUT_CANARY_HOSTS = _env_int('AGENT_ROLLOUT_CANARY_HOSTS', 2, minimum=0)
+AGENT_ROLLOUT_WAVE_HOSTS = _env_int('AGENT_ROLLOUT_WAVE_HOSTS', 20)
+# Failure budget per agent and write action, across calls: after this many failed changes in
+# the window, the action is paused for that agent (0 turns it off)
+AGENT_WRITE_FAILURE_LIMIT = _env_int('AGENT_WRITE_FAILURE_LIMIT', 5, minimum=0)
+AGENT_WRITE_FAILURE_WINDOW_MINUTES = _env_int('AGENT_WRITE_FAILURE_WINDOW_MINUTES', 60)
+WRITE_RESUME_KEY = 'write_failures_reset:{}'
 # Timeout of the short checks run before an action (path resolution, reading a compose file)
 SSH_CHECK_TIMEOUT = 15
 
@@ -482,9 +491,83 @@ def host_refusal(host, plan, rules):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Staged rollout and the failure budget of write actions
+# ---------------------------------------------------------------------------
+
+def change_failed(run):
+    """The change itself failed: the command ran and exited non-zero, or timed out.
+    An unreachable host or a refusal is not counted: it says nothing about the change."""
+    return run.status == 'timed_out' or (run.status == 'failed' and run.exit_status is not None)
+
+
+def _failure_window_start(agent_id):
+    start = datetime.utcnow() - timedelta(minutes=AGENT_WRITE_FAILURE_WINDOW_MINUTES)
+    resumed = get_setting(WRITE_RESUME_KEY.format(agent_id))
+    if resumed:
+        try:
+            start = max(start, datetime.fromisoformat(resumed))
+        except ValueError:
+            pass
+    return start
+
+
+def write_failures(agent_id, action_name):
+    """Failed changes of one write action by one agent in the current window."""
+    return (ActionRun.query.filter(ActionRun.agent_token_id == agent_id, ActionRun.action_name == action_name,
+                                   ActionRun.requested_at >= _failure_window_start(agent_id),
+                                   db.or_(ActionRun.status == 'timed_out',
+                                          db.and_(ActionRun.status == 'failed', ActionRun.exit_status.isnot(None))))
+            .count())
+
+
+def paused_write_actions(agent_id):
+    """{action name: failures} for the write actions paused for this agent now."""
+    if not AGENT_WRITE_FAILURE_LIMIT:
+        return {}
+    rows = (db.session.query(ActionRun.action_name, db.func.count(ActionRun.id))
+            .join(Action, Action.name == ActionRun.action_name)
+            .filter(ActionRun.agent_token_id == agent_id, Action.risk == 'write',
+                    ActionRun.requested_at >= _failure_window_start(agent_id),
+                    db.or_(ActionRun.status == 'timed_out',
+                           db.and_(ActionRun.status == 'failed', ActionRun.exit_status.isnot(None))))
+            .group_by(ActionRun.action_name).all())
+    return {name: n for name, n in rows if n >= AGENT_WRITE_FAILURE_LIMIT}
+
+
+def resume_write_actions(agent_id):
+    """Admin: forget earlier failures, so paused write actions can run again."""
+    set_setting(WRITE_RESUME_KEY.format(agent_id), datetime.utcnow().isoformat())
+
+
+def failure_budget_refusal(agent, action):
+    if action.risk != 'write' or not AGENT_WRITE_FAILURE_LIMIT:
+        return None
+    n = write_failures(agent.id, action.name)
+    if n < AGENT_WRITE_FAILURE_LIMIT:
+        return None
+    return (f'{action.name} is paused for this agent: {n} changes failed in the last '
+            f'{AGENT_WRITE_FAILURE_WINDOW_MINUTES} minutes (limit {AGENT_WRITE_FAILURE_LIMIT}). Find out why on '
+            f'the failed hosts (get_run) and tell the user; an administrator can resume it on the agent\'s page, '
+            f'or it runs again when the window has passed')
+
+
+def _waves(targets, action):
+    """Host waves for a bulk run: write actions on more hosts than the canary run in stages."""
+    canary = AGENT_ROLLOUT_CANARY_HOSTS
+    if action.risk != 'write' or not canary or len(targets) <= canary:
+        return [targets], False
+    rest = targets[canary:]
+    size = AGENT_ROLLOUT_WAVE_HOSTS
+    return [targets[:canary]] + [rest[i:i + size] for i in range(0, len(rest), size)], True
+
+
 def tool_run_action(agent, source_ip, host_name, action_name, arguments):
     check_call_allowed(agent, source_ip, 'run_action')
     host, action = authorize(agent, source_ip, host_name, action_name)
+    paused = failure_budget_refusal(agent, action)
+    if paused:
+        deny(agent, source_ip, paused, 'run_action', host_name, action_name)
     plan = _prepare(agent, source_ip, 'run_action', action, arguments, host_name)
     rules = load_policy_rules()
     reason = host_refusal(host, plan, rules)
@@ -531,6 +614,9 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
     if len(names) > AGENT_MAX_HOSTS_PER_CALL:
         deny(agent, source_ip, f'too many hosts ({len(names)}); the limit per call is '
              f'{AGENT_MAX_HOSTS_PER_CALL}', tool, None, action_name)
+    paused = failure_budget_refusal(agent, action)
+    if paused:
+        deny(agent, source_ip, paused, tool, None, action_name)
     plan = _prepare(agent, source_ip, tool, action, arguments)
     rules = load_policy_rules()
     found = {h.name: h for h in Host.query.filter(Host.name.in_(names)).all()}
@@ -559,6 +645,8 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
 
     batch_id = secrets.token_hex(8)
     limit = max(200, min(int(max_output_per_host or 2000), 16000))
+    waves, staged = _waves(targets, action)
+    rollout = None
     if targets:
         audit.record('run.batch', 'batch', None, actor=agent.actor, source_ip=source_ip,
                      batch_id=batch_id, action_name=action.name, hosts=len(targets),
@@ -570,7 +658,7 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
                 try:
                     host = db.session.get(Host, host_id)
                     run = run_on_host(ref, source_ip, host, plan, rules, batch_id=batch_id, audit_each=False)
-                    return run.host_name, {
+                    return run.host_name, change_failed(run), {
                         'host': run.host_name, 'run_id': run.id, 'status': run.status,
                         'exit_status': run.exit_status, 'error': run.error_message,
                         'stdout': _clip(run.stdout, limit), 'stderr': _clip(run.stderr, limit // 2),
@@ -578,19 +666,54 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
                 finally:
                     db.session.remove()
 
+        id_names = {h.id: h.name for h in found.values()}
+        stop = None
+        done_waves = 0
         try:
             with ThreadPoolExecutor(max_workers=min(AGENT_PARALLEL_HOSTS, len(targets))) as pool:
-                for name, result in pool.map(work, targets):
-                    results[name] = result
+                for index, wave in enumerate(waves):
+                    outcomes = list(pool.map(work, wave))
+                    done_waves += 1
+                    for name, _failed, result in outcomes:
+                        results[name] = result
+                    if not staged or index == len(waves) - 1:
+                        continue
+                    failed = [name for name, f, _r in outcomes if f]
+                    if index == 0 and (failed or not any(r['status'] == 'succeeded' for _n, _f, r in outcomes)):
+                        stop = ('the canary hosts did not all succeed (' + ', '.join(
+                            f"{n}: {r['status']}" for n, _f, r in outcomes) + '): the other hosts were not changed')
+                    elif AGENT_WRITE_FAILURE_LIMIT and write_failures(agent.id, action.name) >= AGENT_WRITE_FAILURE_LIMIT:
+                        stop = (f'{write_failures(agent.id, action.name)} changes failed (limit '
+                                f'{AGENT_WRITE_FAILURE_LIMIT} in {AGENT_WRITE_FAILURE_WINDOW_MINUTES} minutes): '
+                                f'the remaining hosts were not changed')
+                    if stop:
+                        for host_id in [h for w in waves[index + 1:] for h in w]:
+                            name = id_names[host_id]
+                            results[name] = {'host': name, 'status': 'skipped', 'error': 'rollout stopped: ' + stop}
+                        break
         finally:
             concurrency_limiter.release(agent.id)
+        if staged:
+            skipped = sum(len(w) for w in waves[done_waves:])
+            rollout = {'staged': True, 'canary': [id_names[h] for h in waves[0]], 'waves': len(waves),
+                       'waves_run': done_waves, 'stopped': bool(stop), 'reason': stop, 'skipped': skipped}
+            agent_logger.log(logging.WARNING if stop else logging.INFO,
+                             "agent=%s ip=%s event=rollout batch=%s action=%s hosts=%s waves=%s/%s stopped=%s "
+                             "reason=%s", _q(agent.name), source_ip or '-', batch_id, action.name, len(targets),
+                             done_waves, len(waves), 'yes' if stop else 'no', _q(stop))
+            if stop:
+                audit.record('run.rollout_stopped', 'batch', None, actor=agent.actor, source_ip=source_ip,
+                             batch_id=batch_id, action_name=action.name, reason=stop, hosts_skipped=skipped)
 
     ordered = [results[n] for n in names if n in results]
     summary = defaultdict(int)
     for r in ordered:
         summary[r['status']] += 1
-    return {'batch_id': batch_id if targets else None, 'action': action.name, 'hosts': len(names),
-            'summary': dict(summary), 'results': ordered, 'note': UNTRUSTED_OUTPUT_NOTE}
+    response = {'batch_id': batch_id if targets else None, 'action': action.name, 'hosts': len(names),
+                'summary': dict(summary), 'results': ordered, 'note': UNTRUSTED_OUTPUT_NOTE}
+    if rollout:
+        response['rollout'] = rollout
+    return response
 
 
 # ---------------------------------------------------------------------------

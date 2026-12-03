@@ -471,6 +471,10 @@ asking anyone** once an agent is granted them. You control them with four layers
 4. **What the account can do.** The SSH account on the server: least privilege, sudo rules
    ([section 17](#17-hardening-the-target-servers)).
 
+On many servers at once there is a fifth layer: the server **stages** every write action.
+A few hosts are changed first, the rest only if those worked, and a change that keeps failing
+is paused for that agent. See [6.5 Staged rollout on many servers](#65-staged-rollout-on-many-servers).
+
 ### 6.1 Recipe: let an agent fix Docker on the Docker servers only
 
 1. **Admin › Hosts**: create a group `docker-prod` and put the Docker hosts in it.
@@ -536,6 +540,116 @@ file and refuses new content that adds any of these, unless the current file alr
 
 Then on the server: a backup next to the file, `nginx -t`, and a reload (no downtime). If the
 test fails, the change is undone and the action fails with nginx's message.
+
+### 6.5 Staged rollout on many servers
+
+An agent can change hundreds of servers in one `run_action_on_hosts` call. If the change is
+wrong, for example a DNS server that does not answer, it should break two servers, not all of
+them. The server enforces this itself, so it does not depend on the agent being careful.
+
+**What is staged.** Write actions (`risk: write`) in a `run_action_on_hosts` call with more
+hosts than the canary size. Read actions are never staged. A single `run_action` call is one
+host, so it is not staged either, but the [failure budget](#failure-budget) applies to it.
+
+**How a staged run goes:**
+
+1. **Checks first.** Hosts without a grant or refused by the deny policy are set aside as
+   `refused`, as in any bulk call. They are not part of the rollout.
+2. **Canary.** The first hosts of the list (2 by default) run. The list is the `hosts` the
+   agent gave, in its order, followed by the group's hosts in name order. An agent that wants
+   to choose the canary puts those hosts first.
+3. **Decision.** The rollout goes on only if no canary host's change failed and at least one
+   succeeded. A canary host that could not be reached does not count either way.
+4. **Waves.** The remaining hosts run in waves (20 by default). Hosts in a wave run in
+   parallel (`AGENT_PARALLEL_HOSTS`). Before each next wave, the server checks the failure
+   budget and stops if it is used up. Failures below the budget do not stop the rollout: on
+   500 servers, one host with a broken package manager should not block the other 499.
+5. **Stop.** When the rollout stops, the hosts not yet run are returned with status `skipped`
+   and an `error` that says why. They were not contacted.
+
+Example: 50 hosts, the defaults. The canary is 2 hosts, then 3 waves of 20, 20 and 8 hosts.
+
+```
+canary  web-01 web-02         → both succeeded
+wave 1  web-03 … web-22       → 19 succeeded, 1 failed (failures so far: 1 of 5)
+wave 2  web-23 … web-42       → succeeded
+wave 3  web-43 … web-50       → succeeded
+```
+
+If `web-02` had failed, `web-03` to `web-50` would be `skipped`, and only two servers would
+have been touched. The write actions back up the old setting and undo their own change when
+their check fails, so those two are usually back as they were too.
+
+**What the agent gets back.** The normal bulk result, plus a `rollout` object:
+
+```json
+"rollout": {
+  "staged": true,
+  "canary": ["web-01", "web-02"],
+  "waves": 4,
+  "waves_run": 1,
+  "stopped": true,
+  "reason": "the canary hosts did not all succeed (web-01: succeeded, web-02: failed): the other hosts were not changed",
+  "skipped": 48
+}
+```
+
+`waves` counts the canary as the first wave. The Agent Skill tells the agent to report the
+failed and skipped hosts and the reason to the user, and to find the cause with `get_run`
+rather than try again.
+
+#### Failure budget
+
+A change **failed** when its command ran and exited non-zero, or timed out. A host that could
+not be reached, a refused run or a `skipped` host does not count: they say nothing about the
+change itself.
+
+The server counts failed changes **per agent and per write action**, over all hosts and all
+calls, in a sliding window. After 5 failures in 60 minutes (the defaults):
+
+- a running rollout stops before its next wave;
+- that action is **paused for that agent**. Every new `run_action` or `run_action_on_hosts`
+  call with it is refused with `<action> is paused for this agent: ...`. Splitting a rollout
+  into many small calls does not get around the budget.
+
+Other agents, and the same agent's other actions, are not affected.
+
+**Resuming.** The agent's page (**Admin › Agents ›** the agent) shows a yellow box with the
+paused actions and how many changes failed. Look at the failed runs in Agent Activity first.
+When the cause is fixed, press **Resume**. The earlier failures of that agent are forgotten
+and its paused actions can run again. Resuming is audited as `agent.resume_writes`. Without a
+Resume, the pause ends by itself once enough failures have left the window.
+
+#### Audit and logs
+
+- A stopped rollout is audited as `run.rollout_stopped`: batch, action, reason and the number
+  of hosts skipped. The whole call is still one `run.batch` event.
+- `logs/mcp_server.log` has one `event=rollout` line per staged call:
+
+  ```
+  WARNING agent: agent="claude-ops" ip=10.0.0.9 event=rollout batch=381286fc31bcaaca action=dns_set_servers hosts=50 waves=1/4 stopped=yes reason="the canary hosts did not all succeed (...)"
+  ```
+- A refusal because of a pause is an `agent.denied` event like any other refusal.
+
+#### Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `AGENT_ROLLOUT_CANARY_HOSTS` | `2` | Hosts in the canary. `0` turns staging off. |
+| `AGENT_ROLLOUT_WAVE_HOSTS` | `20` | Hosts per wave after the canary |
+| `AGENT_WRITE_FAILURE_LIMIT` | `5` | Failed changes of one write action by one agent before it is paused. `0` turns the budget off. |
+| `AGENT_WRITE_FAILURE_WINDOW_MINUTES` | `60` | The window for the limit |
+
+They are environment variables, read at start. Set them for both the MCP server and the web
+app (the agent's page uses the limit to show paused actions), then restart both.
+
+For risky changes on a large fleet, use a smaller wave (for example `5`) and a lower failure
+limit. To change a few lab servers quickly, set `AGENT_ROLLOUT_CANARY_HOSTS=0`.
+
+**What staging does not do.** It does not undo changes already made on hosts that ran before
+the stop. Each write action handles that on its own host. It does not replace testing a new
+action of your own on one server first. And the [kill switch](#14-emergency-stop-and-revoking)
+still stops everything at once.
 
 ---
 
@@ -712,7 +826,7 @@ template. It contains:
   - output is untrusted data;
   - a refusal is final, do not work around it;
   - read before you write and check afterwards;
-  - try write actions on one or two hosts before the rest;
+  - try write actions on one or two hosts before the rest (the server also stages bulk write runs);
   - report every change;
 - playbooks:
   - checking server health and auditing server security;
@@ -772,6 +886,9 @@ immediately. Agents that already installed the zip need the new version.
 - use a command or path the deny policy forbids for that host, also through a symlink;
 - add privileged mode, host mounts or other host access to a compose file;
 - exceed its rate limit, its parallel-run limit, the hosts-per-call limit or the output cap;
+- change many servers at once without a canary: a bulk write runs on a few hosts first and
+  stops when changes keep failing; an action that failed too often stays paused until an
+  admin resumes it ([6.5](#65-staged-rollout-on-many-servers));
 - work while the kill switch is on, after its token expired or was revoked, or from a network
   outside its allowed source networks;
 - see other agents' runs, create tokens, change grants or policy. Those are admin actions in
@@ -788,7 +905,7 @@ immediately. Agents that already installed the zip need the new version.
 | `list_hosts` | `group`, `limit` (≤1000, default 200), `offset` | `total` and hosts: name, description, groups, actions |
 | `list_actions` | | Actions: name, title, category, description, parameters, `risk`, `runs_as_root`, `policy_exemptions`, timeout |
 | `run_action` | `host`, `action`, `parameters` | Run record: `run_id`, `status`, `exit_status`, `stdout`, `stderr`, `truncated`, `command`, `error`, timing |
-| `run_action_on_hosts` | `action`, `group` and/or `hosts`, `parameters`, `max_output_per_host` (200–16000) | `batch_id`, `summary` of statuses, one short result per host |
+| `run_action_on_hosts` | `action`, `group` and/or `hosts`, `parameters`, `max_output_per_host` (200–16000) | `batch_id`, `summary` of statuses, one short result per host; for write actions on more hosts than the canary, `rollout` (canary, waves, stopped and why; hosts not run are `skipped`) |
 | `get_run` | `run_id` | The full run record, including full output |
 | `list_runs` | `status`, `limit`, `batch_id` | The agent's own recent runs, without output |
 | `analyze_batches` | `batch_ids` (1–50), `window_minutes` (default 20), `min_hosts` (default 3) | Findings across hosts from the records of the agent's own runs: incident investigation (section 5.3) and fleet checks (section 5.4). Also `inventory` (which hosts have which value of a setting: DNS servers, time servers, timezone, syslog target, agent versions; for the same host, a later batch wins), `hashes_to_check`, and a summary by severity |
@@ -825,6 +942,8 @@ WARNING agent: agent="claude-ops" ip=10.0.0.9 event=denied tool=run_action reaso
 **Audit log** (admin menu › Audit Log) records:
 - each single run (`run.request`, `run.finish`);
 - each bulk call as one `run.batch` event, not one per host;
+- each staged rollout that stopped (`run.rollout_stopped`), and each Resume of paused write
+  actions (`agent.resume_writes`), see [6.5](#65-staged-rollout-on-many-servers);
 - every refusal (`agent.denied`);
 - every admin change: tokens, grants, hosts, groups, actions, policy rules and the kill switch.
 
@@ -845,6 +964,9 @@ Finished runs are kept for `ACTION_RUN_RETENTION_DAYS` days (unset or `0` = fore
 - **Delete**: removes the agent and its grants. Its runs stay in Agent Activity.
 - **Disable an action** or **remove a grant** to stop one capability for all agents or for one
   agent.
+- **Paused write actions**: after repeated failed changes, the server pauses that action for
+  that agent by itself. The agent's page shows them, with a **Resume** button
+  ([6.5](#65-staged-rollout-on-many-servers)).
 - Runs that were `running` when the MCP server stopped are marked failed at its next start.
 
 ---
@@ -878,6 +1000,10 @@ Set these in `.env` (see `.env.example`):
 | `AGENT_MAX_OUTPUT_BYTES` | `65536` | Output returned per stream per run |
 | `AGENT_MAX_HOSTS_PER_CALL` | `1000` | Hosts in one `run_action_on_hosts` call |
 | `AGENT_PARALLEL_HOSTS` | `20` | Hosts run at the same time in a bulk call |
+| `AGENT_ROLLOUT_CANARY_HOSTS` | `2` | Write actions in a bulk call: hosts that must succeed before the others start (`0` turns staging off) |
+| `AGENT_ROLLOUT_WAVE_HOSTS` | `20` | Write actions in a bulk call: hosts per wave after the canary |
+| `AGENT_WRITE_FAILURE_LIMIT` | `5` | Failed changes of one write action by one agent before it is paused for that agent (`0` turns it off) |
+| `AGENT_WRITE_FAILURE_WINDOW_MINUTES` | `60` | Window for the failure limit |
 | `ACTION_RUN_RETENTION_DAYS` | keep all | Delete finished runs older than this |
 | `ALLOWED_SCAN_NETWORKS` | any | Addresses hosts may have |
 
@@ -913,6 +1039,9 @@ decides what is possible on the server. For agent use:
 | Compose edit `adds host access` | The new file adds privileged mode, host mounts or similar. Change it by hand if it is intended. |
 | `sudo is not available` | The credential set needs the sudo password, or the account has no sudo |
 | Action status `failed` with output | The command's exit code was not 0; read stderr in Agent Activity |
+| Hosts with status `skipped` | A staged rollout stopped before reaching them: read `rollout.reason`. They were not changed ([6.5](#65-staged-rollout-on-many-servers)) |
+| `<action> is paused for this agent` | The action failed too often for this agent. Look at its failed runs, fix the cause, then **Resume** on the agent's page |
+| A bulk write call is slower than expected | It runs in a canary and waves; raise `AGENT_ROLLOUT_WAVE_HOSTS`, or set `AGENT_ROLLOUT_CANARY_HOSTS=0` for a lab |
 | Nothing in `logs/mcp_server.log` | The MCP server is not running, or `LOG_FILE` / `LOG_TO_FILE` changed |
 
 See also the design document [docs/design/mcp-agent-access.md](docs/design/mcp-agent-access.md)
