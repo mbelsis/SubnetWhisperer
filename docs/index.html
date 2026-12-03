@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subnet Whisperer: Open Source SSH Subnet Scanner, Server Audit and MCP Agent Access</title>
+<meta name="description" content="Subnet Whisperer is a free, open source web app that scans subnets over SSH, runs commands on many Linux servers in parallel, profiles and audits them, keeps credentials encrypted, and lets AI agents operate servers safely through MCP.">
+<meta name="keywords" content="subnet scanner, SSH scanner, run commands on multiple servers, Linux server audit, security audit, incident response, break-in detection, MCP server, Model Context Protocol, AI agents, Claude, DevOps, open source, self-hosted">
+<meta name="author" content="Meletis Belsis">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta name="theme-color" content="#1c2333">
+<link rel="canonical" href="https://mbelsis.github.io/SubnetWhisperer/">
+<link rel="icon" type="image/png" sizes="64x64" href="assets/favicon-64.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Subnet Whisperer">
+<meta property="og:title" content="Subnet Whisperer: open source SSH subnet scanner with safe AI agent access (MCP)">
+<meta property="og:description" content="Scan subnets, run commands on many servers, audit security and hunt for break-ins. Encrypted credentials. AI agents work through admin-defined actions over MCP and never see a password.">
+<meta property="og:url" content="https://mbelsis.github.io/SubnetWhisperer/">
+<meta property="og:image" content="https://mbelsis.github.io/SubnetWhisperer/assets/logo-512.jpg">
+<meta property="og:image:alt" content="Subnet Whisperer logo: a glowing hexagon of connected network nodes">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Subnet Whisperer: open source SSH subnet scanner with MCP agent access">
+<meta name="twitter:description" content="Scan subnets, run commands on many servers, audit security, and let AI agents operate servers safely through MCP.">
+<meta name="twitter:image" content="https://mbelsis.github.io/SubnetWhisperer/assets/logo-512.jpg">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Subnet Whisperer",
+  "applicationCategory": "DeveloperApplication",
+  "applicationSubCategory": "Network and server administration",
+  "operatingSystem": "Linux, macOS, Docker",
+  "description": "Open source web app to scan subnets over SSH, run commands on many servers in parallel, profile and audit servers, store credentials encrypted, and give AI agents safe access to servers through the Model Context Protocol (MCP).",
+  "url": "https://mbelsis.github.io/SubnetWhisperer/",
+  "downloadUrl": "https://github.com/mbelsis/SubnetWhisperer",
+  "codeRepository": "https://github.com/mbelsis/SubnetWhisperer",
+  "programmingLanguage": "Python",
+  "image": "https://mbelsis.github.io/SubnetWhisperer/assets/logo-512.jpg",
+  "screenshot": "https://mbelsis.github.io/SubnetWhisperer/assets/mainscreen1.jpg",
+  "isAccessibleForFree": true,
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "author": { "@type": "Person", "name": "Meletis Belsis", "url": "https://github.com/mbelsis" },
+  "featureList": [
+    "Parallel SSH scanning of IPv4 and IPv6 subnets, CIDR blocks and ranges",
+    "Password and SSH key authentication, sudo support, credential sets",
+    "Reusable command templates and server profiling",
+    "Result filtering, charts and CSV, JSON and PDF export",
+    "Scheduled scans",
+    "Credentials encrypted with Fernet, user passwords hashed with bcrypt",
+    "MCP server for AI agents with grants, a deny policy and audit logging",
+    "Security audit and incident investigation actions"
+  ]
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "Is Subnet Whisperer free and open source?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Yes. The source code is on GitHub at github.com/mbelsis/SubnetWhisperer. It is free for any use as long as you keep the original copyright statement and a link to the author's GitHub account." }
+    },
+    {
+      "@type": "Question",
+      "name": "How are SSH passwords and private keys stored?",
+      "acceptedAnswer": { "@type": "Answer", "text": "SSH passwords, private keys, key passphrases and sudo passwords are encrypted in the database with Fernet (AES-128-CBC with an HMAC-SHA256 signature). The key comes from the ENCRYPTION_KEY variable or a key file with mode 600. Saved secrets are never shown again. App user passwords are stored only as bcrypt hashes." }
+    },
+    {
+      "@type": "Question",
+      "name": "Can AI agents see my SSH credentials?",
+      "acceptedAnswer": { "@type": "Answer", "text": "No. Agents connect to the MCP server with their own token and can only run actions an administrator defined and granted. Subnet Whisperer opens the SSH connection itself; the agent never receives a password, key or sudo password." }
+    },
+    {
+      "@type": "Question",
+      "name": "Which AI agents work with the MCP server?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Any client that supports the Model Context Protocol over Streamable HTTP, for example Claude Code and Claude Desktop. An Agent Skill that teaches agents the workflow and safety rules is included." }
+    },
+    {
+      "@type": "Question",
+      "name": "How do I install Subnet Whisperer?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Clone the GitHub repository and run ./docker-start.sh to start it with Docker, or run ./setup.sh for a local Python 3.11+ install. Then open the web interface and log in as admin with the first-run password." }
+    }
+  ]
+}
+</script>
+
+<style>
+:root {
+  --bg: #1c2333;
+  --bg-deep: #121826;
+  --surface: #232b3e;
+  --surface-2: #2b3348;
+  --border: #39425a;
+  --text: #f2f5fa;
+  --muted: #a8b2c7;
+  --purple: #8a6cff;
+  --purple-strong: #6e4cff;
+  --green: #5fd38a;
+  --cyan: #28b9dc;
+  --glow: #3ea6ff;
+  --pink: #e05ab2;
+  --warn: #f0b84a;
+  --radius: 12px;
+  --maxw: 1160px;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--glow); }
+img { max-width: 100%; height: auto; display: block; }
+.grid > *, .split > *, .hero .container > *, .shots > * { min-width: 0; }
+.nav .btn-sm { white-space: nowrap; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+code { color: var(--pink); font-size: .92em; }
+.container { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
+.skip { position: absolute; left: -999px; }
+.skip:focus { left: 12px; top: 12px; background: var(--purple); color: #fff; padding: 8px 12px; border-radius: 6px; z-index: 10; }
+
+/* Navigation */
+header.nav {
+  position: sticky; top: 0; z-index: 5;
+  background: rgba(18, 24, 38, .88);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--border);
+}
+.nav .container { display: flex; align-items: center; justify-content: space-between; height: 64px; gap: 16px; }
+.brand { display: flex; align-items: center; gap: 10px; color: var(--text); text-decoration: none; font-weight: 700; font-size: 1.1rem; }
+.brand img { width: 34px; height: 34px; border-radius: 8px; }
+.nav ul { display: flex; gap: 22px; list-style: none; margin: 0; padding: 0; }
+.nav ul a { color: var(--muted); text-decoration: none; font-weight: 500; font-size: .95rem; }
+.nav ul a:hover { color: var(--text); }
+@media (max-width: 860px) { .nav ul { display: none; } }
+
+/* Buttons */
+.btn {
+  display: inline-flex; align-items: center; gap: 10px;
+  padding: 12px 22px; border-radius: 10px;
+  font-weight: 600; text-decoration: none; font-size: 1rem;
+  transition: transform .15s ease, box-shadow .15s ease, background .15s ease;
+}
+.btn svg { width: 20px; height: 20px; flex: none; }
+.btn-primary { background: var(--purple-strong); color: #fff; box-shadow: 0 6px 24px rgba(110, 76, 255, .35); }
+.btn-primary:hover { background: var(--purple); transform: translateY(-1px); }
+.btn-outline { border: 1px solid var(--border); color: var(--text); background: var(--surface); }
+.btn-outline:hover { border-color: var(--glow); }
+.btn-sm { padding: 8px 14px; font-size: .9rem; }
+
+/* Hero */
+.hero {
+  position: relative; overflow: hidden;
+  padding: 88px 0 72px;
+  background:
+    radial-gradient(800px 380px at 50% 105%, rgba(62, 166, 255, .22), transparent 70%),
+    radial-gradient(600px 300px at 85% 0%, rgba(138, 108, 255, .18), transparent 70%),
+    linear-gradient(180deg, var(--bg-deep), var(--bg));
+}
+.hero .container { display: grid; grid-template-columns: 1.25fr .75fr; gap: 48px; align-items: center; }
+@media (max-width: 900px) { .hero .container { grid-template-columns: 1fr; text-align: center; } .hero-logo { order: -1; } }
+.badge {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 6px 12px; border-radius: 999px;
+  background: rgba(95, 211, 138, .12); border: 1px solid rgba(95, 211, 138, .4);
+  color: var(--green); font-weight: 600; font-size: .85rem;
+}
+.hero h1 { font-size: clamp(2.2rem, 5vw, 3.5rem); line-height: 1.1; margin: 18px 0 16px; letter-spacing: -.02em; }
+.hero h1 span { background: linear-gradient(90deg, var(--glow), var(--purple)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.hero p.lead { font-size: 1.2rem; color: var(--muted); margin: 0 0 30px; max-width: 640px; }
+@media (max-width: 900px) { .hero p.lead { margin-left: auto; margin-right: auto; } }
+.cta { display: flex; gap: 14px; flex-wrap: wrap; }
+@media (max-width: 900px) { .cta { justify-content: center; } }
+.hero-logo img {
+  width: 100%; max-width: 380px; margin: 0 auto;
+  border-radius: 28px;
+  box-shadow: 0 0 0 1px var(--border), 0 20px 80px rgba(62, 166, 255, .28);
+}
+.hero-facts { display: flex; gap: 22px; flex-wrap: wrap; margin-top: 30px; color: var(--muted); font-size: .93rem; }
+.hero-facts span { display: inline-flex; align-items: center; gap: 6px; }
+.hero-facts svg { width: 16px; height: 16px; color: var(--green); }
+@media (max-width: 900px) { .hero-facts { justify-content: center; } }
+
+/* Sections */
+section { padding: 84px 0; }
+section.alt { background: var(--bg-deep); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.eyebrow { color: var(--glow); font-weight: 700; text-transform: uppercase; letter-spacing: .12em; font-size: .8rem; margin: 0 0 10px; }
+h2 { font-size: clamp(1.7rem, 3.4vw, 2.4rem); line-height: 1.2; margin: 0 0 14px; letter-spacing: -.01em; }
+.section-intro { color: var(--muted); font-size: 1.1rem; max-width: 760px; margin: 0 0 44px; }
+h3 { font-size: 1.15rem; margin: 0 0 8px; }
+
+.grid { display: grid; gap: 20px; }
+.grid-3 { grid-template-columns: repeat(3, 1fr); }
+.grid-2 { grid-template-columns: repeat(2, 1fr); }
+@media (max-width: 960px) { .grid-3 { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 640px) { .grid-3, .grid-2 { grid-template-columns: 1fr; } }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 26px; transition: border-color .2s, transform .2s;
+}
+.card:hover { transform: translateY(-2px); }
+.card p { color: var(--muted); margin: 0; }
+.card.purple:hover { border-color: var(--purple); }
+.card.green:hover { border-color: var(--green); }
+.card.cyan:hover { border-color: var(--cyan); }
+.icon {
+  width: 46px; height: 46px; border-radius: 10px;
+  display: grid; place-items: center; margin-bottom: 16px;
+}
+.icon svg { width: 24px; height: 24px; }
+.icon.purple { background: rgba(138, 108, 255, .15); color: var(--purple); }
+.icon.green { background: rgba(95, 211, 138, .14); color: var(--green); }
+.icon.cyan { background: rgba(40, 185, 220, .15); color: var(--cyan); }
+.icon.blue { background: rgba(62, 166, 255, .15); color: var(--glow); }
+
+/* Screenshots */
+.shots { display: grid; grid-template-columns: repeat(2, 1fr); gap: 22px; }
+@media (max-width: 760px) { .shots { grid-template-columns: 1fr; } }
+figure { margin: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+figure img { border-bottom: 1px solid var(--border); }
+figcaption { padding: 12px 16px; color: var(--muted); font-size: .93rem; }
+
+/* Security */
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: start; }
+@media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; font-size: .95rem; }
+th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { background: var(--surface-2); font-weight: 600; }
+tr:last-child td { border-bottom: none; }
+td.ok { color: var(--green); font-weight: 600; }
+@media (max-width: 520px) { th, td { padding: 10px; font-size: .88rem; } }
+ul.checks { list-style: none; padding: 0; margin: 0; display: grid; gap: 14px; }
+ul.checks li { display: grid; grid-template-columns: 24px 1fr; gap: 10px; color: var(--muted); }
+ul.checks li strong { color: var(--text); }
+ul.checks svg { width: 20px; height: 20px; color: var(--green); margin-top: 3px; }
+
+/* MCP */
+.mcp-flow { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 0 0 48px; counter-reset: step; }
+@media (max-width: 900px) { .mcp-flow { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 520px) { .mcp-flow { grid-template-columns: 1fr; } }
+.step { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; position: relative; }
+.step::before {
+  counter-increment: step; content: counter(step);
+  display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%;
+  background: var(--purple-strong); color: #fff; font-weight: 700; margin-bottom: 12px;
+}
+.step p { color: var(--muted); margin: 0; font-size: .95rem; }
+pre {
+  background: #0f1420; border: 1px solid var(--border); border-radius: 10px;
+  padding: 18px; overflow-x: auto; color: #dfe6f3; font-size: .88rem; line-height: 1.55; margin: 0;
+}
+pre .c { color: #7f8aa3; }
+pre .k { color: var(--green); }
+pre .s { color: #f0b84a; }
+.callout {
+  border-left: 4px solid var(--glow); background: rgba(62, 166, 255, .08);
+  padding: 16px 20px; border-radius: 0 10px 10px 0; color: var(--muted); margin-top: 28px;
+}
+.callout strong { color: var(--text); }
+.tags { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.tags span { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 3px 9px; font-size: .82rem; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+
+/* Open source */
+.oss {
+  text-align: center;
+  background:
+    radial-gradient(700px 300px at 50% 0%, rgba(138, 108, 255, .2), transparent 70%),
+    var(--bg-deep);
+  border-top: 1px solid var(--border);
+}
+.oss p { color: var(--muted); max-width: 700px; margin: 0 auto 30px; font-size: 1.1rem; }
+.oss .cta { justify-content: center; }
+
+/* FAQ */
+details { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 20px; margin-bottom: 12px; }
+summary { cursor: pointer; font-weight: 600; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary::after { content: "+"; float: right; color: var(--glow); font-weight: 700; }
+details[open] summary::after { content: "–"; }
+details p { color: var(--muted); margin: 12px 0 0; }
+
+footer { padding: 36px 0; border-top: 1px solid var(--border); color: var(--muted); font-size: .9rem; }
+footer .container { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; align-items: center; }
+footer a { color: var(--muted); }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="5" rx="1"/><rect x="2" y="17" width="6" height="5" rx="1"/><rect x="16" y="17" width="6" height="5" rx="1"/><path d="M12 7v5M5 17v-3h14v3"/></g></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M4 6l6 6-6 6M12 19h8"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 4v16h16M8 16v-5M12 16V8M16 16v-3"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></g></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></g></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g></symbol>
+    <symbol id="i-export" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 3v12M7 8l5-5 5 5M5 15v4a2 2 0 002 2h10a2 2 0 002-2v-4"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0M16 4.5a3.5 3.5 0 010 7M18 14.5a6.5 6.5 0 013.5 5.5"/></g></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6l8-3z"/></symbol>
+    <symbol id="i-robot" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01M9 17h6"/></g></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></g></symbol>
+    <symbol id="i-docker" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 12h16c1 0 2-1 2.5-2 .5 2-1 4-2.5 4-1 4-5 7-10 7-4 0-6-3-6-9z"/><path d="M6 12V9h3v3M9 9V6h3v6M12 9h3v3"/></g></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></g></symbol>
+    <symbol id="i-log" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 3h9l4 4v14H6z"/><path d="M9 11h7M9 15h7M9 19h4"/></g></symbol>
+  </defs>
+</svg>
+
+<header class="nav">
+  <div class="container">
+    <a class="brand" href="#top" aria-label="Subnet Whisperer home">
+      <img src="assets/favicon-64.png" alt="" width="34" height="34">
+      Subnet Whisperer
+    </a>
+    <nav aria-label="Main">
+      <ul>
+        <li><a href="#features">Features</a></li>
+        <li><a href="#security">Security</a></li>
+        <li><a href="#mcp">AI agents (MCP)</a></li>
+        <li><a href="#open-source">Open source</a></li>
+        <li><a href="#faq">FAQ</a></li>
+      </ul>
+    </nav>
+    <a class="btn btn-outline btn-sm" href="https://github.com/mbelsis/SubnetWhisperer" rel="noopener">
+      <svg aria-hidden="true"><use href="#i-github"/></svg> GitHub
+    </a>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero" id="top">
+    <div class="container">
+      <div>
+        <span class="badge"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg> Free &amp; open source · self-hosted</span>
+        <h1>Talk to every server on your subnet. <span>Let AI agents help, safely.</span></h1>
+        <p class="lead">Subnet Whisperer is an open source web app that scans subnets over SSH, runs commands on many Linux servers in parallel, profiles and audits them, and keeps your passwords and keys encrypted. Its built-in MCP server lets AI agents check, fix and investigate servers without ever seeing a credential.</p>
+        <div class="cta">
+          <a class="btn btn-primary" href="https://github.com/mbelsis/SubnetWhisperer" rel="noopener">
+            <svg aria-hidden="true"><use href="#i-github"/></svg> View on GitHub
+          </a>
+          <a class="btn btn-outline" href="#mcp">
+            <svg aria-hidden="true"><use href="#i-robot"/></svg> See the MCP features
+          </a>
+        </div>
+        <div class="hero-facts">
+          <span><svg aria-hidden="true"><use href="#i-check"/></svg> Python &amp; Flask</span>
+          <span><svg aria-hidden="true"><use href="#i-check"/></svg> Docker in one command</span>
+          <span><svg aria-hidden="true"><use href="#i-check"/></svg> Fernet-encrypted credentials</span>
+          <span><svg aria-hidden="true"><use href="#i-check"/></svg> Model Context Protocol</span>
+        </div>
+      </div>
+      <div class="hero-logo">
+        <img src="assets/logo-512.jpg" alt="Subnet Whisperer logo: a glowing blue hexagon of connected network nodes" width="512" height="512" fetchpriority="high">
+      </div>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="container">
+      <p class="eyebrow">What it does</p>
+      <h2>One place to reach, run and review your whole network</h2>
+      <p class="section-intro">Point Subnet Whisperer at a subnet, a range or a CSV list, and it connects to every host over SSH at the same time. It runs your commands, collects server details, and shows you the results with charts you can filter and export.</p>
+      <div class="grid grid-3">
+        <article class="card purple">
+          <div class="icon purple"><svg aria-hidden="true"><use href="#i-network"/></svg></div>
+          <h3>Subnet scanning</h3>
+          <p>Scan IPv4 and IPv6 addresses, CIDR subnets and ranges, or import targets from CSV. Multi-threaded, with limits on scan size and allowed networks.</p>
+        </article>
+        <article class="card green">
+          <div class="icon green"><svg aria-hidden="true"><use href="#i-terminal"/></svg></div>
+          <h3>Command execution over SSH</h3>
+          <p>Run custom commands or reusable templates on many servers at once, with sudo with or without a password, on any SSH port.</p>
+        </article>
+        <article class="card cyan">
+          <div class="icon cyan"><svg aria-hidden="true"><use href="#i-chart"/></svg></div>
+          <h3>Results analysis</h3>
+          <p>Filter results, see success rates in charts and statistics, and drill into each host's output.</p>
+        </article>
+        <article class="card purple">
+          <div class="icon purple"><svg aria-hidden="true"><use href="#i-key"/></svg></div>
+          <h3>Password or SSH key login</h3>
+          <p>Password or private-key authentication, including passphrase-protected keys. Save several credential sets and they are tried in priority order.</p>
+        </article>
+        <article class="card green">
+          <div class="icon green"><svg aria-hidden="true"><use href="#i-server"/></svg></div>
+          <h3>Server profiling</h3>
+          <p>Collect basic or detailed information about each server: operating system, hardware, disks, network, services and more, including root-only details through sudo.</p>
+        </article>
+        <article class="card cyan">
+          <div class="icon cyan"><svg aria-hidden="true"><use href="#i-export"/></svg></div>
+          <h3>Export</h3>
+          <p>Export results as CSV (protected against spreadsheet formula injection), JSON or PDF reports.</p>
+        </article>
+        <article class="card purple">
+          <div class="icon purple"><svg aria-hidden="true"><use href="#i-clock"/></svg></div>
+          <h3>Scheduled scans</h3>
+          <p>Set up recurring scans that a background scheduler runs for you, so the picture of your network stays current.</p>
+        </article>
+        <article class="card green">
+          <div class="icon green"><svg aria-hidden="true"><use href="#i-users"/></svg></div>
+          <h3>Users, roles and audit trail</h3>
+          <p>Login-protected interface with admin and non-admin roles, login throttling, an audit trail, a log file and automatic retention clean-up.</p>
+        </article>
+        <article class="card cyan">
+          <div class="icon cyan"><svg aria-hidden="true"><use href="#i-docker"/></svg></div>
+          <h3>Easy to run</h3>
+          <p>Start it with Docker in one command, or install it locally with Python 3.11+. SQLite by default, PostgreSQL supported. Dark and light themes.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="alt" id="screenshots" aria-labelledby="shots-title">
+    <div class="container">
+      <p class="eyebrow">Screenshots</p>
+      <h2 id="shots-title">See it in action</h2>
+      <p class="section-intro">A clean dark interface that keeps scanning, templates, results and schedules one click apart.</p>
+      <div class="shots">
+        <figure>
+          <img src="assets/mainscreen1.jpg" alt="Subnet Whisperer dashboard with subnet scanning, command execution and results analysis cards" width="1400" height="1056" loading="lazy">
+          <figcaption>Dashboard: scanning, command execution and results analysis</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/scanscreen.jpg" alt="Subnet scan form with targets, credentials and commands" width="1400" height="1097" loading="lazy">
+          <figcaption>Scan: targets, credentials and commands in one form</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/resultsscreen.jpg" alt="Scan results with statistics and per-host output" width="1400" height="847" loading="lazy">
+          <figcaption>Results: statistics, filtering and per-host output</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/scheduler.jpg" alt="Scheduled scans manager listing recurring scans" width="1400" height="875" loading="lazy">
+          <figcaption>Schedules: recurring scans run in the background</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="security">
+    <div class="container">
+      <p class="eyebrow">Security by design</p>
+      <h2>How your passwords and keys are stored</h2>
+      <p class="section-intro">Subnet Whisperer holds the keys to your servers, so it treats them that way. Secrets are encrypted at rest, never shown again after you save them, and masked in output and logs.</p>
+      <div class="split">
+        <div>
+          <table>
+            <caption class="skip">Where each kind of secret is stored and how it is protected</caption>
+            <thead><tr><th scope="col">Secret</th><th scope="col">Protection</th></tr></thead>
+            <tbody>
+              <tr><td>SSH passwords, private keys, key passphrases, sudo passwords</td><td class="ok">Encrypted with Fernet</td></tr>
+              <tr><td>App user passwords (including <code>admin</code>)</td><td class="ok">bcrypt hash only</td></tr>
+              <tr><td>AI agent tokens</td><td class="ok">SHA-256 hash only, shown once</td></tr>
+              <tr><td>Encryption key</td><td class="ok"><code>ENCRYPTION_KEY</code> or a key file with mode 600</td></tr>
+              <tr><td>Command output and logs</td><td class="ok">Secrets masked</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <ul class="checks">
+          <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Fernet encryption.</strong> Credentials are encrypted with Fernet from the Python <code>cryptography</code> library: AES-128 in CBC mode with an HMAC-SHA256 signature, so stored secrets can be neither read nor tampered with without the key.</span></li>
+          <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Your key, your control.</strong> Provide the key in <code>ENCRYPTION_KEY</code>, or let the app generate one on first start in a file only its owner can read. The app refuses to start with an invalid key.</span></li>
+          <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Write-only secrets.</strong> Saved passwords and keys are never displayed again. Leave the fields blank when editing to keep the stored values.</span></li>
+          <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Sudo password on stdin.</strong> It is never placed on a command line, and it is masked wherever it could appear.</span></li>
+          <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Host key checking.</strong> Trust on first use, strict or warn: you choose how unknown SSH host keys are handled.</span></li>
+          <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Hardened web app.</strong> CSRF protection, login throttling and lockout, and a localhost-only default bind (put HTTPS in front to reach it from other machines).</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="alt" id="mcp">
+    <div class="container">
+      <p class="eyebrow">AI agents through MCP</p>
+      <h2>Let AI agents operate your servers, without handing them the keys</h2>
+      <p class="section-intro">Subnet Whisperer includes a <strong>Model Context Protocol (MCP) server</strong>. AI agents such as Claude Code, Claude Desktop or any MCP client can check, fix and investigate your servers. It works like a privileged-access broker for agents: Subnet Whisperer opens the SSH connection, and the agent never sees an SSH password, key or sudo password.</p>
+
+      <div class="mcp-flow">
+        <div class="step"><h3>Define actions</h3><p>Admins write actions: command templates with typed, validated parameters. Agents pick an action and fill in values; they never write raw shell commands.</p></div>
+        <div class="step"><h3>Create a token</h3><p>Each agent gets its own token with an expiry, rate limit, concurrency limit and allowed source networks.</p></div>
+        <div class="step"><h3>Grant per group</h3><p>Grant actions per host group, including write actions only where that is acceptable, for example Docker restarts on the Docker servers.</p></div>
+        <div class="step"><h3>Connect the agent</h3><p>Add the server to your MCP client with the token. Every call, result and refusal is logged.</p></div>
+      </div>
+
+      <div class="grid grid-3">
+        <article class="card purple">
+          <div class="icon purple"><svg aria-hidden="true"><use href="#i-server"/></svg></div>
+          <h3>Health, services and logs</h3>
+          <p>Server health in one call, disk, memory, load, listening ports, failed systemd units, service status and restarts, and log tails under <code>/var/log</code>.</p>
+        </article>
+        <article class="card green">
+          <div class="icon green"><svg aria-hidden="true"><use href="#i-docker"/></svg></div>
+          <h3>Docker and Docker Compose</h3>
+          <p>Container health, stats and error logs, restarting failed containers, and safe Compose edits: validated before saving, backed up, and refused if they would add host access.</p>
+        </article>
+        <article class="card cyan">
+          <div class="icon cyan"><svg aria-hidden="true"><use href="#i-shield"/></svg></div>
+          <h3>Security audit</h3>
+          <p>Users and empty passwords, password policy, auditd, logging and log forwarding, telnet/FTP and other insecure services, SSH settings, firewall, updates, SUID files, SELinux/AppArmor, kernel settings, failed logins and cron.</p>
+        </article>
+        <article class="card purple">
+          <div class="icon purple"><svg aria-hidden="true"><use href="#i-search"/></svg></div>
+          <h3>Incident investigation</h3>
+          <p>Read-only break-in hunting across many servers: disguised or deleted-file processes, reverse shells, backdoor users and SSH keys, persistence, kernel modules, web shells, modified packages, and log, audit and firewall tampering.</p>
+        </article>
+        <article class="card green">
+          <div class="icon green"><svg aria-hidden="true"><use href="#i-chart"/></svg></div>
+          <h3>Correlation across hosts</h3>
+          <p>The <code>analyze_batches</code> tool spots the same user or address logging in to many servers within minutes, brute forces that worked, binaries whose hash differs from their peers, and things found on only a few hosts.</p>
+        </article>
+        <article class="card cyan">
+          <div class="icon cyan"><svg aria-hidden="true"><use href="#i-network"/></svg></div>
+          <h3>Bulk runs at scale</h3>
+          <p>One call runs an action on a whole group in parallel, up to a thousand hosts, with a short result per host and a batch id to follow up.</p>
+        </article>
+      </div>
+
+      <div class="split" style="margin-top:48px">
+        <div>
+          <h3>Guardrails instead of click-to-approve</h3>
+          <p style="color:var(--muted)">When an agent works on a thousand servers, a human cannot approve every run. Control comes from rules instead:</p>
+          <ul class="checks">
+            <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Deny policy.</strong> Commands and paths no agent may ever use, globally, per group or per host, for example <code>reboot</code>, <code>docker system prune</code>, <code>/etc/shadow</code> or <code>/root/</code>. Paths are checked again on the server after following symlinks.</span></li>
+            <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Read or write.</strong> Every action is marked, and write actions are granted separately.</span></li>
+            <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Kill switch.</strong> Stop all agents at once; revoke a single token any time.</span></li>
+            <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Full audit.</strong> Agent Activity page, audit log and an MCP log file, with secrets masked.</span></li>
+            <li><svg aria-hidden="true"><use href="#i-check"/></svg><span><strong>Untrusted output.</strong> Agents are told that server output is data, never instructions, to resist prompt injection from logs.</span></li>
+          </ul>
+        </div>
+        <div>
+          <h3>Connect Claude Code in one command</h3>
+          <pre><code><span class="c"># Add the MCP server with your agent token</span>
+<span class="k">claude</span> mcp add --transport http subnet-whisperer \
+  http://127.0.0.1:8765/mcp \
+  --header <span class="s">"Authorization: Bearer swa_..."</span></code></pre>
+          <p style="color:var(--muted);margin:18px 0 10px">Or any MCP client (Streamable HTTP):</p>
+          <pre><code>{
+  <span class="s">"mcpServers"</span>: {
+    <span class="s">"subnet-whisperer"</span>: {
+      <span class="s">"type"</span>: <span class="s">"http"</span>,
+      <span class="s">"url"</span>: <span class="s">"http://127.0.0.1:8765/mcp"</span>,
+      <span class="s">"headers"</span>: { <span class="s">"Authorization"</span>: <span class="s">"Bearer swa_..."</span> }
+    }
+  }
+}</code></pre>
+          <div class="tags" aria-label="MCP tools">
+            <span>list_groups</span><span>list_hosts</span><span>list_actions</span><span>run_action</span><span>run_action_on_hosts</span><span>get_run</span><span>list_runs</span><span>analyze_batches</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="callout">
+        <strong>Agent Skill included.</strong> A ready-made Agent Skill teaches agents the workflow, the safety rules and step-by-step playbooks: checking server health, auditing security, investigating a possible break-in, checking Docker and fixing a Compose service with a rollback plan. Download it from the Agent Setup page, or let agents read it straight from the MCP server.
+      </div>
+    </div>
+  </section>
+
+  <section id="use-cases" aria-labelledby="uc-title">
+    <div class="container">
+      <p class="eyebrow">Use cases</p>
+      <h2 id="uc-title">Built for admins, DevOps and security teams</h2>
+      <div class="grid grid-3" style="margin-top:32px">
+        <article class="card cyan">
+          <h3>Inventory and compliance</h3>
+          <p>Profile every server on a subnet and export the facts as CSV, JSON or PDF for audits and asset inventories.</p>
+        </article>
+        <article class="card purple">
+          <h3>Fleet operations</h3>
+          <p>Run the same check or fix on hundreds of servers at once, by hand or on a schedule, and let an agent handle routine Docker and service problems.</p>
+        </article>
+        <article class="card green">
+          <h3>Security and incident response</h3>
+          <p>Audit server hardening across groups, and when something looks wrong, have an agent sweep every host for signs of compromise and report back. People decide on containment.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="oss" id="open-source">
+    <div class="container">
+      <span class="badge"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg> Open Source</span>
+      <h2 style="margin-top:16px">Open source, self-hosted, yours</h2>
+      <p>Subnet Whisperer is an open source project. Read every line of the code, run it on your own infrastructure, and adapt it to your needs. It is free for any use as long as you keep the original copyright statement and a link to the author's GitHub account. Issues and contributions are welcome.</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="https://github.com/mbelsis/SubnetWhisperer" rel="noopener">
+          <svg aria-hidden="true"><use href="#i-github"/></svg> Get it on GitHub
+        </a>
+        <a class="btn btn-outline" href="https://github.com/mbelsis/SubnetWhisperer/blob/main/MCP.md" rel="noopener">
+          <svg aria-hidden="true"><use href="#i-log"/></svg> Read the MCP guide
+        </a>
+      </div>
+      <div style="max-width:640px;margin:40px auto 0;text-align:left">
+        <pre><code><span class="k">git</span> clone https://github.com/mbelsis/SubnetWhisperer.git
+<span class="k">cd</span> SubnetWhisperer
+./docker-start.sh        <span class="c"># then open http://localhost:5000</span></code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="faq" aria-labelledby="faq-title">
+    <div class="container" style="max-width:860px">
+      <p class="eyebrow">FAQ</p>
+      <h2 id="faq-title">Frequently asked questions</h2>
+      <details>
+        <summary>Is Subnet Whisperer free and open source?</summary>
+        <p>Yes. The source code is on <a href="https://github.com/mbelsis/SubnetWhisperer" rel="noopener">GitHub</a>. It is free for any use as long as you keep the original copyright statement and a link to the author's GitHub account.</p>
+      </details>
+      <details>
+        <summary>How are SSH passwords and private keys stored?</summary>
+        <p>They are encrypted in the database with Fernet (AES-128-CBC with an HMAC-SHA256 signature), together with key passphrases and sudo passwords. The key comes from <code>ENCRYPTION_KEY</code> or a key file with mode 600. Saved secrets are never shown again, and app user passwords are stored only as bcrypt hashes.</p>
+      </details>
+      <details>
+        <summary>Can AI agents see my SSH credentials?</summary>
+        <p>No. Agents use their own token and can only run actions an administrator defined and granted. Subnet Whisperer makes the SSH connection itself, so the agent never receives a password, key or sudo password.</p>
+      </details>
+      <details>
+        <summary>Which AI agents work with it?</summary>
+        <p>Any client that supports the Model Context Protocol over Streamable HTTP, such as Claude Code and Claude Desktop. The included Agent Skill teaches agents how to use it safely.</p>
+      </details>
+      <details>
+        <summary>Can an agent change my servers?</summary>
+        <p>Only through write actions you enable and grant on specific host groups. The deny policy blocks dangerous commands and protected paths everywhere, and the security audit and incident investigation actions are read-only.</p>
+      </details>
+      <details>
+        <summary>How do I install it?</summary>
+        <p>Clone the repository and run <code>./docker-start.sh</code> to start it with Docker, or <code>./setup.sh</code> for a local Python 3.11+ install. Log in as <code>admin</code> with the first-run password and choose a new one.</p>
+      </details>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="container">
+    <span>Copyright © 2025 <a href="https://github.com/mbelsis" rel="noopener">Meletis Belsis</a>. Subnet Whisperer is open source.</span>
+    <a href="https://github.com/mbelsis/SubnetWhisperer" rel="noopener">github.com/mbelsis/SubnetWhisperer</a>
+  </div>
+</footer>
+</body>
+</html>
