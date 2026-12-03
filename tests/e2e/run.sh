@@ -24,11 +24,14 @@ set -a; . ./.env; set +a
 
 "${C[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
 rm -rf run; mkdir -p run/instance run/logs
+# the app runs as uid 1000 in its container; on Linux the bind mounts keep host permissions
+chmod 777 run/instance run/logs
 "${C[@]}" build
 "${C[@]}" up -d --force-recreate
 
 # The web app creates the database; the MCP server can lose the race on a new database, so start it again
 for _ in $(seq 90); do curl -fs -o /dev/null http://127.0.0.1:5088/login && break; sleep 2; done
+curl -fs -o /dev/null http://127.0.0.1:5088/login || { echo 'web app did not start:' >&2; "${C[@]}" logs --tail 40 web >&2; exit 1; }
 "${C[@]}" up -d mcp
 for _ in $(seq 60); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8788/mcp || true)" != 000 ] && break; sleep 2; done
 sleep 5  # lab hosts finish their start scripts
