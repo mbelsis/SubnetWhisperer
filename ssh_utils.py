@@ -24,6 +24,8 @@ from security_utils import (
 from subnet_utils import parse_network_list, ip_in_networks
 
 logger = logging.getLogger(__name__)
+# One line per scanned host (and per failed command); see _log_host_result
+scan_logger = logging.getLogger('scan')
 
 _REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -628,10 +630,43 @@ def _scan_host(ip, port, attempts, sudo_password, commands, collect_info, collec
     return fields
 
 
+def _q(text, limit=300):
+    """Quote text for a log line: one line, escaped, truncated."""
+    if text is None:
+        return '-'
+    text = str(text)
+    return json.dumps(text[:limit] + ('...' if len(text) > limit else ''))
+
+
+def _log_host_result(scan_session_id, ip, port, initiated_by, fields):
+    """Write the outcome of one host (and each failed command) to the 'scan' log."""
+    try:
+        outputs = json.loads(fields.get('command_output') or '[]')
+    except (TypeError, ValueError):
+        outputs = []
+    blocked = [c for c in outputs if c.get('security_blocked')]
+    failed = [c for c in outputs if not c.get('success') and not c.get('security_blocked')]
+    ok = fields.get('status_code') == 'success'
+    scan_logger.log(
+        logging.INFO if ok and not failed and not blocked else logging.WARNING,
+        "scan=%s host=%s:%s by=%s status=%s ssh=%s sudo=%s commands_ok=%d commands_failed=%d "
+        "commands_blocked=%d time=%.1fs error=%s",
+        scan_session_id, ip, port, _q(initiated_by), fields.get('status_code'),
+        'yes' if fields.get('ssh_status') else 'no', 'yes' if fields.get('sudo_status') else 'no',
+        len(outputs) - len(failed) - len(blocked), len(failed), len(blocked),
+        fields.get('execution_time') or 0, _q(fields.get('error_message')))
+    for c in failed + blocked:
+        scan_logger.warning(
+            "scan=%s host=%s:%s command=%s exit=%s blocked=%s stderr=%s",
+            scan_session_id, ip, port, _q(c.get('command'), 200), c.get('exit_status'),
+            'yes' if c.get('security_blocked') else 'no', _q(c.get('stderr'), 200))
+
+
 def execute_ssh_commands(ip, username, password=None, private_key=None, sudo_password=None,
                          commands=None, collect_info=False, collect_detailed_info=False,
                          scan_session_id=None, credential_sets=None, port=22,
-                         credential_set_ids=None, private_key_passphrase=None):
+                         credential_set_ids=None, private_key_passphrase=None,
+                         initiated_by=None):
     """
     Scan one host: connect, run commands, collect info, and store a ScanResult.
 
@@ -682,6 +717,7 @@ def execute_ssh_commands(ip, username, password=None, private_key=None, sudo_pas
             setattr(result, key, value)
         db.session.commit()
 
+    _log_host_result(scan_session_id, ip, port, initiated_by, fields)
     fields['ip_address'] = ip
     return fields
 
@@ -689,7 +725,7 @@ def execute_ssh_commands(ip, username, password=None, private_key=None, sudo_pas
 def start_scan_session(scan_session_id, ip_addresses, username, password=None, private_key=None,
                        commands=None, collect_server_info=False, collect_detailed_info=False,
                        sudo_password=None, credential_set_ids=None, concurrency=10, port=22,
-                       private_key_passphrase=None):
+                       private_key_passphrase=None, initiated_by=None):
     """
     Start a scan in a background thread and return the started threading.Thread.
 
@@ -721,6 +757,10 @@ def start_scan_session(scan_session_id, ip_addresses, username, password=None, p
     def scan_worker():
         any_success = False
         crashed = False
+        counts = {'success': 0, 'failed': 0}
+        scan_logger.info("scan=%s started by=%s hosts=%d port=%s commands=%d concurrency=%d",
+                         scan_session_id, _q(initiated_by), len(ips), port, len(commands or []),
+                         concurrency)
         last_beat = time.monotonic()
         heartbeat()
         try:
@@ -738,7 +778,8 @@ def start_scan_session(scan_session_id, ip_addresses, username, password=None, p
                             execute_ssh_commands, ip, username, password, private_key,
                             sudo_password, commands, do_collect, collect_detailed_info,
                             scan_session_id, None, port, cred_ids,
-                            private_key_passphrase=private_key_passphrase))
+                            private_key_passphrase=private_key_passphrase,
+                            initiated_by=initiated_by))
 
                 submit_more()
                 while pending:
@@ -753,6 +794,9 @@ def start_scan_session(scan_session_id, ip_addresses, username, password=None, p
                             res = future.result()
                             if res and res.get('status_code') == 'success':
                                 any_success = True
+                                counts['success'] += 1
+                            else:
+                                counts['failed'] += 1
                         except Exception as e:
                             logger.error("Host scan error: %s", mask_sensitive_data(str(e)))
                     submit_more()
@@ -761,6 +805,9 @@ def start_scan_session(scan_session_id, ip_addresses, username, password=None, p
             logger.exception("Scan session %s crashed: %s", scan_session_id, mask_sensitive_data(str(e)))
         finally:
             status = 'completed' if (not crashed and (any_success or not ips)) else 'failed'
+            scan_logger.log(logging.INFO if status == 'completed' else logging.WARNING,
+                            "scan=%s finished status=%s hosts=%d success=%d failed=%d",
+                            scan_session_id, status, len(ips), counts['success'], counts['failed'])
             try:
                 with app.app_context():
                     scan_session = db.session.get(ScanSession, scan_session_id)

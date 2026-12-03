@@ -3,6 +3,7 @@ Scheduler service for running scans on schedule
 """
 import threading
 import logging
+import time
 from datetime import datetime
 from sqlalchemy import update
 from app import db, app
@@ -11,6 +12,11 @@ from ssh_utils import start_scan_session
 from models import fail_stale_scan_sessions
 from subnet_utils import parse_subnet_input, disallowed_targets
 from encryption_utils import decrypt_data
+import audit
+import retention
+
+# How often (seconds) the scheduler applies SCAN_RETENTION_DAYS / AUDIT_RETENTION_DAYS
+RETENTION_INTERVAL = 3600
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -22,6 +28,7 @@ class SchedulerService:
         self.scheduler_thread = None
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._last_retention = 0.0
 
     @property
     def running(self):
@@ -68,6 +75,7 @@ class SchedulerService:
                             db.session.rollback()
                             logger.exception("Could not clean up interrupted scans")
                         self._check_scheduled_scans()
+                        self._maybe_run_retention()
                     finally:
                         db.session.remove()
             except Exception:
@@ -75,6 +83,17 @@ class SchedulerService:
 
             # Wait for the next check interval or until stop_event is set
             self.stop_event.wait(self.check_interval)
+
+    def _maybe_run_retention(self):
+        now = time.monotonic()
+        if now - self._last_retention < RETENTION_INTERVAL:
+            return
+        self._last_retention = now
+        try:
+            retention.run_retention()
+        except Exception:
+            db.session.rollback()
+            logger.exception("Retention cleanup failed")
 
     def _claim(self, scheduled_scan, now):
         """Atomically claim a due run so that only one process executes it.
@@ -193,6 +212,9 @@ class SchedulerService:
         db.session.execute(scheduled_scan_sessions.insert().values(
             scheduled_scan_id=scheduled_scan.id, scan_session_id=scan_session.id))
         db.session.commit()
+        audit.record('schedule.run', 'schedule', scheduled_scan.id, actor='scheduler',
+                     name=scheduled_scan.name, scan_id=scan_session.id, ip_count=len(ip_addresses),
+                     skipped_addresses=len(rejected) or None)
 
         # Start scan in background
         start_scan_session(
@@ -208,7 +230,8 @@ class SchedulerService:
             credential_set_ids=credential_set_ids,
             concurrency=scheduled_scan.concurrency or 10,
             port=scheduled_scan.port or 22,
-            private_key_passphrase=private_key_passphrase
+            private_key_passphrase=private_key_passphrase,
+            initiated_by=f"schedule:{scheduled_scan.id}"
         )
 
         logger.info(f"Scheduled scan {scheduled_scan.id} started with scan session {scan_session.id}")

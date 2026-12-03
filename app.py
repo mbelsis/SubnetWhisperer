@@ -31,8 +31,50 @@ def _env_flag(name, default=False):
     return value.strip().lower() in ('1', 'true', 'yes', 'on')
 
 
-# Configure logging
-logging.basicConfig(level=logging.DEBUG if _env_flag('FLASK_DEBUG') else logging.INFO)
+def _env_positive_int(name, default):
+    try:
+        value = int(os.environ.get(name) or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+LOG_FORMAT = '%(asctime)s %(levelname)s %(name)s: %(message)s'
+LOG_FILE = None
+
+
+def _configure_logging():
+    """Log to the console and, unless LOG_TO_FILE=false, to a rotating file.
+
+    The 'scan' logger writes one line per scanned host and the 'audit' logger
+    one line per audited action; both go to the same destinations.
+    """
+    global LOG_FILE
+    from logging.handlers import RotatingFileHandler
+    logging.basicConfig(level=logging.DEBUG if _env_flag('FLASK_DEBUG') else logging.INFO,
+                        format=LOG_FORMAT)
+    if not _env_flag('LOG_TO_FILE', default=True):
+        return
+    path = os.environ.get('LOG_FILE') or os.path.join(BASE_DIR, 'logs', 'subnet_whisperer.log')
+    if not os.path.isabs(path):
+        path = os.path.join(BASE_DIR, path)
+    root = logging.getLogger()
+    if any(getattr(h, 'baseFilename', None) == path for h in root.handlers):
+        return  # already configured (module re-imported)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        handler = RotatingFileHandler(
+            path, maxBytes=_env_positive_int('LOG_MAX_BYTES', 10 * 1024 * 1024),
+            backupCount=_env_positive_int('LOG_BACKUP_COUNT', 5), encoding='utf-8')
+    except OSError as e:
+        logging.getLogger(__name__).warning("Not logging to file %s: %s", path, e)
+        return
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    root.addHandler(handler)
+    LOG_FILE = path
+
+
+_configure_logging()
 logger = logging.getLogger(__name__)
 
 # Setup base class for SQLAlchemy models
@@ -188,9 +230,11 @@ def _create_initial_admin():
 
 # Import routes and models after initializing app and db
 with app.app_context():
-    from models import User, ScanResult, CommandTemplate, ScanSession, ScheduledScan, CredentialSet
+    from models import User, ScanResult, CommandTemplate, ScanSession, ScheduledScan, CredentialSet, AuditEvent
     import ssh_utils
     import subnet_utils
+    import audit
+    import retention
     from forms import ScanForm, CommandTemplateForm, ScheduledScanForm
     from migrations.schema import sync_schema
 
@@ -208,6 +252,7 @@ with app.app_context():
     # Scans that were running when the app stopped can never finish
     from models import fail_stale_scan_sessions
     fail_stale_scan_sessions()
+    retention.run_retention()
 
 if not app.config["SESSION_COOKIE_SECURE"]:
     logger.warning(
@@ -320,14 +365,6 @@ class LoginThrottle:
             self._failures.pop(('user', username.lower()), None)
 
 
-def _env_positive_int(name, default):
-    try:
-        value = int(os.environ.get(name) or default)
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
-
 login_throttle = LoginThrottle(
     window_seconds=_env_positive_int('LOGIN_LOCKOUT_MINUTES', 15) * 60,
     per_user=_env_positive_int('LOGIN_MAX_FAILURES_PER_USER', 5),
@@ -375,6 +412,8 @@ def login():
         client_ip = request.remote_addr
         if login_throttle.is_blocked(username, client_ip):
             logger.warning("Login throttled for username %r from %s", username, client_ip)
+            # Log line only: a flood of throttled attempts must not fill the database
+            audit.record('auth.login_throttled', actor=username[:120], persist=False)
             flash('Too many failed login attempts. Try again later.', 'danger')
             return render_template('login.html'), 429
         user = User.query.filter_by(username=username).first()
@@ -383,6 +422,7 @@ def login():
         if user and user.check_password(password):
             login_throttle.reset_user(username)
             login_user(user)
+            audit.record('auth.login', 'user', user.id, actor=user.username, actor_id=user.id)
             if user.must_change_password:
                 return redirect(url_for('change_password'))
             next_page = request.args.get('next')
@@ -391,6 +431,8 @@ def login():
                 next_page = None
             return redirect(next_page or url_for('index'))
         login_throttle.record_failure(username, client_ip)
+        audit.record('auth.login_failed', actor=username[:120],
+                     reason='unknown user' if user is None else 'wrong password')
         logger.warning("Failed login attempt for username %r from %s", username, client_ip)
         flash('Invalid username or password.', 'danger')
     return render_template('login.html')
@@ -398,6 +440,7 @@ def login():
 @app.route('/logout', methods=['POST'])
 @login_required
 def logout():
+    audit.record('auth.logout', 'user', current_user.id)
     logout_user()
     flash('You have been logged out.', 'info')
     return redirect(url_for('login'))
@@ -433,6 +476,7 @@ def create_user():
     user.set_password(password)
     db.session.add(user)
     db.session.commit()
+    audit.record('user.create', 'user', user.id, username=username, is_admin=is_admin)
     flash(f'User "{username}" created successfully. They must change the password at first login.', 'success')
     return redirect(url_for('user_management'))
 
@@ -451,8 +495,10 @@ def delete_user(user_id):
     # Keep the user's scans (visible to admins) but drop the reference
     ScanSession.query.filter_by(created_by_id=user.id).update(
         {ScanSession.created_by_id: None}, synchronize_session=False)
+    deleted_id = user.id
     db.session.delete(user)
     db.session.commit()
+    audit.record('user.delete', 'user', deleted_id, username=username)
     flash(f'User "{username}" deleted.', 'success')
     return redirect(url_for('user_management'))
 
@@ -476,6 +522,7 @@ def change_password():
             current_user.set_password(new_password)
             current_user.must_change_password = False
             db.session.commit()
+            audit.record('user.change_password', 'user', current_user.id)
             _remove_initial_admin_password_file()
             # The session token changed with the password; refresh this session
             login_user(current_user)
@@ -499,6 +546,7 @@ def reset_user_password(user_id):
     # Existing sessions of that user are invalidated by the new password hash
     user.must_change_password = user.id != current_user.id
     db.session.commit()
+    audit.record('user.reset_password', 'user', user.id, username=user.username)
     if user.id == current_user.id:
         login_user(user)
     flash(f'Password reset for user "{user.username}".', 'success')
@@ -746,13 +794,21 @@ def start_scan():
             credential_set_ids=credential_set_ids,
             concurrency=concurrency,
             port=port,
-            private_key_passphrase=private_key_passphrase
+            private_key_passphrase=private_key_passphrase,
+            initiated_by=current_user.username
         )
     except Exception:
         logger.exception("Failed to start scan %s", scan_id)
         scan_session.status = 'failed'
         db.session.commit()
         return _json_error("Failed to start the scan", 500)
+
+    audit.record('scan.start', 'scan', scan_id, targets=subnets[:500], ip_count=len(ip_addresses),
+                 port=port, ssh_username=username, auth_type=auth_type,
+                 credential_set_ids=credential_set_ids, template_id=template_id or None,
+                 commands=[c[:200] for c in commands[:50]], command_count=len(commands),
+                 collect_server_info=collect_server_info, collect_detailed_info=collect_detailed_info,
+                 concurrency=concurrency)
 
     message = f"Scan started with {len(ip_addresses)} IP addresses"
     if errors:
@@ -906,6 +962,7 @@ def delete_scan(scan_id):
         scan_session_credentials.c.scan_session_id == scan_id))
     db.session.delete(scan_session)
     db.session.commit()
+    audit.record('scan.delete', 'scan', scan_id)
     if session.get('current_scan_id') == scan_id:
         session.pop('current_scan_id', None)
     return jsonify({"success": True})
@@ -1001,6 +1058,7 @@ def export_results(scan_id, format):
 
     scan_session = _get_visible_scan_or_404(scan_id)
     results = ScanResult.query.filter_by(scan_session_id=scan_id).all()
+    audit.record('scan.export', 'scan', scan_id, format=format)
 
     try:
         # Generate timestamp for filename
@@ -1089,6 +1147,8 @@ def templates():
                 )
                 db.session.add(template)
                 db.session.commit()
+                audit.record('template.create', 'template', template.id, name=name,
+                             commands=template.commands[:2000])
                 flash('Template created successfully!', 'success')
                 return redirect(url_for('templates'))
 
@@ -1126,6 +1186,7 @@ def update_template(template_id):
     template.description = data.get('description') or ''
     template.commands = commands
     db.session.commit()
+    audit.record('template.update', 'template', template_id, name=name, commands=commands[:2000])
     return jsonify({"success": True, "template": template.to_dict()})
 
 @app.route('/template/<int:template_id>', methods=['DELETE'])
@@ -1139,8 +1200,10 @@ def delete_template(template_id):
     # Detach schedules that referenced this template
     ScheduledScan.query.filter_by(command_template_id=template_id).update(
         {ScheduledScan.command_template_id: None})
+    template_name = template.name
     db.session.delete(template)
     db.session.commit()
+    audit.record('template.delete', 'template', template_id, name=template_name)
     return jsonify({"success": True})
 
 @app.route('/schedules')
@@ -1265,6 +1328,21 @@ def _apply_schedule_form(scheduled_scan, form, is_new):
     return None
 
 
+def _schedule_audit_details(scheduled_scan, form):
+    """Non-secret description of a schedule for the audit log."""
+    return dict(
+        name=scheduled_scan.name, subnets=(scheduled_scan.subnets or '')[:500],
+        ssh_username=scheduled_scan.username, auth_type=scheduled_scan.auth_type,
+        credential_set_id=scheduled_scan.credential_set_id,
+        template_id=scheduled_scan.command_template_id,
+        custom_commands=(scheduled_scan.custom_commands or '')[:2000] or None,
+        frequency=scheduled_scan.schedule_frequency, is_active=scheduled_scan.is_active,
+        password_changed=bool(form.password.data) or None,
+        private_key_changed=bool(form.private_key.data) or None,
+        sudo_password_changed=bool(form.sudo_password.data) or None,
+    )
+
+
 @app.route('/schedules/create', methods=['GET', 'POST'])
 @admin_required
 def create_schedule():
@@ -1283,6 +1361,8 @@ def create_schedule():
         else:
             db.session.add(scheduled_scan)
             db.session.commit()
+            audit.record('schedule.create', 'schedule', scheduled_scan.id,
+                         **_schedule_audit_details(scheduled_scan, form))
             flash('Scheduled scan created successfully!', 'success')
             return redirect(url_for('schedules'))
 
@@ -1325,6 +1405,8 @@ def edit_schedule(schedule_id):
             flash(error, 'danger')
         else:
             db.session.commit()
+            audit.record('schedule.update', 'schedule', schedule_id,
+                         **_schedule_audit_details(scheduled_scan, form))
             flash('Scheduled scan updated successfully!', 'success')
             return redirect(url_for('schedules'))
 
@@ -1348,6 +1430,7 @@ def activate_schedule(schedule_id):
             "message": f"Schedule '{scheduled_scan.name}' has passed its end date; edit the end date to reactivate it"
         }), 400
     db.session.commit()
+    audit.record('schedule.activate', 'schedule', schedule_id, name=scheduled_scan.name)
 
     return jsonify({
         "success": True,
@@ -1363,6 +1446,7 @@ def deactivate_schedule(schedule_id):
     scheduled_scan.is_active = False
     scheduled_scan.next_run = None
     db.session.commit()
+    audit.record('schedule.deactivate', 'schedule', schedule_id, name=scheduled_scan.name)
 
     return jsonify({
         "success": True,
@@ -1380,6 +1464,7 @@ def delete_schedule(schedule_id):
         scheduled_scan_sessions.c.scheduled_scan_id == schedule_id))
     db.session.delete(scheduled_scan)
     db.session.commit()
+    audit.record('schedule.delete', 'schedule', schedule_id, name=schedule_name)
 
     return jsonify({
         "success": True,
@@ -1434,6 +1519,19 @@ def _save_credential_set(credential_set, form, is_new):
     return None
 
 
+def _credential_audit_details(credential_set, form):
+    """Non-secret description of a credential set change for the audit log."""
+    return dict(
+        ssh_username=credential_set.username, auth_type=credential_set.auth_type,
+        priority=credential_set.priority, description=credential_set.description,
+        allowed_networks=credential_set.allowed_networks,
+        password_changed=bool(form.password.data) or None,
+        private_key_changed=bool(form.private_key.data) or None,
+        key_passphrase_changed=bool(form.private_key_passphrase.data) or None,
+        sudo_password_changed=bool(form.sudo_password.data) or None,
+    )
+
+
 @app.route('/credentials', methods=['GET', 'POST'])
 @admin_required
 def credentials():
@@ -1450,6 +1548,8 @@ def credentials():
         else:
             db.session.add(credential_set)
             db.session.commit()
+            audit.record('credential.create', 'credential_set', credential_set.id,
+                         **_credential_audit_details(credential_set, form))
             flash('Credential set created successfully!', 'success')
             return redirect(url_for('credentials'))
 
@@ -1478,6 +1578,8 @@ def add_credential():
         else:
             db.session.add(credential_set)
             db.session.commit()
+            audit.record('credential.create', 'credential_set', credential_set.id,
+                         **_credential_audit_details(credential_set, form))
             flash('Credential set created successfully!', 'success')
     else:
         flash('Error creating credential set: ' + _form_error_text(form), 'danger')
@@ -1505,6 +1607,8 @@ def edit_credential():
             flash(error, 'danger')
         else:
             db.session.commit()
+            audit.record('credential.update', 'credential_set', credential_set.id,
+                         **_credential_audit_details(credential_set, form))
             flash('Credential set updated successfully!', 'success')
     else:
         flash('Error updating credential set: ' + _form_error_text(form), 'danger')
@@ -1531,8 +1635,10 @@ def delete_credential():
 
     db.session.execute(scan_session_credentials.delete().where(
         scan_session_credentials.c.credential_set_id == credential_id))
+    cred_username = credential_set.username
     db.session.delete(credential_set)
     db.session.commit()
+    audit.record('credential.delete', 'credential_set', credential_id, ssh_username=cred_username)
 
     flash('Credential set deleted successfully!', 'success')
     return redirect(url_for('credentials'))
@@ -1544,6 +1650,38 @@ def get_credential(credential_id):
 
     credential_set = CredentialSet.query.get_or_404(credential_id)
     return jsonify(credential_set.to_dict())
+
+AUDIT_PAGE_SIZE = 100
+
+
+@app.route('/audit')
+@admin_required
+def audit_log():
+    """Admin view of the audit trail, newest first, with simple filters."""
+    from models import AuditEvent
+
+    action = (request.args.get('action') or '').strip()
+    actor = (request.args.get('actor') or '').strip()
+    try:
+        page = max(int(request.args.get('page', 1)), 1)
+    except ValueError:
+        page = 1
+
+    query = AuditEvent.query
+    if action:
+        # 'scan' matches scan.start, scan.export, ...; 'scan.start' matches exactly
+        query = query.filter(AuditEvent.action == action if '.' in action
+                             else AuditEvent.action.like(f"{action}.%"))
+    if actor:
+        query = query.filter(AuditEvent.actor == actor)
+    total = query.count()
+    events = (query.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
+              .offset((page - 1) * AUDIT_PAGE_SIZE).limit(AUDIT_PAGE_SIZE).all())
+    categories = ['auth', 'user', 'scan', 'credential', 'schedule', 'template', 'retention']
+    return render_template('audit.html', events=events, total=total, page=page,
+                           pages=max((total + AUDIT_PAGE_SIZE - 1) // AUDIT_PAGE_SIZE, 1),
+                           action=action, actor=actor, categories=categories)
+
 
 @app.route('/settings')
 @login_required
@@ -1584,6 +1722,11 @@ def settings():
                           f"{login_throttle.limits['ip']} per address in "
                           f"{login_throttle.window // 60} minutes"),
         ('Trusted reverse proxies (TRUSTED_PROXY_COUNT)', str(_proxy_hops)),
+        ('Log file (LOG_TO_FILE / LOG_FILE)', LOG_FILE or 'Off (console only)'),
+        ('Scan retention (SCAN_RETENTION_DAYS)',
+         f'{retention.scan_retention_days()} days' if retention.scan_retention_days() else 'Keep forever'),
+        ('Audit log retention (AUDIT_RETENTION_DAYS)',
+         f'{retention.audit_retention_days()} days' if retention.audit_retention_days() else 'Keep forever'),
         ('Scheduler (START_SCHEDULER)', 'Running' if scheduler_service.running else 'Stopped'),
         ('Database', db.engine.dialect.name),
         ('Encryption key source', key_source),

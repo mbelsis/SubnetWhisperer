@@ -76,6 +76,38 @@ class User(UserMixin, db.Model):
             'created_at': _iso(self.created_at),
         }
 
+class AuditEvent(db.Model):
+    """Who did what, and when. Kept in the database and written to the 'audit' log.
+
+    actor is stored as text (not only as an id) so events stay readable after
+    the user is deleted. Details never contain secrets.
+    """
+    __tablename__ = 'audit_events'
+
+    id = db.Column(db.Integer, primary_key=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    actor_id = db.Column(db.Integer)  # users.id, NULL for system actions and failed logins
+    actor = db.Column(db.String(120))  # username, 'scheduler' or 'system'
+    source_ip = db.Column(db.String(64))
+    action = db.Column(db.String(64), nullable=False, index=True)
+    target_type = db.Column(db.String(40))
+    target_id = db.Column(db.String(64))
+    details = db.Column(db.Text)  # JSON
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'created_at': _iso(self.created_at),
+            'actor_id': self.actor_id,
+            'actor': self.actor,
+            'source_ip': self.source_ip,
+            'action': self.action,
+            'target_type': self.target_type,
+            'target_id': self.target_id,
+            'details': _load_json(self.details),
+        }
+
+
 # Association table for scheduled_scans and scan_sessions
 scheduled_scan_sessions = db.Table(
     'scheduled_scan_sessions',
@@ -386,3 +418,35 @@ def is_scan_stale(scan_session, now=None):
         return False
     last_seen = scan_session.heartbeat_at or scan_session.started_at or scan_session.created_at
     return last_seen is None or last_seen < (now or datetime.utcnow()) - SCAN_STALE_AFTER
+
+
+def purge_old_scans(days, now=None, batch_size=500):
+    """Delete finished scans (and their results) created more than `days` days ago.
+
+    Running scans are never deleted. Returns the number of scan sessions removed.
+    """
+    if not days or days <= 0:
+        return 0
+    cutoff = (now or datetime.utcnow()) - timedelta(days=days)
+    ids = [row[0] for row in db.session.query(ScanSession.id).filter(
+        ScanSession.created_at < cutoff, ScanSession.status != 'running').all()]
+    for start in range(0, len(ids), batch_size):
+        chunk = ids[start:start + batch_size]
+        db.session.execute(ScanResult.__table__.delete().where(ScanResult.scan_session_id.in_(chunk)))
+        db.session.execute(scheduled_scan_sessions.delete().where(
+            scheduled_scan_sessions.c.scan_session_id.in_(chunk)))
+        db.session.execute(scan_session_credentials.delete().where(
+            scan_session_credentials.c.scan_session_id.in_(chunk)))
+        db.session.execute(ScanSession.__table__.delete().where(ScanSession.id.in_(chunk)))
+        db.session.commit()
+    return len(ids)
+
+
+def purge_old_audit_events(days, now=None):
+    """Delete audit events older than `days` days. Returns the number removed."""
+    if not days or days <= 0:
+        return 0
+    cutoff = (now or datetime.utcnow()) - timedelta(days=days)
+    result = db.session.execute(AuditEvent.__table__.delete().where(AuditEvent.created_at < cutoff))
+    db.session.commit()
+    return result.rowcount or 0

@@ -22,6 +22,7 @@ def load_app_with_temp_db():
     os.environ["SESSION_SECRET"] = "test-session-secret"
     os.environ["ENCRYPTION_KEY"] = TEST_ENCRYPTION_KEY
     os.environ["START_SCHEDULER"] = "false"
+    os.environ["LOG_TO_FILE"] = "false"
     os.environ["ADMIN_PASSWORD"] = "initial-admin-pass"
 
     modules_to_clear = [
@@ -32,6 +33,8 @@ def load_app_with_temp_db():
         "subnet_utils",
         "encryption_utils",
         "scheduler",
+        "audit",
+        "retention",
         "migrations",
         "migrations.schema",
     ]
@@ -69,6 +72,7 @@ class AppRoutesTestCase(unittest.TestCase):
         self.app_module.login_throttle._failures.clear()
         os.environ.pop("ALLOWED_SCAN_NETWORKS", None)
         with self.app.app_context():
+            self.db.session.query(self.app_module.AuditEvent).delete()
             self.db.session.query(self.app_module.ScanResult).delete()
             self.db.session.query(self.app_module.ScanSession).delete()
             self.db.session.query(self.app_module.CommandTemplate).delete()
@@ -500,6 +504,184 @@ class AppRoutesTestCase(unittest.TestCase):
             scan = self.db.session.get(self.app_module.ScanSession, scan_id)
             self.assertIsNotNone(scan)
             self.assertIsNone(scan.created_by_id)
+
+    # --- Logging, audit trail and retention ---------------------------------
+
+    def _events(self, action=None):
+        with self.app.app_context():
+            q = self.app_module.AuditEvent.query
+            if action:
+                q = q.filter_by(action=action)
+            return [e.to_dict() for e in q.order_by(self.app_module.AuditEvent.id).all()]
+
+    def test_audit_records_logins(self):
+        self.login("viewer", "wrong-password")
+        self.login("nobody", "whatever")
+        self.login()
+        failed = self._events("auth.login_failed")
+        self.assertEqual([(e["actor"], e["details"]["reason"]) for e in failed],
+                         [("viewer", "wrong password"), ("nobody", "unknown user")])
+        ok = self._events("auth.login")
+        self.assertEqual(ok[0]["actor"], "admin")
+        self.assertEqual(ok[0]["source_ip"], "127.0.0.1")
+        self.client.post("/logout")
+        self.assertEqual(len(self._events("auth.logout")), 1)
+
+    def test_throttled_logins_are_not_stored(self):
+        for _ in range(8):
+            self.login("viewer", "wrong-password")
+        self.assertEqual(len(self._events("auth.login_failed")), 5)
+        self.assertEqual(self._events("auth.login_throttled"), [])
+
+    def test_audit_credential_changes_without_secrets(self):
+        self.login()
+        self.client.post("/add_credential", data={
+            "username": "svc", "auth_type": "password", "password": "Sup3r-Secret-PW",
+            "sudo_password": "Sudo-Secret-PW", "priority": 3})
+        events = self._events("credential.create")
+        self.assertEqual(len(events), 1)
+        details = events[0]["details"]
+        self.assertEqual(details["ssh_username"], "svc")
+        self.assertTrue(details["password_changed"])
+        self.assertTrue(details["sudo_password_changed"])
+        with self.app.app_context():
+            raw = " ".join(e.details or "" for e in self.app_module.AuditEvent.query.all())
+        self.assertNotIn("Sup3r-Secret-PW", raw)
+        self.assertNotIn("Sudo-Secret-PW", raw)
+
+    def test_audit_scan_start_export_delete_and_user_admin(self):
+        import ssh_utils
+        original = ssh_utils.start_scan_session
+        captured = {}
+        ssh_utils.start_scan_session = lambda **kwargs: captured.update(kwargs)
+        try:
+            self.login()
+            response = self.client.post("/start_scan", json={
+                "subnets": "192.168.1.10", "username": "u", "password": "Scan-Secret-PW",
+                "custom_commands": "uptime\necho password=hunter2"})
+        finally:
+            ssh_utils.start_scan_session = original
+        scan_id = response.get_json()["scan_id"]
+        self.assertEqual(captured["initiated_by"], "admin")
+        start = self._events("scan.start")[0]
+        self.assertEqual(start["target_id"], str(scan_id))
+        self.assertEqual(start["details"]["ip_count"], 1)
+        self.assertIn("uptime", start["details"]["commands"])
+        self.assertIn("echo password=***REDACTED***", start["details"]["commands"])
+        with self.app.app_context():
+            raw = " ".join(e.details or "" for e in self.app_module.AuditEvent.query.all())
+        self.assertNotIn("Scan-Secret-PW", raw)
+        self.assertNotIn("hunter2", raw)
+        with self.app.app_context():
+            scan = self.db.session.get(self.app_module.ScanSession, scan_id)
+            scan.status = "completed"
+            self.db.session.commit()
+        self.client.get(f"/scan_results/{scan_id}/export/csv")
+        self.assertEqual(self._events("scan.export")[0]["details"], {"format": "csv"})
+        self.client.delete(f"/api/delete_scan/{scan_id}")
+        self.assertEqual(len(self._events("scan.delete")), 1)
+        self.client.post("/users/create", data={"username": "newbie", "password": "Newbie-Passw0rd"})
+        self.assertEqual(self._events("user.create")[0]["details"], {"is_admin": False, "username": "newbie"})
+
+    def test_audit_page_is_admin_only_and_filters(self):
+        self.login("viewer", "wrong-password")
+        self.login()
+        page = self.client.get("/audit")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b"auth.login_failed", page.data)
+        filtered = self.client.get("/audit?action=auth.login").data
+        self.assertNotIn(b"auth.login_failed", filtered)
+        self.assertIn(b"auth.login", filtered)
+        self.assertIn(b"auth.login_failed", self.client.get("/audit?actor=viewer").data)
+        viewer = self.app.test_client()
+        viewer.post("/login", data={"username": "viewer", "password": VIEWER_PASSWORD})
+        self.assertEqual(viewer.get("/audit").status_code, 302)
+
+    def test_retention_purges_old_scans_and_audit_events(self):
+        from datetime import datetime, timedelta
+        import retention
+        old = datetime.utcnow() - timedelta(days=40)
+        old_done = self._make_session(created_at=old)
+        old_running = self._make_session(status="running", created_at=old, heartbeat_at=datetime.utcnow())
+        recent = self._make_session()
+        with self.app.app_context():
+            self.db.session.add(self.app_module.ScanResult(
+                scan_session_id=old_done, ip_address="10.0.0.1", status_code="success"))
+            self.db.session.add(self.app_module.AuditEvent(action="auth.login", actor="x", created_at=old))
+            self.db.session.commit()
+        os.environ.update(SCAN_RETENTION_DAYS="30", AUDIT_RETENTION_DAYS="30")
+        try:
+            with self.app.app_context():
+                self.assertEqual(retention.run_retention(), (1, 1))
+                remaining = {s.id for s in self.app_module.ScanSession.query.all()}
+                self.assertEqual(remaining, {old_running, recent})
+                self.assertEqual(self.app_module.ScanResult.query.count(), 0)
+        finally:
+            os.environ.pop("SCAN_RETENTION_DAYS")
+            os.environ.pop("AUDIT_RETENTION_DAYS")
+        purge = self._events("retention.purge")[0]
+        self.assertEqual(purge["actor"], "system")
+        self.assertEqual(purge["details"]["scans_deleted"], 1)
+        with self.app.app_context():
+            self.assertEqual(retention.run_retention(), (0, 0))  # disabled by default
+
+    def test_scan_log_lines_are_single_line_and_quoted(self):
+        import json
+        import ssh_utils
+        scan_id = self._make_session(status="running")
+        fields = {"status_code": "failed", "ssh_status": True, "sudo_status": False,
+                  "command_status": False, "server_info": None,
+                  "error_message": "boom\nscan=999 host=evil status=success",
+                  "command_output": json.dumps([
+                      {"command": "whoami", "exit_status": 0, "stdout": "u", "stderr": "", "success": True,
+                       "security_blocked": False},
+                      {"command": "false", "exit_status": 1, "stdout": "", "stderr": "bad\nthing",
+                       "success": False, "security_blocked": False},
+                      {"command": "rm -rf /", "exit_status": -2, "stdout": "", "stderr": "blocked",
+                       "success": False, "security_blocked": True}])}
+        original = ssh_utils._scan_host
+        ssh_utils._scan_host = lambda *a, **k: dict(fields)
+        try:
+            with self.assertLogs("scan", level="INFO") as logs:
+                ssh_utils.execute_ssh_commands("10.0.0.7", "u", password="p", scan_session_id=scan_id,
+                                               port=2222, initiated_by="viewer")
+        finally:
+            ssh_utils._scan_host = original
+        self.assertEqual(len(logs.records), 3)
+        host_line = logs.records[0].getMessage()
+        self.assertIn("scan=%d host=10.0.0.7:2222 by=\"viewer\" status=failed" % scan_id, host_line)
+        self.assertIn("commands_ok=1 commands_failed=1 commands_blocked=1", host_line)
+        for record in logs.records:
+            self.assertNotIn("\n", record.getMessage())
+        self.assertIn('error="boom\\nscan=999', host_line)
+        self.assertIn('command="rm -rf /" exit=-2 blocked=yes', logs.records[2].getMessage())
+
+    def test_log_file_is_written_and_rotated(self):
+        import logging
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sub", "app.log")
+            os.environ.update(LOG_TO_FILE="true", LOG_FILE=path, LOG_MAX_BYTES="2000", LOG_BACKUP_COUNT="2")
+            root = logging.getLogger()
+            before = list(root.handlers)
+            try:
+                self.app_module._configure_logging()
+                self.assertEqual(self.app_module.LOG_FILE, path)
+                for i in range(100):
+                    logging.getLogger("scan").warning("line %d %s", i, "x" * 50)
+            finally:
+                for handler in root.handlers[:]:
+                    if handler not in before:
+                        handler.close()
+                        root.removeHandler(handler)
+                for key in ("LOG_FILE", "LOG_MAX_BYTES", "LOG_BACKUP_COUNT"):
+                    os.environ.pop(key)
+                os.environ["LOG_TO_FILE"] = "false"
+                self.app_module.LOG_FILE = None
+            files = sorted(os.listdir(os.path.dirname(path)))
+            self.assertEqual(files, ["app.log", "app.log.1", "app.log.2"])
+            with open(path) as f:
+                self.assertIn("WARNING scan: line 99", f.read())
 
 if __name__ == "__main__":
     unittest.main()

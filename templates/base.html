@@ -93,6 +93,7 @@
                             <li><a class="dropdown-item" href="{{ url_for('change_password') }}"><i class="fas fa-key me-2"></i>Change Password</a></li>
                             {% if current_user.is_admin %}
                             <li><a class="dropdown-item" href="{{ url_for('user_management') }}"><i class="fas fa-users me-2"></i>User Management</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('audit_log') }}"><i class="fas fa-clipboard-list me-2"></i>Audit Log</a></li>
                             {% endif %}
                             <li><hr class="dropdown-divider"></li>
                             <li>

@@ -286,6 +286,12 @@ All settings are environment variables. [.env.example](.env.example) documents e
 | `MAX_CONCURRENCY` | `100` | Maximum concurrent connections per scan (minimum 1) |
 | `ALLOWED_SCAN_NETWORKS` | unset | Networks any scan may target (CIDR/addresses/ranges); unset = any |
 | `SQLITE_WAL` | `true` | SQLite WAL journaling (set `false` on filesystems without support) |
+| `LOG_TO_FILE` | `true` | Also write logs to a rotating file |
+| `LOG_FILE` | `logs/subnet_whisperer.log` | Log file path |
+| `LOG_MAX_BYTES` / `LOG_BACKUP_COUNT` | `10485760` / `5` | Rotate the log file at this size; keep this many old files |
+| `SCAN_RETENTION_DAYS` | `0` | Delete finished scans older than this many days (`0` = keep forever) |
+| `AUDIT_RETENTION_DAYS` | `0` | Delete audit events older than this many days (`0` = keep forever) |
+| `DOCKER_LOG_MAX_SIZE` / `DOCKER_LOG_MAX_FILE` | `10m` / `5` | Size limit of the containers' own Docker logs |
 | `START_SCHEDULER` | `true` | Set to `false` to disable the background scheduler |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `postgres`, required, `subnet_whisperer` | docker compose `postgres` profile |
 
@@ -458,6 +464,27 @@ Set with `SSH_HOST_KEY_POLICY`:
 - **`reject`**: only connect to hosts already listed in the system known_hosts or the app's known_hosts file.
 - **`warn`**: legacy behavior. Any key is accepted and nothing is recorded, so there is no protection against man-in-the-middle attacks.
 
+### Logs, Audit Trail and Retention
+
+**Scan results** (database): every host gets a result with its status, the error (for example which credentials were tried and why each failed, timeouts, host key mismatches) and, per command, the exit code, output and whether the command filter blocked it. They are kept until the scan is deleted, or until `SCAN_RETENTION_DAYS` removes them.
+
+**Log file**: besides the console (`docker compose logs web`), the app writes `logs/subnet_whisperer.log` (`LOG_FILE`), rotated at `LOG_MAX_BYTES` with `LOG_BACKUP_COUNT` old files kept. Text that comes from users or remote hosts is quoted, so it cannot forge extra log lines. Useful loggers:
+
+- `scan`: one line when a scan starts and finishes, one per host, and one per failed or blocked command:
+  ```
+  WARNING scan: scan=12 host=10.0.0.5:22 by="alice" status=failed ssh=no sudo=no commands_ok=0 commands_failed=0 commands_blocked=0 time=10.0s error="Connection to 10.0.0.5:22 timed out"
+  WARNING scan: scan=12 host=10.0.0.6:22 command="rm -rf /" exit=-2 blocked=yes stderr="Command rejected due to security concerns: ..."
+  ```
+  `by` is the user who started the scan, or `schedule:<id>` for scheduled runs.
+- `audit`: one line per audited action (see below).
+- Failed and throttled logins, blocked commands, and errors.
+
+**Audit trail** (admin menu > **Audit Log**, also in the log file): who did what, when, from which address. Recorded actions: logins (successful, failed, and throttled, the latter in the log file only), logout, password changes and resets, user creation and deletion, scan start (targets, commands, credentials used), scan export and deletion, credential set, schedule and template changes, scheduled runs and retention clean-ups. Secrets are never recorded: credential changes are logged as flags such as `password_changed`, and command text is masked like scan output. Audit events survive the deletion of the user who caused them.
+
+**Retention**: `SCAN_RETENTION_DAYS` and `AUDIT_RETENTION_DAYS` (default `0`, keep forever) delete finished scans and audit events older than that many days. The clean-up runs at startup and hourly while the scheduler runs; running scans are never deleted.
+
+**Docker logs**: compose limits each container's own log to `DOCKER_LOG_MAX_FILE` files of `DOCKER_LOG_MAX_SIZE` (default 5 x 10 MB).
+
 ### Output and Log Masking
 
 Passwords, private keys (including PKCS#8 and encrypted keys), tokens and similar values are masked in command output before it is stored or shown, and in the commands and messages written to the logs. The sudo password is masked wherever it appears. Masking is pattern-based, so treat it as a safety net, not a guarantee.
@@ -523,6 +550,7 @@ To run pipelines while keeping the filter enabled, put them in a script on the t
 - **Scan visibility**: scans now record who started them. Non-admin users only see scans they started after this upgrade; older scans and scheduled scans are visible to admins only.
 - **Docker port**: compose now publishes on `127.0.0.1` by default. Set `HOST_BIND=0.0.0.0` to keep the old behaviour (preferably behind HTTPS).
 - **Passwords** longer than 72 bytes can no longer be set (bcrypt ignores the rest). Existing longer passwords keep working.
+- **Logging**: the app now writes `logs/subnet_whisperer.log` (set `LOG_TO_FILE=false` to disable) and records an audit trail. On Linux hosts the bind-mounted `./logs` folder must be writable by uid 1000 (`docker-start.sh` and `make run` create it).
 - **Interrupted scans**: scans left in "running" by a restart are marked failed automatically (within 5 minutes of their last heartbeat) and can then be deleted.
 
 ## Testing
