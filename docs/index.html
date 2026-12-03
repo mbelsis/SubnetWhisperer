@@ -558,6 +558,8 @@ footer a { color: var(--muted); }
             <button type="button" data-show="1" aria-pressed="false">Break-in hunt</button>
             <button type="button" data-show="2" aria-pressed="false">Fix Docker</button>
             <button type="button" data-show="3" aria-pressed="false">Fleet DNS change</button>
+            <button type="button" data-show="4" aria-pressed="false">Renew certificates</button>
+            <button type="button" data-show="5" aria-pressed="false">Logs filling a disk</button>
           </div>
         </div>
         <div class="term" role="img" aria-label="Animated example: a user asks Claude Code to check servers, Claude calls Subnet Whisperer MCP tools and summarises the results">
@@ -618,6 +620,34 @@ The other 10 are below 60%. On web-04, /var/log is the likely cause; I can run <
   • <span class="hi">db-03</span>: the new servers do not answer from there, so the action restored its previous DNS servers. Check whether its VLAN can reach 10.1.1.10.
   • <span class="md">3 hosts</span> also list the old servers in /etc/netplan/50-cloud-init.yaml and would get them back at the next netplan apply. Update those files too.
 Every change kept a backup in /var/backups/subnet-whisperer/.</div>
+            </div>
+            <div class="scene" data-scene="4">
+              <div class="ln user" data-type>Which TLS certificates expire this month? Here is the renewed shop.corp.lan certificate, install it where it is used</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action_on_hosts</b> (MCP)(action: "tls_cert_list", group: "web")</div>
+              <div class="ln out">⎿  batch 51e7a0c93b28d4f6 · 12 hosts · <span class="md">WARN</span> 3 · <span class="hi">FAIL</span> 1</div>
+              <div class="ln tool">● <b>subnet-whisperer - analyze_batches</b> (MCP)(batch_ids: ["51e7a0c93b28d4f6"])</div>
+              <div class="ln out">⎿  shop.crt expires in 9 days on web-01, web-02, web-03 · api.crt <span class="hi">expired</span> on web-11</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "web-01", action: "tls_cert_install", file: "/etc/nginx/ssl/shop.crt", service: "nginx", port: 443, content: …)</div>
+              <div class="ln out">⎿  <span class="ok">OK</span> same private key · nginx -t ok · reloaded · <span class="ok">OK</span> port 443 now serves the new certificate for shop.corp.lan</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action_on_hosts</b> (MCP)(action: "tls_cert_install", hosts: ["web-02", "web-03"], …)</div>
+              <div class="ln out">⎿  succeeded: 2</div>
+              <div class="ln claude">● The renewed shop.corp.lan certificate is live on <span class="ok">web-01, web-02 and web-03</span> and now expires on 3 Dec 2027. I tried web-01 first and checked that port 443 really serves it. The old files are kept as shop.crt.bak-20261203.
+  • <span class="hi">web-11</span>: api.corp.lan expired yesterday. Send me its renewed certificate and I will install it the same way.
+  • <span class="md">2 more</span> expire within 30 days: mail.corp.lan (mx-01) and vpn.corp.lan (gw-02).
+No private key was sent or read.</div>
+            </div>
+            <div class="scene" data-scene="5">
+              <div class="ln user" data-type>app-07 is at 96% on /var, sort out the logs so it does not happen again</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "app-07", action: "logrotate_config")</div>
+              <div class="ln out">⎿  <span class="md">WARN</span> /opt/billing/logs/*.log not rotated · 18G /opt/billing/logs/billing.log · rsyslog: weekly, rotate 4</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "app-07", action: "logrotate_set", name: "billing", logs: "/opt/billing/logs/*.log", frequency: "daily", rotate: 14, max_size: "500M")</div>
+              <div class="ln out">⎿  <span class="ok">OK</span> /etc/logrotate.d/billing: rotated daily, 14 kept, or earlier above 500M, compressed, copy and truncate</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "app-07", action: "logrotate_run", file: "billing")</div>
+              <div class="ln out">⎿  <span class="ok">OK</span> rotated now · free space on /var: 1.6 GB → 19.4 GB</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action_on_hosts</b> (MCP)(action: "logrotate_set", group: "billing", …)</div>
+              <div class="ln out">⎿  succeeded: 5 · already rotated: 1</div>
+              <div class="ln claude">● Fixed. The billing application's logs were never rotated: one file had grown to 18 GB. They are now rotated daily, or as soon as one passes 500 MB, compressed, and 14 are kept. /var on app-07 is down from <span class="hi">96%</span> to <span class="ok">52%</span>.
+I added the same rule to the other 5 billing servers; one of them already had it. The rule is checked with logrotate -d and runs no scripts.</div>
             </div>
             <div class="spin" aria-hidden="true">✻ Working…</div>
           </div>
