@@ -786,10 +786,11 @@ _PKG_CHECK = r'''
 pm() { if command -v apt-get >/dev/null 2>&1; then echo apt; elif command -v dnf >/dev/null 2>&1; then echo dnf; elif command -v yum >/dev/null 2>&1; then echo yum; elif command -v zypper >/dev/null 2>&1; then echo zypper; elif command -v apk >/dev/null 2>&1; then echo apk; fi; };
 vf() { case $(pm) in
 apt) apt-get update -q -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=0 > "$o" 2>&1;;
-dnf|yum) "$(pm)" -q makecache --refresh > "$o" 2>&1;;
+dnf) dnf makecache --refresh --setopt=timeout=15 --setopt=retries=0 --setopt=skip_if_unavailable=True > "$o" 2>&1;;
+yum) yum -q clean metadata >/dev/null 2>&1; yum makecache --setopt=timeout=15 --setopt=retries=1 "--setopt=*.skip_if_unavailable=1" > "$o" 2>&1;;
 zypper) zypper -n -q refresh > "$o" 2>&1;;
 apk) apk update -q > "$o" 2>&1;;
-esac; E=$(grep -cE '^(Err:|E:|W: Failed|Error|Errors during|Failed to|Curl error|Download failed)|ERROR' "$o"); };
+esac; E=$(grep -cE '^(Err:|E:|W: Failed|Error|Errors during|Failed to|Curl error|Download failed|failure:|Cannot retrieve|Could not retrieve)|ERROR|\[Errno [0-9]+\]' "$o"); };
 '''
 
 _PKG_REPO_CONFIG = _sh(r'''
@@ -841,8 +842,8 @@ esac;
 vf;
 if [ "$E" -le "$e0" ]; then
 echo "OK package repositories reachable$([ -n "$U" ] && echo " through $U" || echo ' without a proxy') ($E errors, $e0 before)";
-[ "$E" -gt 0 ] && echo "WARN $E errors remain, as before the change:" && grep -E '^(Err|E:|W:|Error)' "$o" | head -n 3;
-else undo; echo "FAIL package repositories do not work with the new setting ($E errors, $e0 before); change undone:"; grep -E '^(Err|E:|W:|Error)' "$o" | head -n 5; exit 1; fi;
+[ "$E" -gt 0 ] && echo "WARN $E errors remain, as before the change:" && grep -E '^(Err|E:|W:|Error|failure:|Cannot retrieve)|\[Errno [0-9]+\]' "$o" | head -n 3;
+else undo; echo "FAIL package repositories do not work with the new setting ($E errors, $e0 before); change undone:"; grep -E '^(Err|E:|W:|Error|failure:|Cannot retrieve)|\[Errno [0-9]+\]' "$o" | head -n 5; exit 1; fi;
 printf 'REC\tpkgrepo_change\tproxy=%s\n' "${U:-none}"
 ''', 'proxy')
 
@@ -861,16 +862,19 @@ for f in $F; do [ -f "$f" ] && grep -qE "://$e(/|[[:space:]]|\$)" "$f" && C="$C 
 if [ -z "$C" ]; then echo "OK no repository uses $OLD"; exit 0; fi;
 for f in $F; do [ -f "$f" ] && grep -qE "^[[:space:]]*(mirrorlist|metalink)[[:space:]]*=.*://$e" "$f" && echo "WARN $f gets $OLD through mirrorlist/metalink: not changed"; done;
 vf; e0=$E; k="$bd/repos.$ts"; mkdir -p "$k";
-for f in $C; do cp -p -- "$f" "$k/$(printf '%s' "$f" | tr / _)"; t=$(mktemp) || exit 1;
+CH=""; for f in $C; do t=$(mktemp) || exit 1;
 if [ "$(pm)" = apt ] || [ "$(pm)" = apk ]; then sed -E "s#://$e(/|[[:space:]]|\$)#://$NEW\1#g" "$f" > "$t";
 else sed -E "/^[[:space:]]*baseurl[[:space:]]*=/s#://$e(/|[[:space:]]|\$)#://$NEW\1#g" "$f" > "$t"; fi;
-cat -- "$t" > "$f"; rm -f -- "$t"; done;
+if ! cmp -s "$t" "$f"; then cp -p -- "$f" "$k/$(printf '%s' "$f" | tr / _)"; cat -- "$t" > "$f"; CH="$CH $f"; fi; rm -f -- "$t"; done;
+[ -n "$CH" ] || { rmdir "$k" 2>/dev/null; echo "OK nothing to change: $OLD is only used in mirrorlist/metalink lines"; exit 0; };
+C=$CH;
 undo() { for f in $C; do cat -- "$k/$(printf '%s' "$f" | tr / _)" > "$f"; done; };
-vf; nh=${NEW%%/*}; bad=$(grep -E '^(Err|E:|W:|Error)' "$o" | grep -cF "$nh");
+vf; nh=${NEW%%/*}; p="$o.p"; { echo "$nh"; for f in $C; do awk -v n="://$NEW" '/^\[/ {id = $0; gsub(/[][]/, "", id)} /^[[:space:]]*baseurl/ && index($0, n) {print "'"'"'" id "'"'"'"; print "from " id ":"}' "$f"; done; } > "$p";
+bad=$(grep -E '^(Err|E:|W:|Error|failure:|Cannot retrieve)|\[Errno [0-9]+\]' "$o" | grep -cFf "$p"); rm -f -- "$p";
 if [ "$bad" -eq 0 ] && [ "$E" -le "$e0" ]; then
 echo "OK $OLD replaced by $NEW in:$C ($E errors, $e0 before); backups in $k";
 for f in $C; do grep -nF "$NEW" "$f" | head -n 5 | sed "s|^|    $f:|"; done;
-else undo; echo "FAIL package repositories do not work with $NEW ($E errors, $e0 before); change undone:"; grep -E '^(Err|E:|W:|Error)' "$o" | head -n 5; exit 1; fi;
+else undo; echo "FAIL package repositories do not work with $NEW ($E errors, $e0 before); change undone:"; grep -E '^(Err|E:|W:|Error|failure:|Cannot retrieve)|\[Errno [0-9]+\]' "$o" | head -n 5; exit 1; fi;
 printf 'REC\tpkgrepo_change\told=%s\tnew=%s\tfiles=%s\n' "$OLD" "$NEW" "$(echo $C)"
 ''', 'old_host', 'new_base')
 
@@ -922,7 +926,8 @@ A=$(command -v apache2ctl || command -v apachectl);
 tst() { case $sv in nginx) nginx -t;; apache) $A configtest;; postfix) postfix check;; *) true;; esac; };
 rl() { case $sv in
 nginx) if [ -d /run/systemd/system ]; then systemctl reload nginx; else nginx -s reload; fi;;
-apache) $A graceful;; postfix) postfix reload;; *) true;; esac; };
+apache) if [ -d /run/systemd/system ]; then systemctl reload httpd 2>/dev/null || systemctl reload apache2; elif command -v apache2ctl >/dev/null 2>&1; then apache2ctl graceful; else httpd -k graceful; fi;;
+postfix) postfix reload;; *) true;; esac; };
 ts=$(date +%Y%m%d%H%M%S); b="$f.bak-$ts"; cp -p -- "$f" "$b" || exit 1; cat -- "$n/new.pem" > "$f";
 if ! o=$(tst 2>&1); then cat -- "$b" > "$f"; rm -f -- "$b"; echo "FAIL $sv configuration test failed with the new certificate; previous file restored:"; echo "$o" | tail -n 3; exit 1; fi;
 if ! o=$(rl 2>&1); then cat -- "$b" > "$f"; rl >/dev/null 2>&1; echo "FAIL $sv reload failed; previous certificate restored: $o"; exit 1; fi;
@@ -975,7 +980,7 @@ cat -- "$t" > "$f"; rm -f -- "$t"; chmod 644 "$f";
 ov=$(for g in $F; do [ -f "$g" ] && [ "$g" != "$f" ] || continue; bn=$(basename "$g");
 [ "$g" = /etc/sysctl.conf ] || [ "$(printf '%s\n%s\n' "$bn" 90-subnet-whisperer.conf | sort | tail -n 1)" = "$bn" ] || continue;
 grep -qE "^[[:space:]]*-?$e[[:space:]]*=" "$g" && printf '%s ' "$g"; done);
-[ -n "$ov" ] && echo "WARN $k is also set in $ov which is read after $f at boot and wins there";
+[ -n "$ov" ] && echo "WARN $k is also set in ${ov% }, which is read after $f at boot and wins there";
 echo "OK $k = $new (was $old); kept for reboots in $f";
 printf 'REC\tsysctl\tname=%s\tvalue=%s\tprevious=%s\n' "$k" "$new" "$old"
 ''', 'name', 'value')
@@ -995,7 +1000,7 @@ echo "OK $k removed from $f. The current value stays $(echo $(sysctl -n "$k" 2>/
 # ---------------------------------------------------------------------------
 
 _LR_ERRORS = r'''
-lre() { logrotate -d /etc/logrotate.conf 2>&1 | grep -ciE '^error|error:'; };
+lre() { logrotate -d /etc/logrotate.conf 2>&1 | grep -iE '^error|error:' | grep -vc 'state file'; };
 '''
 
 _LOGROTATE_CONFIG = _sh(r'''
@@ -1010,7 +1015,7 @@ awk -v n="$(basename "$f")" '/^[[:space:]]*(postrotate|prerotate|firstaction|las
 inb && /^[[:space:]]*\}/ {gsub(/[[:space:]]+/, " ", h); printf "    %s:%s |%s\n", n, h, s; h = ""; inb = 0; next}
 inb && !/^[[:space:]]*(#|$)/ {$1 = $1; s = s " " $0}' "$f"; done;
 echo "== logs over 100 MB under /var/log"; find /var/log -xdev -type f -size +100M 2>/dev/null | head -n 20 | while read -r x; do du -h "$x"; done;
-e=$(logrotate -d /etc/logrotate.conf 2>&1 | grep -iE '^error|error:' | sort -u | head -n 10);
+e=$(logrotate -d /etc/logrotate.conf 2>&1 | grep -iE '^error|error:' | grep -v 'state file' | sort -u | head -n 10);
 if [ -n "$e" ]; then echo "WARN errors in the configuration:"; echo "$e" | sed 's/^/    /'; else echo "OK configuration test (logrotate -d) shows no errors"; fi
 ''')
 
@@ -1027,7 +1032,7 @@ t=$(mktemp) || exit 1; trap 'rm -f -- "$t"' EXIT;
 if [ "$cz" = yes ]; then echo "    compress"; echo "    delaycompress"; else echo "    nocompress"; fi; [ "$ct" = yes ] && echo "    copytruncate";
 echo "    missingok"; echo "    notifempty"; echo "}"; } > "$t";
 e0=$(lre); b=""; [ -e "$f" ] && { b="$bd/logrotate.$n.$ts"; cp -p -- "$f" "$b"; }; cat -- "$t" > "$f"; chmod 644 "$f";
-e1=$(lre); x=$(logrotate -d "$f" 2>&1 | grep -iE '^error|error:' | head -n 3);
+e1=$(lre); x=$(logrotate -d "$f" 2>&1 | grep -iE '^error|error:' | grep -v 'state file' | head -n 3);
 if [ "$e1" -gt "$e0" ] || [ -n "$x" ]; then if [ -n "$b" ]; then cat -- "$b" > "$f"; else rm -f -- "$f"; fi; echo "FAIL logrotate reports errors with the new file; change undone: $x"; exit 1; fi;
 echo "OK $f: $L rotated $fr, $r kept${ms:+, or earlier above $ms}$([ "$cz" = yes ] && echo ', compressed')$([ "$ct" = yes ] && echo ', copy and truncate')";
 sed 's/^/    /' "$f"
@@ -1053,7 +1058,7 @@ inb && $1 == "delaycompress" && cz == "no" {next}
 {print}' "$f" > "$t";
 if cmp -s "$t" "$f"; then echo "OK $f already has these settings"; exit 0; fi;
 e0=$(lre); b="$bd/logrotate.$n.$ts"; cp -p -- "$f" "$b" || exit 1; cat -- "$t" > "$f";
-e1=$(lre); x=$(logrotate -d "$f" 2>&1 | grep -iE '^error|error:' | head -n 3);
+e1=$(lre); x=$(logrotate -d "$f" 2>&1 | grep -iE '^error|error:' | grep -v 'state file' | head -n 3);
 if [ "$e1" -gt "$e0" ] || [ -n "$x" ]; then cat -- "$b" > "$f"; echo "FAIL logrotate reports errors after the change; change undone: $x"; exit 1; fi;
 echo "OK $f changed (backup $b):"; diff -u "$b" "$f" | tail -n +3 | grep -E '^[-+]' | sed 's/^/    /'
 ''', 'file', 'rotate', 'frequency', 'max_size', 'compress')

@@ -14,7 +14,8 @@ A web-based tool for scanning subnets, running commands over SSH and analysing t
 - **Result Analysis**: view and filter scan results with charts and statistics
 - **Export**: CSV (protected against spreadsheet formula injection), JSON or PDF
 - **Scheduled Scans**: recurring scans run by a background scheduler
-- **Agent Access (MCP)**: AI agents check and fix servers (health, services, logs, Docker, Docker Compose, security audit) through admin-defined actions on an MCP server, limited by grants and a deny policy, without ever seeing SSH credentials; includes an Agent Skill (see [MCP.md](MCP.md))
+- **Agent Access (MCP)**: AI agents check and fix servers (health, services, logs, Docker, Docker Compose, security audit, incident investigation, fleet-wide configuration) through admin-defined actions on an MCP server, limited by grants and a deny policy, without ever seeing SSH credentials; includes an Agent Skill (see [MCP.md](MCP.md))
+- **What you can ask your agent**: a plain-language guide for non-technical users, organised by goal (audit security, investigate a break-in, fix problems, change a setting on many servers, renew certificates), with example requests and what the agent will never do: [docs/what-you-can-ask.md](docs/what-you-can-ask.md)
 - **Encrypted Credential Storage**: SSH passwords, keys, key passphrases and sudo passwords are encrypted with Fernet
 - **Multiple Credential Sets**: saved credential sets are tried in priority order
 - **Customizable Theme**: dark and light mode
@@ -91,6 +92,7 @@ SubnetWhisperer/
 ├── ir_analysis.py            # Correlates investigation results across hosts (analyze_batches)
 ├── agent_skill/subnet-whisperer/SKILL.md  # Agent Skill template (downloadable, also an MCP resource)
 ├── MCP.md                    # Agent access guide
+├── docs/what-you-can-ask.md  # What agents can do, in plain words
 ├── audit.py, retention.py    # Audit trail and retention clean-up
 ├── run_migrations.py         # Creates/updates the schema explicitly (non-zero exit on failure)
 ├── migrations/               # Schema sync (adds missing tables and columns)
@@ -461,6 +463,8 @@ docker compose --profile mcp up -d web mcp          # start the MCP server on 12
 claude mcp add --transport http subnet-whisperer http://127.0.0.1:8765/mcp \
   --header "Authorization: Bearer swa_..."           # connect Claude Code with an agent token
 ```
+
+**In plain words: [What you can ask your AI agent to do](docs/what-you-can-ask.md)**, with example requests for auditing, investigating and changing servers.
 
 **Full guide: [MCP.md](MCP.md)**. It covers how it works, creating tokens and giving them to agents, writing actions, allowing write commands, the deny policy, the Agent Skill, what agents can and cannot do, and settings.
 

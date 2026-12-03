@@ -19,6 +19,8 @@ decide in advance, not by someone clicking "approve" thousands of times.
 All agent pages are in the admin menu (top right, under **Agent access (MCP)**) and only
 admins can use them.
 
+**Not technical?** Read [What you can ask your AI agent to do](docs/what-you-can-ask.md): the same capabilities in plain words, with example requests.
+
 ---
 
 ## Contents
@@ -348,6 +350,9 @@ Every write action here keeps a backup and checks the result (`apt-get update`, 
 `sysctl -w`, the service's configuration test) and undoes the change when the check fails.
 `pkg_proxy_set` compares failing sources before and after: if every repository already fails,
 a wrong proxy cannot be detected, so look at the `WARN` line listing the remaining errors.
+
+These actions are tested end to end on Debian 12 (apt, nginx), Rocky Linux 9 (dnf, Apache with
+mod_ssl) and CentOS 7 (classic yum). Try a new distribution on one host before a fleet-wide run.
 
 SSH keys and `sshd` settings are not offered: they live under `/etc/ssh/` and
 `/home/*/.ssh/`, which the default deny policy protects for every action that writes.
