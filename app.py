@@ -249,6 +249,13 @@ with app.app_context():
             db.session.rollback()
             logger.info("Initial admin account already exists (created by another process)")
 
+    # Starter read-only actions for agent access (created once, disabled)
+    import agent_service
+    try:
+        agent_service.seed_starter_actions()
+    except IntegrityError:
+        db.session.rollback()
+
     # Scans that were running when the app stopped can never finish
     from models import fail_stale_scan_sessions
     fail_stale_scan_sessions()
@@ -1632,6 +1639,12 @@ def delete_credential():
     if in_use:
         flash(f'Credential set is used by {in_use} scheduled scan(s); change those schedules first.', 'danger')
         return redirect(url_for('credentials'))
+    from models import Host
+    hosts = [h.name for h in Host.query.filter_by(credential_set_id=credential_id).order_by(Host.name)]
+    if hosts:
+        flash('Credential set is used by agent host(s) ' + ', '.join(hosts)
+              + '; change or delete those hosts first.', 'danger')
+        return redirect(url_for('credentials'))
 
     db.session.execute(scan_session_credentials.delete().where(
         scan_session_credentials.c.credential_set_id == credential_id))
@@ -1677,7 +1690,8 @@ def audit_log():
     total = query.count()
     events = (query.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
               .offset((page - 1) * AUDIT_PAGE_SIZE).limit(AUDIT_PAGE_SIZE).all())
-    categories = ['auth', 'user', 'scan', 'credential', 'schedule', 'template', 'retention']
+    categories = ['auth', 'user', 'scan', 'credential', 'schedule', 'template', 'retention',
+                  'agent', 'run', 'host', 'host_group', 'action']
     return render_template('audit.html', events=events, total=total, page=page,
                            pages=max((total + AUDIT_PAGE_SIZE - 1) // AUDIT_PAGE_SIZE, 1),
                            action=action, actor=actor, categories=categories)
@@ -1727,6 +1741,10 @@ def settings():
          f'{retention.scan_retention_days()} days' if retention.scan_retention_days() else 'Keep forever'),
         ('Audit log retention (AUDIT_RETENTION_DAYS)',
          f'{retention.audit_retention_days()} days' if retention.audit_retention_days() else 'Keep forever'),
+        ('Agent run retention (ACTION_RUN_RETENTION_DAYS)',
+         f'{retention.action_run_retention_days()} days' if retention.action_run_retention_days() else 'Keep forever'),
+        ('Agent output limit per stream (AGENT_MAX_OUTPUT_BYTES)', f'{agent_service.AGENT_MAX_OUTPUT_BYTES} bytes'),
+        ('Agent access kill switch', 'ON (all agent calls refused)' if agent_service.kill_switch_on() else 'Off'),
         ('Scheduler (START_SCHEDULER)', 'Running' if scheduler_service.running else 'Stopped'),
         ('Database', db.engine.dialect.name),
         ('Encryption key source', key_source),
@@ -1742,6 +1760,9 @@ def page_not_found(e):
 def server_error(e):
     return render_template('500.html'), 500
 
+
+# Admin pages for agent access through MCP (tokens, hosts, actions, activity)
+import agent_admin  # noqa: E402,F401
 
 # Start the background scheduler for recurring scans (disable with START_SCHEDULER=false)
 if _env_flag('START_SCHEDULER', default=True):

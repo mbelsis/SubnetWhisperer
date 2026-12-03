@@ -1,6 +1,7 @@
 # Design: Agent Access through MCP
 
-Status: **proposal** (nothing in this document is implemented yet)
+Status: **phase 1 implemented** (read-only actions); phases 2 and 3 are proposals.
+See "Phase 1 as built" in section 16 for where the implementation differs.
 Last updated: 2026-12-03
 
 ## 1. Summary
@@ -471,6 +472,36 @@ For teams that accept the risk on specific hosts:
   masking of results, a log line and run record for every call including
   refused ones, no token or secret in any log, and an end-to-end test against the SSH test containers
   with a real MCP client.
+
+### Phase 1 as built
+
+Implemented in `agent_actions.py` (templates, parameters, quoting),
+`agent_service.py` (tokens, grants, limits, execution, logging),
+`agent_admin.py` + templates (admin pages) and `mcp_server.py` (MCP server).
+Differences from the proposal above:
+
+- **Authentication** is a small ASGI middleware in front of the SDK's
+  Streamable HTTP app instead of the SDK's `TokenVerifier`/`AuthSettings`:
+  `AuthSettings` requires an OAuth issuer URL, which the app does not have,
+  and the middleware also sees the caller's address, so failed token checks
+  can be logged and throttled per address (`MCP_AUTH_FAILURES_PER_IP`). The
+  verified agent id is passed to the tools in the ASGI scope.
+- **Transport**: stateless Streamable HTTP with JSON responses (no sessions,
+  no server-to-client messages). Elicitation and progress notifications are
+  not needed for read-only actions; phase 2 can switch to SSE responses.
+- **The core refactor (section 11) was not needed**: the MCP server reuses
+  `ssh_utils` (`_try_connect`, `check_sudo`, `run_command`) and
+  `security_utils` directly, so scans are unchanged.
+- **Sudo**: an action with `use_sudo` runs the whole rendered command as
+  `sudo -k -S -p '' sh -c '<command>'` (password on stdin) or `sudo -n sh -c`
+  when the account has passwordless sudo.
+- **No `MCP_ENABLED` setting**: the MCP server only runs when it is started
+  (`python mcp_server.py`, or the opt-in `mcp` compose profile), and the
+  kill switch stops all agent calls at run time.
+- **Allowed source networks fail closed**: a token whose network restriction
+  cannot be parsed is refused rather than treated as unrestricted.
+- Runs left `running` when the MCP server stops are marked failed at its next
+  start.
 
 ### Phase 2: write actions with approval
 

@@ -244,7 +244,7 @@ def _check_dangerous_argv(argv, depth=0):
     return None
 
 
-def sanitize_command(command):
+def sanitize_command(command, enforce_restrictions=None):
     """
     Check whether a command may be run on the scanned hosts.
 
@@ -261,6 +261,10 @@ def sanitize_command(command):
 
     Args:
         command: The command string to check
+        enforce_restrictions: True/False to force or skip the shell-operator and
+            restricted-program checks; None (default) follows COMMAND_SANITIZATION.
+            Agent actions pass False: their templates are written by admins and
+            may contain pipelines, but the always-blocked list still applies.
 
     Returns:
         (bool, str): (is_safe, command_or_error_message)
@@ -268,7 +272,7 @@ def sanitize_command(command):
     if not command or not isinstance(command, str) or not command.strip():
         return (False, "Invalid command")
 
-    enabled = _is_sanitization_enabled()
+    enabled = _is_sanitization_enabled() if enforce_restrictions is None else bool(enforce_restrictions)
     safe_log = mask_sensitive_data(command).replace('\r', '\\r').replace('\n', '\\n')
 
     def block(reason):

@@ -2,6 +2,7 @@
 #
 #   SQLite (default):   docker compose up web
 #   PostgreSQL:         POSTGRES_PASSWORD=... docker compose --profile postgres up web-postgres db
+#   Agent access (MCP): docker compose --profile mcp up web mcp
 #
 # Values come from your shell or from a .env file next to this file
 # (see .env.example). Empty values are treated as "not set" by the app.
@@ -33,6 +34,8 @@ x-app-environment: &app-environment
   LOG_BACKUP_COUNT: ${LOG_BACKUP_COUNT:-5}
   SCAN_RETENTION_DAYS: ${SCAN_RETENTION_DAYS:-0}
   AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-0}
+  ACTION_RUN_RETENTION_DAYS: ${ACTION_RUN_RETENTION_DAYS:-0}
+  AGENT_MAX_OUTPUT_BYTES: ${AGENT_MAX_OUTPUT_BYTES:-65536}
 
 # Limit Docker's own container logs (default json-file driver has no limit).
 # The app also writes a rotating log file to ./logs (LOG_TO_FILE).
@@ -76,6 +79,41 @@ services:
     restart: unless-stopped
     profiles:
       - postgres
+
+  # MCP server for AI agents (see "Agent access (MCP)" in README.md). Opt-in:
+  # it only starts with --profile mcp. It shares the web app's database and
+  # encryption key; with PostgreSQL set MCP_DATABASE_URL to the same URL as web-postgres.
+  mcp:
+    build: .
+    logging: *default-logging
+    command: ["python", "mcp_server.py"]
+    ports:
+      # Plain HTTP with bearer tokens: keep it on 127.0.0.1, or put an HTTPS proxy in front.
+      - "${MCP_BIND:-127.0.0.1}:${MCP_HOST_PORT:-8765}:8765"
+    volumes:
+      - ./instance:/app/instance
+      - ./logs:/app/logs
+    environment:
+      <<: *app-environment
+      DATABASE_URL: ${MCP_DATABASE_URL:-sqlite:///instance/subnet_whisperer.db}
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8765"
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      LOG_FILE: logs/mcp_server.log
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      # Not required, so it also runs next to web-postgres (start the web service first
+      # on a fresh install so it creates the database schema).
+      web:
+        condition: service_started
+        required: false
+    restart: unless-stopped
+    profiles:
+      - mcp
 
   db:
     image: postgres:15

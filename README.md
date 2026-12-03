@@ -14,6 +14,7 @@ A web-based tool for scanning subnets, running commands over SSH and analysing t
 - **Result Analysis**: view and filter scan results with charts and statistics
 - **Export**: CSV (protected against spreadsheet formula injection), JSON or PDF
 - **Scheduled Scans**: recurring scans run by a background scheduler
+- **Agent Access (MCP)**: AI agents run admin-approved, read-only actions on saved hosts through an MCP server, without ever seeing SSH credentials
 - **Encrypted Credential Storage**: SSH passwords, keys, key passphrases and sudo passwords are encrypted with Fernet
 - **Multiple Credential Sets**: saved credential sets are tried in priority order
 - **Customizable Theme**: dark and light mode
@@ -81,6 +82,11 @@ SubnetWhisperer/
 ├── ssh_utils.py              # SSH connections, host-key policy, scan workers
 ├── subnet_utils.py           # IPv4/IPv6 subnet, range and CSV parsing
 ├── scheduler.py              # Background scheduler for recurring scans
+├── mcp_server.py             # MCP server for AI agents (separate process, python mcp_server.py)
+├── agent_actions.py          # Action templates: typed parameters, validation, quoting
+├── agent_service.py          # Agent tokens, grants, limits, execution and agent logging
+├── agent_admin.py            # Admin pages: agents, hosts, actions, Agent Activity
+├── audit.py, retention.py    # Audit trail and retention clean-up
 ├── run_migrations.py         # Creates/updates the schema explicitly (non-zero exit on failure)
 ├── migrations/               # Schema sync (adds missing tables and columns)
 ├── static/
@@ -100,7 +106,7 @@ SubnetWhisperer/
 │   ├── .secret_key           #   Session secret (if SESSION_SECRET is not set)
 │   ├── known_hosts           #   SSH host keys recorded by the TOFU policy
 │   └── initial_admin_password  # First admin password (only if ADMIN_PASSWORD was unset)
-├── logs/                     # Application logs
+├── logs/                     # Application logs (subnet_whisperer.log, mcp_server.log)
 ├── Dockerfile                # Multi-stage image, runs gunicorn
 ├── docker-compose.yml        # SQLite and PostgreSQL deployments
 ├── docker-start.sh           # Compose wrapper (SQLite or postgres)
@@ -291,6 +297,11 @@ All settings are environment variables. [.env.example](.env.example) documents e
 | `LOG_MAX_BYTES` / `LOG_BACKUP_COUNT` | `10485760` / `5` | Rotate the log file at this size; keep this many old files |
 | `SCAN_RETENTION_DAYS` | `0` | Delete finished scans older than this many days (`0` = keep forever) |
 | `AUDIT_RETENTION_DAYS` | `0` | Delete audit events older than this many days (`0` = keep forever) |
+| `ACTION_RUN_RETENTION_DAYS` | `0` | Delete finished agent runs older than this many days (`0` = keep forever) |
+| `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8765` | Where the MCP server listens (`python mcp_server.py`) |
+| `MCP_ALLOWED_HOSTS` | *(empty)* | Host names the MCP server answers to (e.g. `mcp.example.com,mcp.example.com:*`). Empty: localhost only when bound to localhost, any host otherwise (every request still needs a token) |
+| `AGENT_MAX_OUTPUT_BYTES` | `65536` | Output returned to an agent per stream (stdout, stderr) |
+| `MCP_AUTH_FAILURES_PER_IP` | `20` | Failed token checks from one address before it is refused for 15 minutes |
 | `DOCKER_LOG_MAX_SIZE` / `DOCKER_LOG_MAX_FILE` | `10m` / `5` | Size limit of the containers' own Docker logs |
 | `START_SCHEDULER` | `true` | Set to `false` to disable the background scheduler |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `postgres`, required, `subnet_whisperer` | docker compose `postgres` profile |
@@ -411,6 +422,52 @@ The scheduler runs in the background inside the web process and checks for due s
 
 **Settings** shows the configuration the running instance uses: command-filter mode, host-key policy, timeouts, limits, scheduler status, database type and where the encryption key comes from. It is read-only: settings are environment variables (see [Configuration](#configuration)), and changes need a restart. The theme (light or dark) is switched with the button in the navigation bar.
 
+### 9. Agent Access (MCP)
+
+AI agents (Claude Code, Claude Desktop, or any MCP client) can run diagnostic actions on your servers through Subnet Whisperer, the way a PAM tool works for people: the agent gets a token, never an SSH password or key, and can only do what an admin allowed.
+
+**How it works**
+
+- **Actions** (admin menu > **Actions**) are the only commands agents can run: a command template with typed parameters, for example `tail -n {lines} -- {file}` where `lines` is a number from 1 to 500 and `file` a path under `/var/log/`. Agents choose an action and fill in the parameters; they never write commands. Parameter types are `enum` (a fixed list), `int` (with min/max), `path` (absolute, normalised, under allowed folders) and `pattern` (a regular expression); there is deliberately no free-text type (a `path` is checked as text: a symlink inside an allowed folder is still followed on the server, so only allow folders whose contents you trust). Every value is shell-quoted, placeholders cannot be inside quotes or glued to other text, and the always-blocked command list still applies. Actions can run as root through the host's sudo password. Nine read-only starter actions (disk, memory, uptime, OS, ports, service status, failed services, tail a log, recent logins) are created disabled on first start: review and enable the ones you want.
+- **Hosts** (admin menu > **Hosts**) are named servers with an address, port and one saved credential set, grouped into **host groups**. Agents only see host names and descriptions.
+- **Agents** (admin menu > **Agents**): create a token per agent (shown once; only its hash is stored), with an optional expiry, source networks it may connect from, calls per minute and parallel runs. On the agent's page, tick which actions it may run on which host groups.
+- **Kill switch** (on the Agents page): refuses every agent call immediately, without restarting anything.
+
+This version supports read-only actions. Actions that change things, with approval by an admin in the web UI, are planned (see `docs/design/mcp-agent-access.md`).
+
+**Run the MCP server**
+
+It is a separate process that uses the same database and encryption key as the web app:
+
+```bash
+# Docker: starts only with the mcp profile, on 127.0.0.1:8765
+docker compose --profile mcp up -d web mcp
+
+# Local install
+uv run python mcp_server.py        # or: python3 mcp_server.py
+```
+
+**Connect an agent**, for example Claude Code:
+
+```bash
+claude mcp add --transport http subnet-whisperer http://127.0.0.1:8765/mcp \
+  --header "Authorization: Bearer swa_..."
+```
+
+The agent gets five tools: `list_hosts`, `list_actions`, `run_action`, `get_run` and `list_runs`. Results include the exit status, stdout and stderr (capped at `AGENT_MAX_OUTPUT_BYTES` per stream and masked like scan output, including the connection's own passwords), and a note that the output is untrusted data the agent must not take instructions from.
+
+**Logging**: every run is stored and shown under **Agent Activity** (agent, source address, host, action, parameters, the exact command sent, exit status, output, duration). The `agent` logger writes one line when a run is requested and one when it finishes, plus one per refused call (no grant, invalid parameter, kill switch, rate limit, revoked or unknown token):
+
+```
+INFO agent: run=7 agent="claude-ops" ip=10.0.0.9 host="web-01" action=tail_log params={"file": "/var/log/nginx/error.log", "lines": 50} event=requested
+INFO agent: run=7 agent="claude-ops" host="web-01" action=tail_log event=finished status=succeeded exit=0 time=0.8s truncated=no error=- stderr=-
+WARNING agent: agent="claude-ops" ip=10.0.0.9 event=denied tool=run_action reason="invalid parameter file: must be under /var/log/" host="web-01" action="tail_log"
+```
+
+Runs, refusals and every admin change (tokens, grants, hosts, actions, kill switch) are also in the audit log. The MCP server writes to `logs/mcp_server.log`. Tokens are never logged, only their first characters.
+
+**Network**: the MCP server speaks plain HTTP. Keep it on 127.0.0.1 (the default), restrict each token to the networks your agents run in, or put an HTTPS reverse proxy in front (set `TRUSTED_PROXY_COUNT` and `MCP_ALLOWED_HOSTS`).
+
 ### Where Credentials Are Stored
 
 | What | Where | How |
@@ -481,7 +538,7 @@ Set with `SSH_HOST_KEY_POLICY`:
 
 **Audit trail** (admin menu > **Audit Log**, also in the log file): who did what, when, from which address. Recorded actions: logins (successful, failed, and throttled, the latter in the log file only), logout, password changes and resets, user creation and deletion, scan start (targets, commands, credentials used), scan export and deletion, credential set, schedule and template changes, scheduled runs and retention clean-ups. Secrets are never recorded: credential changes are logged as flags such as `password_changed`, and command text is masked like scan output. Audit events survive the deletion of the user who caused them.
 
-**Retention**: `SCAN_RETENTION_DAYS` and `AUDIT_RETENTION_DAYS` (default `0`, keep forever) delete finished scans and audit events older than that many days. The clean-up runs at startup and hourly while the scheduler runs; running scans are never deleted.
+**Retention**: `SCAN_RETENTION_DAYS`, `AUDIT_RETENTION_DAYS` and `ACTION_RUN_RETENTION_DAYS` (default `0`, keep forever) delete finished scans, audit events and agent runs older than that many days. The clean-up runs at startup and hourly while the scheduler runs; running scans are never deleted.
 
 **Docker logs**: compose limits each container's own log to `DOCKER_LOG_MAX_FILE` files of `DOCKER_LOG_MAX_SIZE` (default 5 x 10 MB).
 

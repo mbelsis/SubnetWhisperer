@@ -1,0 +1,75 @@
+{% extends 'base.html' %}
+{% block title %}Agents{% endblock %}
+{% block content %}
+<div class="row mb-3">
+    <div class="col-md-8">
+        <h1><i class="fas fa-robot me-2"></i> Agents</h1>
+        <p class="lead">AI agents connect to the MCP server with a token and can only run the actions you grant them, on the host groups you grant them. They never see SSH credentials.</p>
+    </div>
+    <div class="col-md-4 text-md-end">
+        <form method="POST" action="{{ url_for('agents_kill_switch') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            {% if kill_switch %}
+            <div class="alert alert-danger py-2 mb-2"><i class="fas fa-power-off me-1"></i> Kill switch is <strong>ON</strong>: every agent call is refused.</div>
+            <input type="hidden" name="state" value="off">
+            <button class="btn btn-success"><i class="fas fa-play me-1"></i> Allow agent access again</button>
+            {% else %}
+            <input type="hidden" name="state" value="on">
+            <button class="btn btn-outline-danger"><i class="fas fa-power-off me-1"></i> Kill switch: stop all agents</button>
+            {% endif %}
+        </form>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header">Agents</div>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+        <table class="table table-striped table-sm mb-0 align-middle">
+            <thead><tr><th>Name</th><th>Token</th><th>Status</th><th>Expires (UTC)</th><th>Last used (UTC)</th><th>Grants</th><th>Runs 24h</th><th>Refusals 24h</th><th></th></tr></thead>
+            <tbody>
+            {% for t in tokens %}
+            {% set st = t.status(now) %}
+            <tr>
+                <td><a href="{{ url_for('agent_detail', agent_id=t.id) }}">{{ t.name }}</a></td>
+                <td><code>{{ t.token_prefix }}…</code></td>
+                <td><span class="badge bg-{{ 'success' if st == 'active' else 'secondary' }}">{{ st }}</span></td>
+                <td>{{ t.expires_at.strftime('%Y-%m-%d') if t.expires_at else 'never' }}</td>
+                <td>{{ t.last_used_at.strftime('%Y-%m-%d %H:%M') if t.last_used_at else '-' }}</td>
+                <td>{{ t.grants|length }}</td>
+                <td>{{ stats[t.id][0] }}</td>
+                <td>{% if stats[t.id][1] %}<a class="text-warning" href="{{ url_for('audit_log', action='agent.denied', actor='agent:' ~ t.name) }}">{{ stats[t.id][1] }}</a>{% else %}0{% endif %}</td>
+                <td class="text-end"><a class="btn btn-sm btn-outline-primary" href="{{ url_for('agent_detail', agent_id=t.id) }}">Manage</a></td>
+            </tr>
+            {% else %}
+            <tr><td colspan="9" class="text-muted p-3">No agents yet.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header">New agent token</div>
+    <div class="card-body">
+        <form method="POST" action="{{ url_for('agent_create') }}" class="row g-3">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="col-md-3"><label class="form-label" for="name">Name</label>
+                <input class="form-control" id="name" name="name" required maxlength="64" placeholder="e.g. claude-ops"></div>
+            <div class="col-md-2"><label class="form-label" for="expires_days">Expires after (days)</label>
+                <input class="form-control" id="expires_days" name="expires_days" type="number" min="0" max="3650" value="90">
+                <div class="form-text">0 = never</div></div>
+            <div class="col-md-3"><label class="form-label" for="allowed_source_networks">Allowed source networks</label>
+                <input class="form-control" id="allowed_source_networks" name="allowed_source_networks" placeholder="optional, e.g. 10.0.0.0/24">
+                <div class="form-text">Where the agent may connect from. Empty = anywhere.</div></div>
+            <div class="col-md-2"><label class="form-label" for="rate_limit_per_minute">Calls per minute</label>
+                <input class="form-control" id="rate_limit_per_minute" name="rate_limit_per_minute" type="number" min="1" max="1000" value="30"></div>
+            <div class="col-md-2"><label class="form-label" for="max_concurrent_runs">Parallel runs</label>
+                <input class="form-control" id="max_concurrent_runs" name="max_concurrent_runs" type="number" min="1" max="20" value="2"></div>
+            <div class="col-12"><button class="btn btn-primary"><i class="fas fa-key me-1"></i> Create token</button>
+                <span class="text-muted ms-2">The token is shown once. Then grant actions on the agent's page.</span></div>
+        </form>
+    </div>
+</div>
+{% endblock %}

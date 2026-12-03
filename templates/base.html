@@ -94,6 +94,12 @@
                             {% if current_user.is_admin %}
                             <li><a class="dropdown-item" href="{{ url_for('user_management') }}"><i class="fas fa-users me-2"></i>User Management</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('audit_log') }}"><i class="fas fa-clipboard-list me-2"></i>Audit Log</a></li>
+                            <li><hr class="dropdown-divider"></li>
+                            <li><h6 class="dropdown-header">Agent access (MCP)</h6></li>
+                            <li><a class="dropdown-item" href="{{ url_for('agents') }}"><i class="fas fa-robot me-2"></i>Agents</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('agent_hosts') }}"><i class="fas fa-server me-2"></i>Hosts</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('agent_actions') }}"><i class="fas fa-terminal me-2"></i>Actions</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('agent_activity') }}"><i class="fas fa-list-check me-2"></i>Agent Activity</a></li>
                             {% endif %}
                             <li><hr class="dropdown-divider"></li>
                             <li>

@@ -33,10 +33,12 @@ def _clean(value):
 
 
 def record(action, target_type=None, target_id=None, actor=None, actor_id=None,
-           persist=True, **details):
+           persist=True, source_ip=None, **details):
     """Record an audit event.
 
     actor defaults to the logged-in user (or 'system' outside a request).
+    source_ip defaults to the Flask request's address (pass it explicitly
+    outside a Flask request, e.g. from the MCP server).
     persist=False only writes the log line (used for events that an attacker
     could trigger in bulk, such as throttled logins).
     Must be called inside an app context, after the caller's own commit: it
@@ -47,7 +49,8 @@ def record(action, target_type=None, target_id=None, actor=None, actor_id=None,
             actor, actor_id = current_user.username, current_user.id
         else:
             actor = 'system'
-    source_ip = request.remote_addr if has_request_context() else None
+    if source_ip is None and has_request_context():
+        source_ip = request.remote_addr
     details = _clean({k: v for k, v in details.items() if v is not None})
     details_json = json.dumps(details, default=str, sort_keys=True) if details else None
     if details_json and len(details_json) > _MAX_DETAIL_CHARS:
