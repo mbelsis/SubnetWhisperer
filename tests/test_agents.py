@@ -285,12 +285,14 @@ class PolicyAndComposeTestCase(unittest.TestCase):
 
     def test_security_audit_actions(self):
         security = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Security audit']
-        self.assertEqual(len(security), 15)  # 14 audits + security_defender
+        self.assertEqual(len(security), 21)  # 14 audits + security_defender + 6 service hardening checks
         ir = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Incident investigation']
-        self.assertEqual(len(ir), 17)
+        self.assertEqual(len(ir), 21)
         for spec in ir:
             with self.subTest(action=spec['name']):
-                self.assertEqual(spec.get('risk', 'read'), 'read')
+                # investigation only reads; preserving evidence writes one archive under /var/tmp
+                expected = 'write' if spec['name'] == 'ir_preserve_evidence' else 'read'
+                self.assertEqual(spec.get('risk', 'read'), expected)
                 self.assertEqual(self.aa.validate_exemptions(spec.get('policy_exempt_paths', []), 'read'), [])
                 self.assertNotIn('authorized_keys"; cat', spec['command_template'])
         for spec in security:
@@ -520,6 +522,33 @@ class OpsActionsTestCase(unittest.TestCase):
             with self.subTest(bad=bad[:30]), self.assertRaises(self.aa.ArgumentError):
                 self.aa.validate_arguments(defs, dict(args, content=bad))
 
+    def test_check_actions(self):
+        from checks_actions import CHECK_ACTIONS, TROUBLESHOOT_ACTIONS
+        self.assertEqual(len(CHECK_ACTIONS), 17)
+        names = {a['name'] for a in self.aa.STARTER_ACTIONS}
+        self.assertTrue({a['name'] for a in CHECK_ACTIONS} <= names)
+        for spec in TROUBLESHOOT_ACTIONS:
+            with self.subTest(action=spec['name']):
+                self.assertEqual(spec.get('risk', 'read'), 'read')
+                self.assertEqual(spec['category'], 'Troubleshooting')
+        specs = {a['name']: a for a in CHECK_ACTIONS}
+        check = self.aa.validate_arguments
+        ok = [('net_check', {'target': 'db1.corp.lan', 'port': 5432}), ('net_check', {'target': '10.1.1.10'}),
+              ('http_check', {'url': 'http://127.0.0.1:8080/health?x=1&y=2'}),
+              ('disk_hogs', {'path': '/var/log'}), ('disk_hogs', {'path': '/opt/app-1/data'}),
+              ('service_diagnose', {'service': 'postgresql@16-main'}), ('ir_process_detail', {'pid': 4242})]
+        for name, values in ok:
+            with self.subTest(action=name, values=values):
+                check(specs[name]['parameters'], values)
+        bad = [('net_check', {'target': 'a.b; id'}), ('http_check', {'url': 'file:///etc/passwd'}),
+               ('http_check', {'url': 'http://x/$(id)'}), ('disk_hogs', {'path': '/etc'}),
+               ('disk_hogs', {'path': '/var/../etc'}), ('disk_hogs', {'path': '/var/lib/docker/overlay2'}),
+               ('disk_hogs', {'path': '/home/u/.ssh'}), ('service_diagnose', {'service': 'x;reboot'}),
+               ('ir_process_detail', {'pid': 0})]
+        for name, values in bad:
+            with self.subTest(action=name, values=values), self.assertRaises(self.aa.ArgumentError):
+                check(specs[name]['parameters'], values)
+
     def test_ops_actions_shape(self):
         names = [a['name'] for a in self.ops.OPS_ACTIONS]
         self.assertEqual(len(names), 35)
@@ -562,6 +591,29 @@ class IncidentAnalysisTestCase(unittest.TestCase):
         text = 'OK fine\nREC\tlogin\tuser=a\tsrc=1.2.3.4\nREC\t\tbad\nREC\tx\tnoequals\tk=v=w\n'
         self.assertEqual(self.ia.parse_records(text),
                          [('login', {'user': 'a', 'src': '1.2.3.4'}), ('x', {'k': 'v=w'})])
+
+    def test_web_attacks_miners_and_tls_flags(self):
+        att = lambda h, cat, hits, ok: self.run_for(h, self.rec('webattack', ip='203.0.113.7', category=cat,
+                                                                hits=hits, ok=ok), action='ir_web_attacks')
+        runs = [att('w1', 'sql_injection', 12, 3), att('w2', 'scanner', 40, 40), att('w3', 'path_traversal', 5, 0),
+                self.run_for('w4', self.rec('webattack', ip='10.0.0.5', category='scanner', hits=2, ok=2),
+                             action='ir_web_attacks'),
+                self.run_for('w2', 'REC\tminer\tkind=process\tpid=77\tname=xmrig\texe=/tmp/.x/xmrig',
+                             action='ir_cryptominer'),
+                self.run_for('w3', self.rec('tls_port', port=443, program='nginx', flag='old_tls,weak_cipher'),
+                             action='security_tls_ports')]
+        result = self.ia.analyze(runs, min_hosts=3)
+        by_kind = {}
+        for f in result['findings']:
+            by_kind.setdefault(f['kind'], []).append(f)
+        answered = by_kind['web_attack_answered'][0]
+        self.assertEqual((answered['severity'], answered['hosts']), ('high', ['w1']))
+        spread = by_kind['web_attack_multi_host']
+        self.assertEqual(len(spread), 1)  # 10.0.0.5 hit one server only
+        self.assertEqual((spread[0]['hosts'], spread[0]['severity']), (['w1', 'w2', 'w3'], 'high'))
+        self.assertIn('xmrig', by_kind['cryptominer'][0]['title'])
+        self.assertEqual(by_kind['flag:weak_cipher'][0]['severity'], 'high')
+        self.assertEqual(by_kind['flag:old_tls'][0]['severity'], 'medium')
 
     def test_same_user_on_many_hosts_in_a_short_time(self):
         runs = [self.run_for(f'h{i}', self.rec('login', ts=f'2026-12-03T10:{i:02d}:00+00:00', user='deploy',

@@ -68,7 +68,12 @@ FLAG_SEVERITY = {
     'defender_passive': 'medium', 'defender_definitions_old': 'medium', 'defender_pua_off': 'medium',
     'defender_pua_audit': 'low', 'defender_no_weekly_scan': 'medium',
     'expired': 'medium', 'expires_soon': 'low',
+    # security_tls_ports (checks_actions.py)
+    'old_tls': 'medium', 'weak_cipher': 'high', 'weak_key': 'medium',
 }
+
+# ir_web_attacks categories that can break in (answered with 2xx: check whether they worked)
+_EXPLOIT_CATEGORIES = ('sql_injection', 'path_traversal', 'command_injection', 'log4shell', 'web_shell')
 
 # Settings compared across hosts for the fleet inventory: (kind, field) -> label.
 # For the kinds in _NAMED_KINDS the value is grouped per name (agent, setting, file).
@@ -329,6 +334,32 @@ def _hash_findings(hashes):
     return findings
 
 
+def _webattack_findings(attacks, min_hosts):
+    """Web attacks per source address: sources attacking several servers, and exploits answered with 2xx."""
+    findings = []
+    by_ip = defaultdict(list)
+    for a in attacks:
+        by_ip[a['ip']].append(a)
+    for ip, entries in by_ip.items():
+        hosts = sorted({e['host'] for e in entries})
+        answered = sorted({e['host'] for e in entries if e['ok'] > 0 and e['category'] in _EXPLOIT_CATEGORIES})
+        cats = sorted({e['category'] for e in entries})
+        total = sum(e['hits'] for e in entries)
+        evidence = [f"{e['host']}: {e['category']} {e['hits']} requests, {e['ok']} answered 2xx"
+                    for e in sorted(entries, key=lambda e: -e['hits'])]
+        if answered:
+            findings.append(_finding(
+                'high', 'web_attack_answered',
+                f"{ip} sent {', '.join(c for c in cats if c in _EXPLOIT_CATEGORIES)} requests that "
+                f"{', '.join(answered)} answered with 2xx: check whether they worked", answered, evidence, source=ip))
+        if len(hosts) >= max(2, min_hosts - 1):
+            findings.append(_finding(
+                'high' if _is_public(ip) and answered else 'medium', 'web_attack_multi_host',
+                f"{ip} attacked {len(hosts)} web servers ({total} requests: {', '.join(cats)})",
+                hosts, evidence, source=ip))
+    return findings
+
+
 def _rarity_findings(per_host, hosts_reporting, rare_fraction):
     findings = []
     for kind, (keys, label) in RARITY_KEYS.items():
@@ -421,7 +452,7 @@ def analyze(runs, window_minutes=20, min_hosts=3, rare_fraction=0.2, own_users=N
             kind_actions[kind].add(run.get('action'))
             record_count += 1
 
-    logins, hashes, findings, failsums, changes = [], [], [], [], []
+    logins, hashes, findings, failsums, changes, attacks = [], [], [], [], [], []
     for host, records in per_host.items():
         for kind, fields in records:
             if kind == 'login':
@@ -443,6 +474,17 @@ def analyze(runs, window_minutes=20, min_hosts=3, rare_fraction=0.2, own_users=N
                                 'user': fields.get('user', ''), 'action': fields['action']})
             elif kind == 'hash' and fields.get('sha256') and fields.get('path'):
                 hashes.append({'host': host, **fields})
+            elif kind == 'webattack' and fields.get('ip'):
+                try:
+                    hits, ok = int(fields.get('hits', 0)), int(fields.get('ok', 0))
+                except ValueError:
+                    hits, ok = 0, 0
+                attacks.append({'host': host, 'ip': fields['ip'], 'category': fields.get('category', '?'),
+                                'hits': hits, 'ok': ok})
+            elif kind == 'miner':
+                what = fields.get('remote') or f"pid {fields.get('pid', '?')} {fields.get('name', '')} {fields.get('exe', '')}"
+                findings.append(_finding('high', 'cryptominer', f"cryptominer {fields.get('kind', '')}: {what.strip()}",
+                                         [host], [f"{host}: {what.strip()}"]))
             elif kind == 'modified' and fields.get('path'):
                 findings.append(_finding('high', 'package_modified',
                                          f"{fields['path']} differs from its package "
@@ -459,6 +501,7 @@ def analyze(runs, window_minutes=20, min_hosts=3, rare_fraction=0.2, own_users=N
     findings += _failsum_findings(failsums, [r for r in logins if r['result'] == 'accepted'], min_hosts)
     findings += _account_findings(changes, window, min_hosts)
     findings += _hash_findings(hashes)
+    findings += _webattack_findings(attacks, min_hosts)
     hosts_reporting = {kind: set().union(*(action_hosts[a] for a in actions)) for kind, actions in kind_actions.items()}
     findings += _rarity_findings(per_host, hosts_reporting, rare_fraction)
     inventory, fleet_findings = _inventory(per_host, action_hosts, kind_actions)

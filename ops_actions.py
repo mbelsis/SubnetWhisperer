@@ -512,7 +512,7 @@ chronyc -n tracking 2>/dev/null | grep -E 'Reference ID|System time|Leap status'
 sy=$(chronyc tracking 2>/dev/null | awk -F': ' '/Leap status/ {print ($2 == "Normal") ? "yes" : "no"}');;
 ntpd) cf=$(ls /etc/ntpsec/ntp.conf /etc/ntp.conf 2>/dev/null | head -n 1); sv=$(grep -hE '^(server|pool|peer)[[:space:]]' "$cf" 2>/dev/null | awk '{print $2}' | tr '\n' ' ');
 ntpq -pn 2>/dev/null | head -n 12; if ntpq -pn 2>/dev/null | grep -q '^\*'; then sy=yes; else sy=no; fi;;
-timesyncd) sv=$(timedatectl show-timesync -p SystemNTPServers --value 2>/dev/null | tr '\n' ' '); timedatectl timesync-status 2>/dev/null | head -n 12; sy=$(timedatectl show -p NTPSynchronized --value 2>/dev/null);;
+timesyncd) sv=$(timedatectl show-timesync -p SystemNTPServers --value 2>/dev/null | tr '\n' ' '); [ -n "$(echo $sv)" ] || { sv=$(timedatectl show-timesync -p FallbackNTPServers --value 2>/dev/null | tr '\n' ' '); [ -n "$(echo $sv)" ] && echo "INFO no time servers configured: timesyncd uses its built-in fallback servers"; }; timedatectl timesync-status 2>/dev/null | head -n 12; sy=$(timedatectl show -p NTPSynchronized --value 2>/dev/null);;
 *) echo "WARN no time synchronisation service found (chrony, ntpd, systemd-timesyncd)"; sy=no;;
 esac;
 echo "== configured time servers: ${sv:-none}; synchronised: ${sy:-unknown}";
@@ -803,7 +803,8 @@ for f in /etc/apt/sources.list.d/*.sources; do [ -f "$f" ] && grep -HnE '^(URIs|
 px=$(apt-config dump 2>/dev/null | sed -nE 's/^Acquire::https?::Proxy "(.*)";$/\1/p' | head -n 1);
 hs=$({ grep -hE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null; grep -hE '^URIs:' /etc/apt/sources.list.d/*.sources 2>/dev/null; } | grep -oE '[a-z+]+://[^/ ]+' | sed 's|.*://||' | sort -u | tr '\n' ' ');
 elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
-echo "== yum/dnf repositories"; grep -HnE '^[[:space:]]*(\[|baseurl|mirrorlist|metalink|enabled)' /etc/yum.repos.d/*.repo 2>/dev/null | head -n 100;
+echo "== yum/dnf repositories (enabled)"; awk 'FNR == 1 {if (n) d(); f = FILENAME} function d() {if (en != "0" && id != "") printf "%s [%s] %s\n", f, id, (u != "" ? u : "(no address)"); id = ""; u = ""; en = ""; n = 0} /^[[:space:]]*\[/ {if (n) d(); id = $0; gsub(/[][[:space:]]/, "", id); n = 1; next} /^[[:space:]]*(baseurl|mirrorlist|metalink)[[:space:]]*=/ {v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); k = $1; sub(/=.*/, "", k); u = u (u != "" ? " " : "") k "=" v} /^[[:space:]]*enabled[[:space:]]*=/ {en = $0; sub(/^[^=]*=[[:space:]]*/, "", en)} END {if (n) d()}' /etc/yum.repos.d/*.repo 2>/dev/null | head -n 60;
+echo "INFO $(grep -lsE '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*0' /etc/yum.repos.d/*.repo | wc -l) files also define disabled repositories (not shown)";
 px=$(grep -hE '^[[:space:]]*proxy[[:space:]]*=' /etc/dnf/dnf.conf /etc/yum.conf 2>/dev/null | head -n 1 | sed 's/^[^=]*=[[:space:]]*//');
 hs=$(grep -hE '^[[:space:]]*(baseurl|mirrorlist|metalink)[[:space:]]*=' /etc/yum.repos.d/*.repo 2>/dev/null | grep -oE '[a-z]+://[^/ ]+' | sed 's|.*://||' | sort -u | tr '\n' ' ');
 elif command -v zypper >/dev/null 2>&1; then
@@ -816,6 +817,7 @@ hs=$(grep -oE '[a-z]+://[^/ ]+' /etc/apk/repositories | sed 's|.*://||' | sort -
 fi;
 e=$(grep -hiE '^(export )?(https?|no)_proxy=' /etc/environment /etc/profile.d/*.sh 2>/dev/null | head -n 3 | tr '\n' ' '); [ -n "$e" ] && echo "INFO environment proxy settings: $e";
 echo "== proxy for packages: ${px:-none}";
+if [ -f /etc/rhsm/rhsm.conf ]; then rb=$(sed -n 's/^baseurl[[:space:]]*=[[:space:]]*//p' /etc/rhsm/rhsm.conf | head -n 1); rp=$(sed -n 's/^proxy_hostname[[:space:]]*=[[:space:]]*//p' /etc/rhsm/rhsm.conf | head -n 1); echo "INFO Red Hat subscription-manager: content from ${rb:-default}, its own proxy ${rp:-none} (/etc/rhsm/rhsm.conf); redhat.repo is rewritten by it"; fi;
 echo "== repository hosts: ${hs:-none}";
 printf 'REC\tpkgrepo\tproxy=%s\tmirrors=%s\n' "${px:-none}" "$(echo $hs)"
 ''')
@@ -834,6 +836,7 @@ if [ -n "$U" ]; then printf 'Acquire::http::Proxy "%s";\nAcquire::https::Proxy "
 undo() { if [ -e "$b" ]; then cat -- "$b" > "$f"; else rm -f -- "$f"; fi; };;
 dnf|yum)
 f=/etc/dnf/dnf.conf; [ -f "$f" ] || f=/etc/yum.conf; b="$bd/$(basename "$f").$ts";
+[ -f /etc/rhsm/rhsm.conf ] && echo "INFO subscription-manager itself (registration, entitlements) uses proxy_hostname in /etc/rhsm/rhsm.conf, which this action does not change";
 vf; e0=$E; cp -p -- "$f" "$b" || exit 1; t=$(mktemp) || exit 1;
 awk -v u="$U" 'BEGIN {m = 0; d = 0} /^\[main\]/ {m = 1; print; next} /^\[/ {if (m && !d && u != "") {print "proxy=" u; d = 1} m = 0} m && /^[[:space:]]*proxy[[:space:]]*=/ {if (u != "" && !d) {print "proxy=" u; d = 1} next} {print} END {if (m && !d && u != "") print "proxy=" u}' "$f" > "$t" && cat -- "$t" > "$f"; rm -f -- "$t";
 undo() { cat -- "$b" > "$f"; };;
@@ -860,6 +863,8 @@ esac;
 e=$(printf '%s' "$OLD" | sed 's/[.]/\\./g'); C="";
 for f in $F; do [ -f "$f" ] && grep -qE "://$e(/|[[:space:]]|\$)" "$f" && C="$C $f"; done;
 if [ -z "$C" ]; then echo "OK no repository uses $OLD"; exit 0; fi;
+R=""; for f in $C; do if grep -q 'subscription-manager' "$f"; then echo "WARN $f is managed by subscription-manager and is rewritten from Red Hat Satellite or the CDN: not changed. Change the content source in Satellite, or with subscription-manager config --rhsm.baseurl"; else R="$R $f"; fi; done; C=$R;
+[ -n "$C" ] || exit 0;
 for f in $F; do [ -f "$f" ] && grep -qE "^[[:space:]]*(mirrorlist|metalink)[[:space:]]*=.*://$e" "$f" && echo "WARN $f gets $OLD through mirrorlist/metalink: not changed"; done;
 vf; e0=$E; k="$bd/repos.$ts"; mkdir -p "$k";
 CH=""; for f in $C; do t=$(mktemp) || exit 1;
@@ -1069,9 +1074,13 @@ command -v logrotate >/dev/null 2>&1 || { echo "FAIL logrotate is not installed"
 c=$(mktemp) || exit 1; trap 'rm -f -- "$c"' EXIT;
 { awk '/\{/ {b = 1} !b && $1 != "include" {print} /\}/ {b = 0}' /etc/logrotate.conf; echo "include $f"; } > "$c";
 d0=$(df -Pk /var/log | awk 'NR == 2 {print $4}');
-logrotate -v -f "$c" 2>&1 | grep -E '^(rotating pattern|considering log|renaming|compressing|error|  log does not need)' | head -n 40;
-d1=$(df -Pk /var/log | awk 'NR == 2 {print $4}');
-echo "OK rotated the logs of $f now; free space on /var/log: $((d0 / 1024)) MB -> $((d1 / 1024)) MB (compression of rotated files may follow at the next run)"
+o=$(logrotate -v -f "$c" 2>&1); printf '%s\n' "$o" | grep -E '^(rotating pattern|considering log|renaming|compressing|error|  log does not need)' | head -n 40;
+d1=$(df -Pk /var/log | awk 'NR == 2 {print $4}'); fs="free space on /var/log: $((d0 / 1024)) MB -> $((d1 / 1024)) MB";
+e=$(printf '%s\n' "$o" | grep -E '^error' | grep -v 'state file');
+if [ -n "$e" ]; then echo "WARN logrotate reported errors; some logs were not rotated ($fs)";
+printf '%s\n' "$e" | grep -q 'already exists' && echo "INFO the rotated file name already exists: with dateext (names ending in the date) a log can be rotated only once a day, unless dateformat includes the hour";
+exit 1; fi;
+echo "OK rotated the logs of $f now; $fs (compression of rotated files may follow at the next run)"
 ''', 'file')
 
 # ---------------------------------------------------------------------------

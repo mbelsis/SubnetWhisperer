@@ -15,7 +15,7 @@ three ways to see it:
 2. **Look in the web app** (administrators): **Agents** → open the agent → the grants table
    shows, per server group, which actions it may run. Read actions and write actions (ones
    that change something) are marked differently.
-3. **Read this guide.** It describes all 90 actions that come with Subnet Whisperer. They are
+3. **Read this guide.** It describes all 107 actions that come with Subnet Whisperer. They are
    all disabled until an administrator turns them on.
 
 When you ask for something the agent was not granted, it tells you which action is missing.
@@ -42,6 +42,9 @@ It cannot work around that.
 - *"Do all servers send their logs to the SIEM? Which ones don't?"*
 - *"Is Microsoft Defender healthy everywhere: real-time protection on, signatures up to date?"*
 - *"Which servers have pending security updates or need a reboot?"*
+- *"Check the hardening of nginx and Apache on the web servers."*
+- *"Which ports still accept TLS 1.0, or have certificates about to expire?"*
+- *"Is any Redis or database reachable from the network without a password?"*
 
 **What the agent does:** it runs a quick audit on every server of the group at once. Each
 line is marked **OK**, **WARN** or **FAIL**. Where something fails, it looks closer with the
@@ -66,6 +69,11 @@ detailed check for that area, then summarises.
 | Scheduled jobs | Cron jobs and timers, recently changed ones |
 | Microsoft Defender | Healthy, connected to the cloud, real-time protection, signatures age, weekly scan |
 | Certificates | Website and mail certificates that have expired or expire within 30 days |
+| nginx and Apache | Version hidden, old TLS versions and weak encryption, security headers (HSTS and others), public folder listings, `.git` and `.env` reachable, status pages, risky modules, private key permissions |
+| TLS on every port | What each listening port **really** accepts (TLS 1.0 to 1.3, weak ciphers), expired or self-signed certificates, short keys. This is the result, not what a file says. |
+| Docker | The Docker API open on the network, containers that are privileged or have the Docker socket, host folders mounted, database ports published to everyone |
+| Databases and caches | MySQL/MariaDB, PostgreSQL, Redis, MongoDB, Elasticsearch, Memcached: reachable from the network without a password, logins without a password, no encryption. The agent reads settings only; it never logs in to a database. |
+| File permissions | System files, cron, service files and home folders that others can change, `/tmp` settings |
 
 **What you get:** a short report: how many servers passed, the problems sorted by severity,
 and which servers have each one. The audit **only reads**; it changes nothing. Fixing is
@@ -82,14 +90,38 @@ password), the sudo rules file, and the contents of `/etc/ssh/`. These are prote
 in from an unusual address in the last day?"*
 
 The agent looks for hidden programs, suspicious network connections, new users and SSH keys,
-programs that restart by themselves, web shells, changed system programs, and deleted or
-edited logs. It then **compares all servers**: the same login on many servers within
+programs that restart by themselves, web shells, changed system programs, deleted or edited
+logs, attacks in the web server logs (and whether any were answered with success), and
+cryptominers. It then **compares all servers**: the same login on many servers within
 minutes, a program that differs from the same program on the other servers, things found on
 only one server. It **reports and changes nothing**; you decide what to do.
+
+More examples:
+- *"Which addresses attacked our web servers this week? Did any attack get a 200 answer?"*
+- *"web-03 is slow and the CPU is at 100%: is it a cryptominer?"*
+- *"Tell me everything about process 4242 on app-02."*
+- *"Before we touch app-02, preserve the evidence."* This is the one investigation action that
+  writes: it saves a snapshot of processes, connections, logins and recent logs into one
+  archive under `/var/tmp`, readable by root only, and gives you its fingerprint (SHA-256) so you
+  can prove later that it was not changed.
+
+  When the first check finds a serious sign on a server, the agent does this **by itself**,
+  before looking further, so the evidence is captured as it was. It does so only on servers
+  where your administrator granted this action, and lists the archives in its report.
 
 ## Check health and fix problems
 
 - *"Which servers are low on disk or memory?"*
+- *"app-07 cannot reach the database db1 on port 5432. Why?"* The agent checks from app-07
+  itself: does the name resolve, which route, is the port refused (nothing listening) or
+  silently dropped (a firewall), and for encrypted ports the certificate.
+- *"Is https://shop.corp.lan/health answering from the web servers, and how fast?"*
+- *"Why does php-fpm keep failing on web-02?"* State, restarts, the last log lines, failed
+  dependencies and the configuration test.
+- *"The disk is full on app-07 but I can't find big files."* Often a program still holds a
+  deleted log open; the agent finds it and tells you which program to restart.
+- *"Any memory, disk or hardware errors in the kernel log of the database servers?"*
+- *"What is eating CPU on app-03?"* and *"Any network errors or dropped connections on lb-01?"*
 - *"Which services have failed on db-02? Restart nginx there."*
 - *"The shop containers keep crashing on docker-02, find out why and fix it."* The agent reads
   the container logs and the compose file, fixes the setting, keeps a backup, restarts and

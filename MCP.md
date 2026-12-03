@@ -151,18 +151,19 @@ its parameters. They never write commands themselves.
 
 ### 5.1 Starter actions
 
-On first start, 90 actions are created **disabled**. Review them and enable the ones you want.
+On first start, 107 actions are created **disabled**. Review them and enable the ones you want.
 After an upgrade, new starter actions are added once; actions you deleted are not re-created.
 
 | Category | Actions |
 |---|---|
 | Server health | `server_health` (everything in one call), `disk_usage`, `memory_usage`, `uptime_load`, `os_release`, `listening_ports`, `recent_logins` |
 | Services | `running_services`, `failed_units`, `service_status`, `service_restart` *(write)* |
+| Troubleshooting | `net_check`, `http_check`, `kernel_errors`, `resource_hogs`, `disk_hogs`, `service_diagnose`, `network_health` |
 | Logs | `tail_log` (files under `/var/log/`), `logrotate_config`, `logrotate_set` *(write)*, `logrotate_tune` *(write)*, `logrotate_run` *(write)* |
 | Docker | `docker_containers`, `docker_health`, `docker_stats`, `docker_logs`, `docker_log_errors`, `docker_restart` *(write)*, `docker_restart_failed` *(write)* |
 | Docker Compose | `compose_projects`, `compose_read`, `compose_validate`, `compose_write` *(write)*, `compose_apply` *(write)* |
-| Security audit | `security_audit` (summary in one call), `security_defender`, `security_users`, `security_password_policy`, `security_auditd`, `security_logging`, `security_insecure_services`, `security_ssh`, `security_firewall`, `security_updates`, `security_suid_files`, `security_mac`, `security_kernel`, `security_failed_logins`, `security_cron` |
-| Incident investigation | `ir_triage` (one call), `ir_processes`, `ir_network`, `ir_sessions`, `ir_users`, `ir_ssh_keys`, `ir_persistence`, `ir_kernel_modules`, `ir_web_shells`, `ir_package_integrity`, `ir_binary_hashes`, `ir_recent_changes`, `ir_log_tampering`, `ir_audit_tampering`, `ir_firewall_tampering`, `ir_auth_events`, `ir_containers` |
+| Security audit | `security_audit` (summary in one call), `security_defender`, `security_users`, `security_password_policy`, `security_auditd`, `security_logging`, `security_insecure_services`, `security_ssh`, `security_firewall`, `security_updates`, `security_suid_files`, `security_mac`, `security_kernel`, `security_failed_logins`, `security_cron`, `security_nginx`, `security_apache`, `security_tls_ports`, `security_docker`, `security_datastores`, `security_file_permissions` |
+| Incident investigation | `ir_triage` (one call), `ir_processes`, `ir_network`, `ir_sessions`, `ir_users`, `ir_ssh_keys`, `ir_persistence`, `ir_kernel_modules`, `ir_web_shells`, `ir_package_integrity`, `ir_binary_hashes`, `ir_recent_changes`, `ir_log_tampering`, `ir_audit_tampering`, `ir_firewall_tampering`, `ir_auth_events`, `ir_containers`, `ir_web_attacks`, `ir_cryptominer`, `ir_process_detail`, `ir_preserve_evidence` *(write)* |
 | NGINX | `nginx_sites`, `nginx_config_read`, `nginx_config_write` *(write)*, `nginx_site_enable` *(write)*, `nginx_site_disable` *(write)* |
 | Agents | `agent_status`, `agent_update` *(write)*, `agent_set_manager` *(write)*, `defender_update_definitions` *(write)* |
 | Fleet configuration | `dns_config`, `dns_set_servers` *(write)*, `ntp_config`, `ntp_set_servers` *(write)*, `timezone_set` *(write)*, `syslog_set_target` *(write)*, `ca_trust_list`, `ca_trust_add` *(write)*, `ca_trust_remove` *(write)*, `hosts_entry_set` *(write)*, `hosts_entry_remove` *(write)*, `pkg_repo_config`, `pkg_proxy_set` *(write)*, `pkg_mirror_set` *(write)*, `sysctl_show`, `sysctl_set` *(write)*, `sysctl_unset` *(write)*, `banner_show`, `banner_set` *(write)* |
@@ -170,7 +171,7 @@ After an upgrade, new starter actions are added once; actions you deleted are no
 
 ### 5.2 Security audit actions
 
-All 15 are read-only and run as root. Their output lines start with `OK`, `WARN`, `FAIL` or `INFO`, so a person or an agent can scan them. `security_audit` checks the most important item of each area in one call and ends with `== summary: N FAIL, N WARN, N OK`. Run it on a whole group with `run_action_on_hosts`, then use the detail actions where it finds problems:
+All 21 are read-only and run as root. Their output lines start with `OK`, `WARN`, `FAIL` or `INFO`, so a person or an agent can scan them. `security_audit` checks the most important item of each area in one call and ends with `== summary: N FAIL, N WARN, N OK`. Run it on a whole group with `run_action_on_hosts`, then use the detail actions where it finds problems:
 
 | Action | Checks |
 |---|---|
@@ -188,6 +189,12 @@ All 15 are read-only and run as root. Their output lines start with `OK`, `WARN`
 | `security_failed_logins` | Failed SSH logins in the last `hours` (default 24), top source addresses and user names, successful logins, current sessions |
 | `security_cron` | `/etc/crontab`, `cron.d`, cron folders, user crontabs, cron files changed in 7 days, systemd timers |
 | `security_defender` | Microsoft Defender for Endpoint (`mdatp`): healthy, onboarded and attached to the Defender cloud (licensed, `org_id`), cloud-delivered protection, real-time protection, passive mode, network protection (block/audit/disabled), when signatures were last updated, automatic updates, behavior monitoring, potentially unwanted application protection, weekly scan scheduled (managed `scheduledScan`, cron or timer) |
+| `security_nginx` | The configuration as loaded (`nginx -T`): `server_tokens`, workers not root, `ssl_protocols` (TLS 1.0/1.1) and weak `ssl_ciphers`, HSTS and other security headers, private key permissions, `autoindex`, a block for hidden files (`.git`, `.env`), `stub_status`, rate limiting, configuration writable by others |
+| `security_apache` | Debian and Red Hat layouts: `ServerTokens`, `ServerSignature`, `TraceEnable`, `Options Indexes`, workers not root, `mod_info`, `mod_status`, `mod_userdir`, CGI, `SSLProtocol`, `SSLCipherSuite`, HSTS and security headers, private key permissions, `Timeout`, configuration writable by others |
+| `security_tls_ports` | Connects to every listening TCP port (STARTTLS for SMTP, IMAP, POP3, FTP, LDAP, PostgreSQL, MySQL) and tests which TLS versions and weak ciphers it **really** accepts, certificate expiry, self-signed certificates, short RSA keys. Records `tls_port` with flags `old_tls`, `weak_cipher`, `expired`, `expires_soon`, `weak_key`. |
+| `security_docker` | Docker API on TCP without TLS, `docker.sock` permissions, `docker` group members, `userns-remap`, `live-restore`, `no-new-privileges`, log size limits, insecure registries; per container: privileged, host network or PID namespace, `SYS_ADMIN`, Docker socket or host system folders mounted, database ports published on all interfaces |
+| `security_datastores` | MySQL/MariaDB (`skip-grant-tables`, `local_infile`, network exposure without `require_secure_transport`), PostgreSQL (`pg_hba.conf` `trust` and `password` methods, access from any address, `ssl`), Redis/Valkey (reachable without a password, `protected-mode`), MongoDB (authorization), Elasticsearch/OpenSearch (security disabled), Memcached (reachable from the network). Reads configuration and listening sockets only; never logs in. |
+| `security_file_permissions` | `/etc/passwd` and `/etc/group`, cron files and folders, anything in `/etc` writable by all users, service files writable by others, sticky bit and mount options of `/tmp`, `/var/tmp`, `/dev/shm`, root's `PATH`, home folders and shell startup files, log files readable or writable by all, `UMASK` |
 
 They work with the default deny policy without exceptions:
 - **Password status** is read with `getent shadow`, not by opening `/etc/shadow`. Only user names are printed, never password hashes.
@@ -202,8 +209,8 @@ Output that looks like a secret (`password: ...`) is masked like all output. Cro
 
 ### 5.3 Incident investigation actions
 
-17 read-only actions help a security team find signs of a break-in on many servers at once. They
-change nothing: no process is killed, no service restarted, nothing that would warn an attacker.
+20 read-only actions help a security team find signs of a break-in on many servers at once,
+plus `ir_preserve_evidence`, which saves volatile evidence. The read-only ones change nothing: no process is killed, no service restarted, nothing that would warn an attacker.
 Each prints human lines (`OK`, `WARN`, `FAIL`, `INFO`) and **records** for correlation:
 
 ```
@@ -229,6 +236,10 @@ REC<TAB>proc<TAB>pid=812<TAB>user=root<TAB>comm=.k<TAB>exe=/var/tmp/.k<TAB>flag=
 | `ir_firewall_tampering` | Filter policies and rule count, an `INPUT` rule accepting everything, firewall services started or stopped, firewall files changed, firewall commands in the logs |
 | `ir_auth_events` | Accepted SSH logins (user, source, method, key fingerprint), failed logins summed per source, sudo commands, su sessions |
 | `ir_containers` | Docker containers with privileged mode, host namespaces, `/` or Docker socket mounts; images |
+| `ir_web_attacks` | nginx, Apache, lighttpd and Caddy access logs of the last `days` (also rotated `.gz`): SQL injection, path traversal, command injection, Log4Shell, web-shell requests, probing for secrets (`.env`, `.git`, backups), security scanners, login brute force. Exploit attempts answered with 2xx are `FAIL`. Records `webattack` per source address and category. |
+| `ir_cryptominer` | Known miner programs and options (xmrig, kinsing, `stratum+tcp`, pool names), busy processes running from temporary or deleted files, connections to mining pool ports, cron jobs and services that download and run code, `ld.so.preload`, huge pages and the `msr` module, executables in temporary folders |
+| `ir_process_detail` | One `pid` in depth: command line, program and SHA-256 (also when deleted), owning package, capabilities, start time, working folder, service, parents and children, connections, open files, libraries mapped from unusual places, `LD_PRELOAD`. Other environment variables are not shown. |
+| `ir_preserve_evidence` *(write)* | Before anything is restarted or cleaned: processes with the SHA-256 of every running program, connections, logins, open deleted files, modules, mounts, scheduled jobs, services, firewall rules, the last 5000 journal lines, into `/var/tmp/sw-evidence-<host>-<time>.tar.gz` (mode 600) with `SHA256SUMS`; prints the archive hash. Grant it separately: it is the only investigation action that writes. With the agent skill, an agent runs it **automatically** on every host where `ir_triage` reports a `FAIL`, before any other step, wherever it is granted. |
 
 **Correlating many servers.** Run the actions on a group with `run_action_on_hosts`, then pass
 the batch ids to the MCP tool **`analyze_batches`**. It reads the records of the agent's own runs
@@ -243,7 +254,10 @@ and returns findings across hosts, each with a severity, the hosts and the evide
 | `hash_outlier`, `hash_mismatch` | A program whose SHA-256 differs from other hosts with the same package version |
 | `package_modified` | A file that differs from its package |
 | `rare` | A user, SSH key, listener, persistence file, program, module, SUID file or capability present on only a few hosts of the group (at most 20% of at least 3) |
-| `flag:<name>` | Suspicious properties reported by the hosts, merged across hosts |
+| `web_attack_multi_host` | One address attacked several web servers (`ir_web_attacks`) |
+| `web_attack_answered` | An exploit attempt (SQL injection, traversal, command injection, Log4Shell, web shell) answered with 2xx: check whether it worked |
+| `cryptominer` | A miner process or a connection to a mining pool (`ir_cryptominer`) |
+| `flag:<name>` | Suspicious properties reported by the hosts, merged across hosts (also weak TLS from `security_tls_ports`) |
 
 `analyze_batches` also returns `hashes_to_check`: the distinct hashes with path, package and
 version. **Servers never call out.** If the agent can browse the web, it looks the hashes up
@@ -351,8 +365,28 @@ Every write action here keeps a backup and checks the result (`apt-get update`, 
 `pkg_proxy_set` compares failing sources before and after: if every repository already fails,
 a wrong proxy cannot be detected, so look at the `WARN` line listing the remaining errors.
 
-These actions are tested end to end on Debian 12 (apt, nginx), Rocky Linux 9 (dnf, Apache with
-mod_ssl) and CentOS 7 (classic yum). Try a new distribution on one host before a fleet-wide run.
+**Troubleshooting** (category *Troubleshooting*, all read-only)
+
+| Action | What it does |
+|---|---|
+| `net_check` | From the server: does the `target` resolve, which route, does the TCP `port` answer. Tells *refused* (nothing listens), *no answer* (a firewall drops it) and *no route* apart. For TLS ports also the protocol, certificate, name match, expiry and whether the chain is trusted there. |
+| `http_check` | Request a URL from the server: status, time for DNS, connect, TLS and first byte, redirects. TLS problems are reported and the request repeated without verification. |
+| `kernel_errors` | Kernel messages of the last `hours`, grouped: out of memory (which programs were killed), disk I/O and filesystem errors, hardware errors (MCE, EDAC, temperature), hangs, kernel bugs, crashes, link and conntrack problems |
+| `resource_hogs` | Load against the CPU count, CPU split with I/O wait, swapping, available memory, top processes by CPU and memory, zombies and their parents, processes stuck on disk, open files against the limits |
+| `disk_hogs` | For a folder under `/var`, `/opt`, `/srv`, `/home`, `/tmp`, `/data`, `/usr` or `/mnt`: free space and inodes, largest folders, files over a size, and **deleted files still held open** (space that only comes back after a restart) |
+| `service_diagnose` | State, restarts, exit status, unit file and drop-ins, ports of its processes, failed dependencies, error count and the last 20 log lines; for nginx, Apache, HAProxy, Postfix, sshd, BIND, PHP-FPM and Docker also the configuration test |
+| `network_health` | Interfaces without link, receive/transmit errors and drops, default gateway, connection tracking table usage, TIME-WAIT, listen queue overflows, TCP retransmission rate, DNS servers |
+
+These actions are tested end to end on Debian 12 (apt, nginx), Ubuntu 24.04 (deb822
+`ubuntu.sources`, systemd-resolved, systemd-timesyncd, nginx with `systemctl reload`), Rocky
+Linux 9 (dnf, NetworkManager, chrony, Apache with mod_ssl, **SELinux enforcing** with no
+denials) and CentOS 7 (classic yum). Try a new distribution on one host before a fleet-wide run.
+
+**Red Hat subscriptions.** `redhat.repo` is written by `subscription-manager` from Satellite or
+the Red Hat CDN, so `pkg_mirror_set` leaves it alone and says so: change the content source in
+Satellite or with `subscription-manager config --rhsm.baseurl`. `pkg_proxy_set` sets the dnf
+proxy; `subscription-manager`'s own `proxy_hostname` in `/etc/rhsm/rhsm.conf` is reported, not
+changed.
 
 SSH keys and `sshd` settings are not offered: they live under `/etc/ssh/` and
 `/home/*/.ssh/`, which the default deny policy protects for every action that writes.

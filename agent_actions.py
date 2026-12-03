@@ -1202,8 +1202,9 @@ SECURITY_ACTIONS = [
 
 from ir_actions import IR_ACTIONS  # noqa: E402 (incident investigation, separate module)
 from ops_actions import OPS_ACTIONS  # noqa: E402 (NGINX, agents, Defender, fleet configuration)
+from checks_actions import CHECK_ACTIONS  # noqa: E402 (troubleshooting, hardening, more investigation)
 
-STARTER_ACTIONS = STARTER_ACTIONS + SECURITY_ACTIONS + IR_ACTIONS + OPS_ACTIONS
+STARTER_ACTIONS = STARTER_ACTIONS + SECURITY_ACTIONS + IR_ACTIONS + OPS_ACTIONS + CHECK_ACTIONS
 
 PHASE1_STARTER_NAMES = ('disk_usage', 'memory_usage', 'uptime_load', 'os_release', 'listening_ports',
                         'service_status', 'failed_units', 'tail_log', 'recent_logins')

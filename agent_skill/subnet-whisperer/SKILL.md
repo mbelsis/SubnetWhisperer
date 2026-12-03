@@ -62,6 +62,23 @@ an enum must be one of the listed values).
    `failed_units`, `service_status`, `tail_log` (logs under /var/log/).
 4. Report per host: OK / warning / problem, with the numbers.
 
+### Troubleshoot a problem
+Work from the symptom; all these actions are read-only. Run them on the host that has the
+problem (and on a healthy one of the same role, to compare).
+- "Cannot connect to X": `net_check` from the client host to the target and port. `refused`
+  means nothing listens (check the service on the target with `service_diagnose`); `no answer`
+  means a firewall drops the traffic or the host is down; `does not resolve` is DNS
+  (`dns_config`). For HTTP services add `http_check` with the URL.
+- "Service down or restarting": `service_diagnose` (state, restarts, exit status, last log lines,
+  configuration test). Restart only with `service_restart`, if granted and the user wants it.
+- "Slow or overloaded": `resource_hogs` (I/O wait means the disks; swapping means memory),
+  then `kernel_errors` for out-of-memory kills, disk and hardware errors.
+- "Disk full": `disk_hogs` on the folder. Deleted files still held open are freed only when
+  the program restarts; say which program. For logs, see "Fix log rotation" below.
+- "Network problems": `network_health` (errors and drops, conntrack table, retransmissions,
+  listen queue overflows), then `net_check` to specific peers.
+Report the cause with the evidence line, and the fix as a recommendation.
+
 ### Audit server security
 All `security_*` actions are read-only. Their output lines start with `OK`, `WARN`, `FAIL`
 or `INFO`; `== title` lines start a section.
@@ -84,6 +101,12 @@ or `INFO`; `== title` lines start a section.
    | `updates:` | `security_updates` |
    | `kernel:` | `security_kernel` |
 
+   Then the services the host runs: `security_nginx` or `security_apache` on web servers,
+   `security_tls_ports` everywhere (what the ports really accept: TLS 1.0/1.1, weak ciphers,
+   certificate expiry), `security_docker` on Docker hosts, `security_datastores` on database
+   and cache servers, `security_file_permissions`. `security_tls_ports` prints `tls_port`
+   records: `analyze_batches` merges the weak ones across hosts.
+
    Also useful: `security_failed_logins` (brute-force attempts, with an `hours`
    parameter), `security_cron` (scheduled jobs, recent changes) and `security_suid_files`
    (slow on big disks; run it on a few hosts, not on everything at once).
@@ -99,20 +122,31 @@ or `INFO`; `== title` lines start a section.
 ### Investigate a possible break-in
 Goal: find signs of a compromise and report them to the user, who decides what to do. The
 `ir_*` actions are read-only: they change nothing and do not alert an attacker by killing or
-restarting anything. Never take containment steps yourself, even if a write action exists.
+restarting anything. The one exception is `ir_preserve_evidence` (one root-only archive under
+/var/tmp), used in step 3. Never take containment steps yourself, even if a write action exists.
 
 1. Scope: which hosts or group, and what made the user suspicious (an alert, a time, an
    address, a user). Ask only if you cannot tell.
-2. Volatile evidence first, on all hosts at once (`run_action_on_hosts`, keep each `batch_id`):
-   `ir_triage`, then `ir_processes`, `ir_network`, `ir_sessions`.
-3. Accounts and access: `ir_users`, `ir_ssh_keys`, `ir_auth_events` (set `hours` to cover the
+2. Triage all hosts at once: `ir_triage` (`run_action_on_hosts`, keep each `batch_id`).
+3. Preserve evidence without asking, as soon as triage finds something: on every host whose
+   triage output has a `FAIL` line, run `ir_preserve_evidence` (one `run_action_on_hosts` call
+   on those hosts) before any other action, so processes and connections are captured as they
+   were. Do it only where it is granted; where it is refused, say so in the report and go on.
+   Also run it on other hosts when the user asks, or before a restart, rebuild or hand-over.
+   Keep each host's archive path and SHA-256 from its `REC evidence` line. If a later action
+   turns up a `FAIL` on a host not yet preserved (for example `ir_cryptominer`), preserve that
+   host too. Run it at most once per host per investigation unless the user asks again.
+4. Volatile details: `ir_processes`, `ir_network`, `ir_sessions`.
+5. Accounts and access: `ir_users`, `ir_ssh_keys`, `ir_auth_events` (set `hours` to cover the
    suspected period).
-4. Persistence and tampering: `ir_persistence`, `ir_kernel_modules`, `ir_recent_changes`,
+6. Persistence and tampering: `ir_persistence`, `ir_kernel_modules`, `ir_recent_changes`,
    `ir_log_tampering`, `ir_audit_tampering`, `ir_firewall_tampering`, `ir_containers`, and
-   `ir_web_shells` on web servers.
-5. Integrity: `ir_binary_hashes` everywhere; `ir_package_integrity` (slow, several minutes)
+   `ir_web_shells` and `ir_web_attacks` (access logs: injections, traversal, Log4Shell, scanners,
+   brute force) on web servers, `ir_cryptominer` where CPU is high. `ir_process_detail` with a
+   `pid` for any suspicious process found.
+7. Integrity: `ir_binary_hashes` everywhere; `ir_package_integrity` (slow, several minutes)
    on suspect hosts or all if the user agrees.
-6. Correlate: `analyze_batches(batch_ids=[...all the batches...], window_minutes=20,
+8. Correlate: `analyze_batches(batch_ids=[...all the batches...], window_minutes=20,
    min_hosts=3)`. It finds, across hosts:
    - `login_spread`: one user logging in to many hosts in a short window. Either a service or
      automation account or someone moving between servers. Logins by Subnet Whisperer's own
@@ -124,18 +158,23 @@ restarting anything. Never take containment steps yourself, even if a write acti
      package version; `package_modified`: a file changed since its package installed it.
    - `rare`: a user, key, listener, persistence file, module, SUID file or capability present
      on only a few hosts of the group.
+   - `web_attack_multi_host`, `web_attack_answered`: one address attacking several web servers;
+     an exploit attempt answered with 2xx (check the full log line: it may have worked).
+   - `cryptominer`: a miner process or a connection to a mining pool.
    - `flag:*`: suspicious properties seen on hosts (deleted_exe, fake_kthread, uid0,
      shell_socket, preload, tmp_target, history_null, audit_disabled, ...).
    Findings are leads, not verdicts. Check each with `get_run` on the host's full output.
-7. Hashes: `analyze_batches` returns `hashes_to_check` (path, sha256, package, version). If you
+9. Hashes: `analyze_batches` returns `hashes_to_check` (path, sha256, package, version). If you
    can browse the web, look the SHA-256 values up yourself (for example VirusTotal, CIRCL
    hashlookup, or the distribution's package checksums for that version). Send only hashes,
    never file contents, host names or addresses. Servers never call out.
-8. Report to the user:
+10. Report to the user:
    - a verdict per host: compromised (strong evidence), suspicious, or nothing found, with
      your confidence;
    - indicators of compromise: addresses, users, key fingerprints, file paths, hashes,
      process names, ports;
+   - the evidence archives: host, path and SHA-256 of each, with the advice to copy them off
+     the hosts (they are readable by root only) and keep the hashes with them;
    - a timeline (UTC) from the logins, account changes and file changes;
    - what to verify by hand, and suggested containment for humans to decide on (isolate the
      host, revoke keys, disable accounts, rotate credentials, rebuild from a known-good image).

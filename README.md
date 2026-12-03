@@ -14,7 +14,7 @@ A web-based tool for scanning subnets, running commands over SSH and analysing t
 - **Result Analysis**: view and filter scan results with charts and statistics
 - **Export**: CSV (protected against spreadsheet formula injection), JSON or PDF
 - **Scheduled Scans**: recurring scans run by a background scheduler
-- **Agent Access (MCP)**: AI agents check and fix servers (health, services, logs, Docker, Docker Compose, security audit, incident investigation, fleet-wide configuration) through admin-defined actions on an MCP server, limited by grants and a deny policy, without ever seeing SSH credentials; includes an Agent Skill (see [MCP.md](MCP.md))
+- **Agent Access (MCP)**: AI agents check and fix servers (health, troubleshooting, services, logs, Docker, Docker Compose, security audit and hardening checks, incident investigation, fleet-wide configuration) through admin-defined actions on an MCP server, limited by grants and a deny policy, without ever seeing SSH credentials; includes an Agent Skill (see [MCP.md](MCP.md))
 - **What you can ask your agent**: a plain-language guide for non-technical users, organised by goal (audit security, investigate a break-in, fix problems, change a setting on many servers, renew certificates), with example requests and what the agent will never do: [docs/what-you-can-ask.md](docs/what-you-can-ask.md)
 - **Encrypted Credential Storage**: SSH passwords, keys, key passphrases and sudo passwords are encrypted with Fernet
 - **Multiple Credential Sets**: saved credential sets are tried in priority order
@@ -89,6 +89,7 @@ SubnetWhisperer/
 ├── agent_admin.py            # Admin pages: agents, hosts, actions, deny policy, setup, Agent Activity
 ├── compose_guard.py          # Refuses agent compose edits that add host access
 ├── ir_actions.py             # Incident-investigation starter actions (read-only)
+├── checks_actions.py         # Troubleshooting, service hardening and more investigation actions
 ├── ir_analysis.py            # Correlates investigation results across hosts (analyze_batches)
 ├── agent_skill/subnet-whisperer/SKILL.md  # Agent Skill template (downloadable, also an MCP resource)
 ├── MCP.md                    # Agent access guide
@@ -433,11 +434,12 @@ The scheduler runs in the background inside the web process and checks for due s
 
 AI agents (Claude Code, Claude Desktop or any MCP client) can check and fix your servers through Subnet Whisperer's **MCP server**, without ever seeing an SSH password, key or sudo password. Think of it as a PAM broker for agents:
 
-- **Actions** are the only commands an agent can run. An admin writes them as command templates with typed parameters; the agent picks one and fills in the values. 90 starter actions are included, created disabled:
+- **Actions** are the only commands an agent can run. An admin writes them as command templates with typed parameters; the agent picks one and fills in the values. 107 starter actions are included, created disabled:
   - server health, disk, memory, services and logs;
+  - **troubleshooting** from the server itself: can it reach a host and port (DNS, route, refused or dropped, TLS certificate), check a URL with timings, kernel errors (out of memory, disk and filesystem errors, hardware), what uses CPU, memory and I/O, what fills a disk (including deleted files still held open), why a service fails, network counters;
   - Docker container health, logs and restarting failed containers;
   - safe Docker Compose read, edit and apply;
-  - a **security audit**: users and empty passwords, password policy, auditd, logging and log forwarding, insecure services (telnet, ftp, ...), SSH settings, firewall, updates, SUID files, SELinux/AppArmor, kernel settings, failed logins and cron;
+  - a **security audit**: users and empty passwords, password policy, auditd, logging and log forwarding, insecure services (telnet, ftp, ...), SSH settings, firewall, updates, SUID files, SELinux/AppArmor, kernel settings, failed logins and cron; plus **hardening checks of critical services**: nginx and Apache (version shown, TLS versions and ciphers, security headers, folder listings, hidden files, risky modules), the TLS versions and ciphers every listening port really accepts, the Docker daemon and containers (API without TLS, privileged containers, mounted Docker socket), databases and caches reachable without a password (MySQL/MariaDB, PostgreSQL, Redis, MongoDB, Elasticsearch, Memcached), and system file permissions;
   - **fleet operations** for admins of large networks, each change backed up, verified and undone by the action itself if the check fails:
     - **NGINX**: list sites and ports, add a server block on another port, enable or disable a site, with `nginx -t` and a reload;
     - **agents**: status and version of 28 common agents (Wazuh, Zabbix, Nagios NRPE, Elastic Beats and Agent, Splunk, Datadog, Defender, CrowdStrike, SentinelOne, ...); update an agent only where it is older than a given version, then restart it and check it is connected; point agents to a new manager;
@@ -447,7 +449,7 @@ AI agents (Claude Code, Claude Desktop or any MCP client) can check and fix your
     - **service TLS certificates**: list them with days left, and renew one (same key) with a configuration test, reload and a check of what the port serves.
 
     For example: *"move all Linux servers to the new DNS servers 10.1.1.10 and 10.1.1.11"*. Then `analyze_batches` shows which servers still have the old setting.
-  - **incident investigation** (read-only) to find break-ins across many servers: suspicious processes and network sockets, backdoor users and SSH keys, persistence, kernel modules, web shells, modified packages and binary hashes, log, audit and firewall tampering, logins. The `analyze_batches` tool correlates the results: the same user or address logging in to many servers within minutes, brute forces that worked, binaries whose hash differs from the other servers, things found on only a few servers. The agent reports, people decide.
+  - **incident investigation** (read-only) to find break-ins across many servers: suspicious processes and network sockets, backdoor users and SSH keys, persistence, kernel modules, web shells, modified packages and binary hashes, log, audit and firewall tampering, logins, attacks in web server logs (SQL injection, traversal, Log4Shell, web shells, scanners, brute force), cryptominers, one process in depth; and `ir_preserve_evidence` saves volatile evidence with hashes before anything is cleaned up. The `analyze_batches` tool correlates the results: the same user or address logging in to many servers within minutes, one address attacking several web servers, brute forces that worked, binaries whose hash differs from the other servers, things found on only a few servers. The agent reports, people decide.
 - **Hosts and host groups** define where agents may work. **Tokens** identify each agent. **Grants** say which actions an agent may run on which groups, including write actions.
 - A **deny policy** lists commands and paths no agent may ever use, globally, per group or per host, for example `reboot`, `docker system prune`, `/etc/shadow` or `/root/`.
   - Paths are checked again on the server after following symlinks.

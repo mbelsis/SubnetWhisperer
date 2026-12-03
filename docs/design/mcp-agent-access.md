@@ -613,6 +613,22 @@ Differences from the proposal above:
   only an allowlist of keys (no `kernel.core_pattern`, `kernel.modprobe`,
   ...); `logrotate_set` writes settings only, never scripts; banner text with
   terminal escapes is refused; certificate renewal never handles private keys.
+- **Check actions** (`checks_actions.py`, 17 starter actions, 107 in total):
+  troubleshooting from the server itself (`net_check`, `http_check`,
+  `kernel_errors`, `resource_hogs`, `disk_hogs`, `service_diagnose`,
+  `network_health`), hardening checks of critical services (`security_nginx`,
+  `security_apache`, `security_tls_ports` probing what each port really
+  accepts, `security_docker`, `security_datastores` from configuration and
+  sockets only, `security_file_permissions`), and investigation
+  (`ir_web_attacks`, `ir_cryptominer`, `ir_process_detail`, and
+  `ir_preserve_evidence`, the only investigation action that writes: one
+  root-only archive under `/var/tmp` with SHA-256 sums). `analyze_batches`
+  correlates `webattack` records (one address on several web servers, exploit
+  attempts answered 2xx), `miner` records, and `tls_port` flags.
+- Tested end to end on Debian 12, Ubuntu 24.04 (systemd-resolved, timesyncd,
+  deb822 sources), Rocky Linux 9 (NetworkManager, chrony, SELinux enforcing:
+  no AVC denials from the write actions) and CentOS 7. `pkg_mirror_set` leaves
+  `redhat.repo` (subscription-manager) unchanged with a warning.
 - `nginx_guard.py` (pure) refuses nginx content that adds directives reaching
   outside the web server (modules, embedded code, logs or temp files outside
   their folders, serving system folders, proxying to container sockets),

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Subnet Whisperer: Open Source SSH Subnet Scanner, Server Audit and MCP Agent Access</title>
 <meta name="description" content="Subnet Whisperer is a free, open source web app that scans subnets over SSH, runs commands on many Linux servers in parallel, profiles and audits them, keeps credentials encrypted, and lets AI agents operate servers safely through MCP.">
-<meta name="keywords" content="subnet scanner, SSH scanner, run commands on multiple servers, Linux server audit, security audit, incident response, break-in detection, change DNS servers on all Linux servers, update Wazuh agents, Microsoft Defender for Endpoint Linux health, NGINX configuration, fleet management, MCP server, Model Context Protocol, AI agents, Claude, DevOps, open source, self-hosted">
+<meta name="keywords" content="subnet scanner, SSH scanner, nginx hardening check, Apache hardening, TLS audit, web attack log analysis, cryptominer detection, run commands on multiple servers, Linux server audit, security audit, incident response, break-in detection, change DNS servers on all Linux servers, update Wazuh agents, Microsoft Defender for Endpoint Linux health, NGINX configuration, fleet management, MCP server, Model Context Protocol, AI agents, Claude, DevOps, open source, self-hosted">
 <meta name="author" content="Meletis Belsis">
 <meta name="robots" content="index, follow, max-image-preview:large">
 <meta name="google-site-verification" content="sL1RMcd4UrejcrX6hLwi9cpLrPED_gfEwm2tQHsUc88" />
@@ -53,6 +53,8 @@
     "Credentials encrypted with Fernet, user passwords hashed with bcrypt",
     "MCP server for AI agents with grants, a deny policy and audit logging",
     "Security audit and incident investigation actions",
+    "Hardening checks for nginx, Apache, TLS ports, Docker, databases and caches",
+    "Troubleshooting from the server: connectivity, HTTP, kernel errors, CPU, disk and network",
     "Fleet-wide DNS, NTP, timezone, syslog target, CA trust and /etc/hosts changes with automatic rollback",
     "Fleet-wide package mirror and proxy, sysctl, logrotate and login banner changes with automatic rollback",
     "TLS certificate expiry inventory and same-key certificate renewal with reload and served-certificate check",
@@ -657,7 +659,7 @@ I added the same rule to the other 5 billing servers; one of them already had it
         <article class="card purple">
           <div class="icon purple"><svg aria-hidden="true"><use href="#i-server"/></svg></div>
           <h3>Health, services and logs</h3>
-          <p>Server health in one call, disk, memory, load, listening ports, failed systemd units, service status and restarts, and log tails under <code>/var/log</code>.</p>
+          <p>Server health in one call, disk, memory, load, listening ports, failed systemd units, service status and restarts, log tails under <code>/var/log</code>, and troubleshooting from the server itself: can it reach a host and port, URL timings, kernel errors, what fills a disk, why a service fails.</p>
         </article>
         <article class="card green">
           <div class="icon green"><svg aria-hidden="true"><use href="#i-docker"/></svg></div>
@@ -667,17 +669,17 @@ I added the same rule to the other 5 billing servers; one of them already had it
         <article class="card cyan">
           <div class="icon cyan"><svg aria-hidden="true"><use href="#i-shield"/></svg></div>
           <h3>Security audit</h3>
-          <p>Users and empty passwords, password policy, auditd, logging and log forwarding, telnet/FTP and other insecure services, SSH settings, firewall, updates, SUID files, SELinux/AppArmor, kernel settings, failed logins and cron.</p>
+          <p>Users and empty passwords, password policy, auditd, logging and log forwarding, telnet/FTP and other insecure services, SSH settings, firewall, updates, SUID files, SELinux/AppArmor, kernel settings, failed logins and cron. Hardening of nginx and Apache, the TLS versions every port really accepts, Docker, and databases or caches open without a password.</p>
         </article>
         <article class="card purple">
           <div class="icon purple"><svg aria-hidden="true"><use href="#i-search"/></svg></div>
           <h3>Incident investigation</h3>
-          <p>Read-only break-in hunting across many servers: disguised or deleted-file processes, reverse shells, backdoor users and SSH keys, persistence, kernel modules, web shells, modified packages, and log, audit and firewall tampering.</p>
+          <p>Read-only break-in hunting across many servers: disguised or deleted-file processes, reverse shells, backdoor users and SSH keys, persistence, kernel modules, web shells, modified packages, log, audit and firewall tampering, attacks in web server logs, cryptominers, and evidence preserved with hashes.</p>
         </article>
         <article class="card green">
           <div class="icon green"><svg aria-hidden="true"><use href="#i-chart"/></svg></div>
           <h3>Correlation across hosts</h3>
-          <p>The <code>analyze_batches</code> tool spots the same user or address logging in to many servers within minutes, brute forces that worked, binaries whose hash differs from their peers, and things found on only a few hosts. For fleet checks it shows which servers have which setting, such as the ones still on the old DNS servers or an old agent version.</p>
+          <p>The <code>analyze_batches</code> tool spots the same user or address logging in to many servers within minutes, brute forces that worked, one address attacking several web servers, binaries whose hash differs from their peers, and things found on only a few hosts. For fleet checks it shows which servers have which setting, such as the ones still on the old DNS servers or an old agent version.</p>
         </article>
         <article class="card purple">
           <div class="icon purple"><svg aria-hidden="true"><use href="#i-network"/></svg></div>
