@@ -10,6 +10,7 @@
     <div class="col-sm-3 col-md-2"><label class="form-label" for="status">Status</label>
         <select id="status" name="status" class="form-select"><option value="">All</option>
         {% for s in statuses %}<option value="{{ s }}" {% if status == s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></div>
+    {% if batch %}<input type="hidden" name="batch" value="{{ batch }}"><div class="col-auto"><span class="badge bg-secondary">batch {{ batch }}</span></div>{% endif %}
     <div class="col-auto"><button class="btn btn-primary"><i class="fas fa-filter me-1"></i> Filter</button>
         <a href="{{ url_for('agent_activity') }}" class="btn btn-outline-secondary">Reset</a></div>
     <div class="col text-end text-muted small">{{ total }} run{{ '' if total == 1 else 's' }}</div>
@@ -20,7 +21,7 @@
 </div></div>
 {% if pages > 1 %}
 <nav class="mt-3"><ul class="pagination">
-    {% set args = {'agent': agent, 'host': host, 'action': action, 'status': status} %}
+    {% set args = {'agent': agent, 'host': host, 'action': action, 'status': status, 'batch': batch} %}
     <li class="page-item {% if page <= 1 %}disabled{% endif %}"><a class="page-link" href="{{ url_for('agent_activity', page=page - 1, **args) }}">Newer</a></li>
     <li class="page-item disabled"><span class="page-link">Page {{ page }} of {{ pages }}</span></li>
     <li class="page-item {% if page >= pages %}disabled{% endif %}"><a class="page-link" href="{{ url_for('agent_activity', page=page + 1, **args) }}">Older</a></li>

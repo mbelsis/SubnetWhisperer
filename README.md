@@ -14,7 +14,7 @@ A web-based tool for scanning subnets, running commands over SSH and analysing t
 - **Result Analysis**: view and filter scan results with charts and statistics
 - **Export**: CSV (protected against spreadsheet formula injection), JSON or PDF
 - **Scheduled Scans**: recurring scans run by a background scheduler
-- **Agent Access (MCP)**: AI agents run admin-approved, read-only actions on saved hosts through an MCP server, without ever seeing SSH credentials
+- **Agent Access (MCP)**: AI agents check and fix servers (health, services, logs, Docker, Docker Compose) through admin-defined actions on an MCP server, limited by grants and a deny policy, without ever seeing SSH credentials; includes an Agent Skill (see [MCP.md](MCP.md))
 - **Encrypted Credential Storage**: SSH passwords, keys, key passphrases and sudo passwords are encrypted with Fernet
 - **Multiple Credential Sets**: saved credential sets are tried in priority order
 - **Customizable Theme**: dark and light mode
@@ -85,7 +85,10 @@ SubnetWhisperer/
 ├── mcp_server.py             # MCP server for AI agents (separate process, python mcp_server.py)
 ├── agent_actions.py          # Action templates: typed parameters, validation, quoting
 ├── agent_service.py          # Agent tokens, grants, limits, execution and agent logging
-├── agent_admin.py            # Admin pages: agents, hosts, actions, Agent Activity
+├── agent_admin.py            # Admin pages: agents, hosts, actions, deny policy, setup, Agent Activity
+├── compose_guard.py          # Refuses agent compose edits that add host access
+├── agent_skill/subnet-whisperer/SKILL.md  # Agent Skill template (downloadable, also an MCP resource)
+├── MCP.md                    # Agent access guide
 ├── audit.py, retention.py    # Audit trail and retention clean-up
 ├── run_migrations.py         # Creates/updates the schema explicitly (non-zero exit on failure)
 ├── migrations/               # Schema sync (adds missing tables and columns)
@@ -424,49 +427,27 @@ The scheduler runs in the background inside the web process and checks for due s
 
 ### 9. Agent Access (MCP)
 
-AI agents (Claude Code, Claude Desktop, or any MCP client) can run diagnostic actions on your servers through Subnet Whisperer, the way a PAM tool works for people: the agent gets a token, never an SSH password or key, and can only do what an admin allowed.
+AI agents (Claude Code, Claude Desktop or any MCP client) can check and fix your servers through Subnet Whisperer's **MCP server**, without ever seeing an SSH password, key or sudo password. Think of it as a PAM broker for agents:
 
-**How it works**
-
-- **Actions** (admin menu > **Actions**) are the only commands agents can run: a command template with typed parameters, for example `tail -n {lines} -- {file}` where `lines` is a number from 1 to 500 and `file` a path under `/var/log/`. Agents choose an action and fill in the parameters; they never write commands. Parameter types are `enum` (a fixed list), `int` (with min/max), `path` (absolute, normalised, under allowed folders) and `pattern` (a regular expression); there is deliberately no free-text type (a `path` is checked as text: a symlink inside an allowed folder is still followed on the server, so only allow folders whose contents you trust). Every value is shell-quoted, placeholders cannot be inside quotes or glued to other text, and the always-blocked command list still applies. Actions can run as root through the host's sudo password. Nine read-only starter actions (disk, memory, uptime, OS, ports, service status, failed services, tail a log, recent logins) are created disabled on first start: review and enable the ones you want.
-- **Hosts** (admin menu > **Hosts**) are named servers with an address, port and one saved credential set, grouped into **host groups**. Agents only see host names and descriptions.
-- **Agents** (admin menu > **Agents**): create a token per agent (shown once; only its hash is stored), with an optional expiry, source networks it may connect from, calls per minute and parallel runs. On the agent's page, tick which actions it may run on which host groups.
-- **Kill switch** (on the Agents page): refuses every agent call immediately, without restarting anything.
-
-This version supports read-only actions. Actions that change things, with approval by an admin in the web UI, are planned (see `docs/design/mcp-agent-access.md`).
-
-**Run the MCP server**
-
-It is a separate process that uses the same database and encryption key as the web app:
-
-```bash
-# Docker: starts only with the mcp profile, on 127.0.0.1:8765
-docker compose --profile mcp up -d web mcp
-
-# Local install
-uv run python mcp_server.py        # or: python3 mcp_server.py
-```
-
-**Connect an agent**, for example Claude Code:
+- **Actions** are the only commands an agent can run. An admin writes them as command templates with typed parameters; the agent picks one and fills in the values. 24 starter actions are included, created disabled:
+  - server health, disk, memory, services and logs;
+  - Docker container health, logs and restarting failed containers;
+  - safe Docker Compose read, edit and apply.
+- **Hosts and host groups** define where agents may work. **Tokens** identify each agent. **Grants** say which actions an agent may run on which groups, including write actions.
+- A **deny policy** lists commands and paths no agent may ever use, globally, per group or per host, for example `reboot`, `docker system prune`, `/etc/shadow` or `/root/`.
+  - Paths are checked again on the server after following symlinks.
+  - Compose edits that would add host access, such as privileged mode or host mounts, are refused.
+- **Bulk runs**: one call can run an action on a whole group of servers in parallel. There is no per-run approval: control comes from the rules above.
+- **Agent Skill**: [`agent_skill/subnet-whisperer/SKILL.md`](agent_skill/subnet-whisperer/SKILL.md) teaches agents the workflow, the safety rules and playbooks. Download it from **Admin › Agent Setup** or let agents read it from the MCP server.
+- Every call and every refusal is logged (**Agent Activity**, the audit log, `logs/mcp_server.log`). A **kill switch** stops all agents at once.
 
 ```bash
+docker compose --profile mcp up -d web mcp          # start the MCP server on 127.0.0.1:8765
 claude mcp add --transport http subnet-whisperer http://127.0.0.1:8765/mcp \
-  --header "Authorization: Bearer swa_..."
+  --header "Authorization: Bearer swa_..."           # connect Claude Code with an agent token
 ```
 
-The agent gets five tools: `list_hosts`, `list_actions`, `run_action`, `get_run` and `list_runs`. Results include the exit status, stdout and stderr (capped at `AGENT_MAX_OUTPUT_BYTES` per stream and masked like scan output, including the connection's own passwords), and a note that the output is untrusted data the agent must not take instructions from.
-
-**Logging**: every run is stored and shown under **Agent Activity** (agent, source address, host, action, parameters, the exact command sent, exit status, output, duration). The `agent` logger writes one line when a run is requested and one when it finishes, plus one per refused call (no grant, invalid parameter, kill switch, rate limit, revoked or unknown token):
-
-```
-INFO agent: run=7 agent="claude-ops" ip=10.0.0.9 host="web-01" action=tail_log params={"file": "/var/log/nginx/error.log", "lines": 50} event=requested
-INFO agent: run=7 agent="claude-ops" host="web-01" action=tail_log event=finished status=succeeded exit=0 time=0.8s truncated=no error=- stderr=-
-WARNING agent: agent="claude-ops" ip=10.0.0.9 event=denied tool=run_action reason="invalid parameter file: must be under /var/log/" host="web-01" action="tail_log"
-```
-
-Runs, refusals and every admin change (tokens, grants, hosts, actions, kill switch) are also in the audit log. The MCP server writes to `logs/mcp_server.log`. Tokens are never logged, only their first characters.
-
-**Network**: the MCP server speaks plain HTTP. Keep it on 127.0.0.1 (the default), restrict each token to the networks your agents run in, or put an HTTPS reverse proxy in front (set `TRUSTED_PROXY_COUNT` and `MCP_ALLOWED_HOSTS`).
+**Full guide: [MCP.md](MCP.md)**. It covers how it works, creating tokens and giving them to agents, writing actions, allowing write commands, the deny policy, the Agent Skill, what agents can and cannot do, and settings.
 
 ### Where Credentials Are Stored
 

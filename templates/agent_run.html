@@ -3,7 +3,7 @@
 {% block content %}
 <div class="d-flex align-items-center mb-3">
     <h1 class="me-3">Run #{{ run.id }}</h1>
-    <span class="badge bg-{{ {'succeeded': 'success', 'failed': 'danger', 'timed_out': 'warning', 'running': 'info'}.get(run.status, 'secondary') }} fs-6">{{ run.status }}</span>
+    <span class="badge bg-{{ {'succeeded': 'success', 'failed': 'danger', 'timed_out': 'warning', 'running': 'info', 'refused': 'dark'}.get(run.status, 'secondary') }} fs-6">{{ run.status }}</span>
     <a class="btn btn-outline-secondary ms-auto" href="{{ url_for('agent_activity') }}">Back</a>
 </div>
 <div class="card mb-3"><div class="card-body">

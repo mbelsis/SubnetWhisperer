@@ -8,8 +8,8 @@
         <td class="text-nowrap">{{ r.requested_at.strftime('%Y-%m-%d %H:%M:%S') if r.requested_at else '-' }}</td>
         {% if show_agent %}<td>{{ r.agent_name }}</td>{% endif %}
         <td>{{ r.host_name }}</td>
-        <td>{{ r.action_name }}</td>
-        <td><span class="badge bg-{{ {'succeeded': 'success', 'failed': 'danger', 'timed_out': 'warning', 'running': 'info'}.get(r.status, 'secondary') }}">{{ r.status }}</span></td>
+        <td>{{ r.action_name }}{% if r.batch_id %} <a class="badge bg-light text-dark text-decoration-none" href="{{ url_for('agent_activity', batch=r.batch_id) }}" title="Runs started together">batch</a>{% endif %}</td>
+        <td><span class="badge bg-{{ {'succeeded': 'success', 'failed': 'danger', 'timed_out': 'warning', 'running': 'info', 'refused': 'dark'}.get(r.status, 'secondary') }}">{{ r.status }}</span></td>
         <td>{{ r.exit_status if r.exit_status is not none else '-' }}</td>
         <td>{{ '%.1fs'|format(r.duration()) if r.duration() is not none else '-' }}</td>
         {% if show_agent %}<td>{{ r.source_ip or '-' }}</td>{% endif %}

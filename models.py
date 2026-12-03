@@ -443,7 +443,8 @@ class Action(db.Model):
     command_template = db.Column(db.Text, nullable=False)
     parameters = db.Column(db.Text, default='[]', nullable=False)  # JSON list of definitions
     use_sudo = db.Column(db.Boolean, default=False, nullable=False)
-    risk = db.Column(db.String(10), default='read', nullable=False)  # read | write (write: phase 2)
+    risk = db.Column(db.String(10), default='read', nullable=False)  # read | write
+    category = db.Column(db.String(64))  # groups actions in the UI and for agents
     timeout_seconds = db.Column(db.Integer, default=30, nullable=False)
     max_output_bytes = db.Column(db.Integer)  # optional, below AGENT_MAX_OUTPUT_BYTES
     enabled = db.Column(db.Boolean, default=False, nullable=False)
@@ -511,7 +512,9 @@ class ActionRun(db.Model):
     host_address = db.Column(db.String(64))
     parameters = db.Column(db.Text)  # JSON of validated values
     rendered_command = db.Column(db.Text)  # exactly what was sent (masked)
-    status = db.Column(db.String(20), nullable=False, index=True)  # running, succeeded, failed, timed_out
+    # running, succeeded, failed, timed_out, refused (stopped by policy after it was requested)
+    status = db.Column(db.String(20), nullable=False, index=True)
+    batch_id = db.Column(db.String(32), index=True)  # set for runs started together by run_action_on_hosts
     exit_status = db.Column(db.Integer)
     stdout = db.Column(db.Text)
     stderr = db.Column(db.Text)
@@ -529,6 +532,7 @@ class ActionRun(db.Model):
     def to_dict(self, include_output=True):
         data = {
             'run_id': self.id,
+            'batch_id': self.batch_id,
             'agent': self.agent_name,
             'source_ip': self.source_ip,
             'host': self.host_name,
@@ -549,6 +553,30 @@ class ActionRun(db.Model):
             data['stdout'] = self.stdout or ''
             data['stderr'] = self.stderr or ''
         return data
+
+
+class PolicyRule(db.Model):
+    """Deny policy: a command or path agents may never use, everywhere, in a host group or on one host."""
+    __tablename__ = 'policy_rules'
+
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String(10), nullable=False)  # command | path
+    value = db.Column(db.String(255), nullable=False)
+    scope = db.Column(db.String(10), default='global', nullable=False)  # global | group | host
+    host_group_id = db.Column(db.Integer, db.ForeignKey('host_groups.id'))
+    host_id = db.Column(db.Integer, db.ForeignKey('hosts.id'))
+    description = db.Column(db.String(255))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    host_group = db.relationship('HostGroup')
+    host = db.relationship('Host')
+
+    def scope_label(self):
+        if self.scope == 'group':
+            return f"group {self.host_group.name}" if self.host_group else 'group ?'
+        if self.scope == 'host':
+            return f"host {self.host.name}" if self.host else 'host ?'
+        return 'all hosts'
 
 
 class AppSetting(db.Model):

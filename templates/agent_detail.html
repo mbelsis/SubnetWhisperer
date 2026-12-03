@@ -26,7 +26,7 @@
                 <tbody>
                 {% for a in actions %}
                 <tr>
-                    <td>{{ a.name }} {% if a.use_sudo %}<span class="badge bg-warning text-dark">root</span>{% endif %}
+                    <td>{{ a.name }} {% if a.risk == 'write' %}<span class="badge bg-danger">write</span>{% endif %} {% if a.use_sudo %}<span class="badge bg-warning text-dark">root</span>{% endif %}
                         {% if not a.enabled %}<span class="badge bg-secondary">disabled</span>{% endif %}</td>
                     {% for g in groups %}
                     <td class="text-center"><input class="form-check-input" type="checkbox" name="grant" value="{{ g.id }}:{{ a.id }}" {% if (g.id, a.id) in granted %}checked{% endif %} aria-label="{{ a.name }} on {{ g.name }}"></td>
@@ -36,7 +36,7 @@
                 </tbody>
             </table>
             </div>
-            <p class="form-text">Disabled actions stay granted but cannot be run until they are enabled.</p>
+            <p class="form-text">Disabled actions stay granted but cannot be run until they are enabled. Write actions change servers without asking anyone: grant them only on groups where that is acceptable, and use the <a href="{{ url_for('agent_policy') }}">deny policy</a> for what must never happen.</p>
             <button class="btn btn-primary">Save grants</button>
         </form>
         {% endif %}

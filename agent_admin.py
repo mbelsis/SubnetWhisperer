@@ -2,24 +2,31 @@
 Admin pages for agent access (MCP): tokens, grants, hosts, host groups, actions,
 the kill switch and the Agent Activity log. Admin-only; every change is audited.
 """
+import io
 import ipaddress
 import json
+import os
 import re
+import zipfile
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
-from flask import abort, flash, redirect, render_template, request, url_for
+from flask import abort, flash, redirect, render_template, request, send_file, url_for
 from flask_login import current_user
 from sqlalchemy.exc import IntegrityError
 
 import agent_service
 import audit
-from agent_actions import ACTION_NAME_RE, parse_parameters_json, validate_action
+from agent_actions import (ACTION_NAME_RE, RISKS, check_command_policy, parse_parameters_json,
+                           validate_action, validate_policy_value)
 from app import admin_required, app, db
-from models import (Action, ActionRun, AgentGrant, AgentToken, CredentialSet, Host, HostGroup)
+from models import (Action, ActionRun, AgentGrant, AgentToken, CredentialSet, Host, HostGroup,
+                    PolicyRule)
 from subnet_utils import disallowed_targets, parse_network_list
 
 RUN_PAGE_SIZE = 50
-RUN_STATUSES = ('running', 'succeeded', 'failed', 'timed_out')
+RUN_STATUSES = ('running', 'succeeded', 'failed', 'timed_out', 'refused')
+SKILL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'agent_skill', 'subnet-whisperer')
 _NAME_HELP = 'lowercase letters, digits, - and _ (max 64), starting with a letter or digit'
 
 
@@ -335,13 +342,18 @@ def agent_group_delete(group_id):
 @app.route('/agents/actions')
 @admin_required
 def agent_actions():
-    return render_template('agent_actions.html', actions=Action.query.order_by(Action.name).all())
+    actions = Action.query.order_by(Action.category, Action.name).all()
+    categories = {}
+    for action in actions:
+        categories.setdefault(action.category or 'Other', []).append(action)
+    return render_template('agent_actions.html', categories=categories, total=len(actions))
 
 
 def _action_audit(action):
     return dict(action_name=action.name, command_template=action.command_template,
                 parameters=action.parameter_definitions() or None, use_sudo=action.use_sudo,
-                enabled=action.enabled, timeout_seconds=action.timeout_seconds)
+                risk=action.risk, category=action.category, enabled=action.enabled,
+                timeout_seconds=action.timeout_seconds)
 
 
 @app.route('/agents/actions/new', methods=['GET', 'POST'])
@@ -356,6 +368,8 @@ def agent_action_edit(action_id=None):
         'command_template': action.command_template if action else '',
         'parameters': action.parameters if action else '[]',
         'use_sudo': action.use_sudo if action else False,
+        'risk': action.risk if action else 'read',
+        'category': (action.category or '') if action else '',
         'enabled': action.enabled if action else False,
         'timeout_seconds': action.timeout_seconds if action else 30,
         'max_output_bytes': (action.max_output_bytes or '') if action else '',
@@ -368,6 +382,8 @@ def agent_action_edit(action_id=None):
             command_template=(request.form.get('command_template') or '').strip()[:2000],
             parameters=(request.form.get('parameters') or '').strip()[:20000] or '[]',
             use_sudo=request.form.get('use_sudo') == 'on', enabled=request.form.get('enabled') == 'on',
+            risk=request.form.get('risk') if request.form.get('risk') in RISKS else 'read',
+            category=_form_text('category', 64),
             timeout_seconds=request.form.get('timeout_seconds') or 30,
             max_output_bytes=request.form.get('max_output_bytes') or '')
         definitions, param_errors = parse_parameters_json(form['parameters'])
@@ -386,6 +402,11 @@ def agent_action_edit(action_id=None):
         if not param_errors:
             more_errors, warnings, preview = validate_action(form['name'], form['command_template'], definitions)
             errors.extend(more_errors)
+            if preview and not more_errors:
+                reason = _global_policy_conflict(preview)
+                if reason:
+                    errors.append(f"The command conflicts with the deny policy for all hosts: {reason}. "
+                                  "Change the command or the policy.")
         if not errors and warnings and request.form.get('acknowledge') != 'on':
             errors.append('Read the warnings below and tick "I understand" to save this action.')
         if not errors:
@@ -397,7 +418,7 @@ def agent_action_edit(action_id=None):
             action.parameters = json.dumps(definitions, indent=2)
             action.use_sudo, action.enabled = form['use_sudo'], form['enabled']
             action.timeout_seconds, action.max_output_bytes = timeout, max_output or None
-            action.risk = 'read'
+            action.risk, action.category = form['risk'], form['category'] or None
             if is_new:
                 db.session.add(action)
             try:
@@ -413,8 +434,10 @@ def agent_action_edit(action_id=None):
     elif action is not None:
         definitions, _ = parse_parameters_json(action.parameters)
         _, warnings, preview = validate_action(action.name, action.command_template, definitions)
+    categories = sorted({c for (c,) in db.session.query(Action.category).distinct() if c})
     return render_template('agent_action_form.html', action=action, form=form, errors=errors,
-                           warnings=warnings, preview=preview, name_pattern=ACTION_NAME_RE.pattern)
+                           warnings=warnings, preview=preview, name_pattern=ACTION_NAME_RE.pattern,
+                           categories=categories, risks=RISKS)
 
 
 @app.route('/agents/actions/<int:action_id>/delete', methods=['POST'])
@@ -441,11 +464,14 @@ def agent_activity():
     host = (request.args.get('host') or '').strip()
     action = (request.args.get('action') or '').strip()
     status = (request.args.get('status') or '').strip()
+    batch = (request.args.get('batch') or '').strip()
     try:
         page = max(int(request.args.get('page', 1)), 1)
     except ValueError:
         page = 1
     query = ActionRun.query
+    if batch:
+        query = query.filter(ActionRun.batch_id == batch)
     if agent:
         query = query.filter(ActionRun.agent_name == agent)
     if host:
@@ -459,7 +485,7 @@ def agent_activity():
             .offset((page - 1) * RUN_PAGE_SIZE).limit(RUN_PAGE_SIZE).all())
     return render_template('agent_activity.html', runs=runs, total=total, page=page,
                            pages=max((total + RUN_PAGE_SIZE - 1) // RUN_PAGE_SIZE, 1),
-                           agent=agent, host=host, action=action, status=status,
+                           agent=agent, host=host, action=action, status=status, batch=batch,
                            statuses=RUN_STATUSES)
 
 
@@ -468,3 +494,100 @@ def agent_activity():
 def agent_run_detail(run_id):
     run = db.session.get(ActionRun, run_id) or abort(404)
     return render_template('agent_run.html', run=run)
+
+
+# ---------------------------------------------------------------------------
+# Deny policy
+# ---------------------------------------------------------------------------
+
+def _global_policy_conflict(command):
+    rules = PolicyRule.query.filter_by(scope='global').all()
+    return check_command_policy(command, [r.value for r in rules if r.kind == 'command'],
+                                [r.value for r in rules if r.kind == 'path'])
+
+
+@app.route('/agents/policy', methods=['GET', 'POST'])
+@admin_required
+def agent_policy():
+    if request.method == 'POST':
+        kind = request.form.get('kind')
+        value = ' '.join(_form_text('value', 255).split())
+        scope = request.form.get('scope', 'global')
+        rule = PolicyRule(kind=kind, value=value, scope=scope,
+                          description=_form_text('description', 255) or None)
+        error = validate_policy_value(kind, value)
+        if scope == 'group':
+            group = db.session.get(HostGroup, _form_int('host_group_id', 0, 1, 2 ** 31) or 0)
+            rule.host_group_id = group.id if group else None
+            error = error or (None if group else 'Choose a host group.')
+        elif scope == 'host':
+            host = db.session.get(Host, _form_int('host_id', 0, 1, 2 ** 31) or 0)
+            rule.host_id = host.id if host else None
+            error = error or (None if host else 'Choose a host.')
+        elif scope != 'global':
+            error = 'Unknown scope.'
+        if not error and PolicyRule.query.filter_by(kind=kind, value=value, scope=scope,
+                                                    host_group_id=rule.host_group_id,
+                                                    host_id=rule.host_id).first():
+            error = 'This rule already exists.'
+        if error:
+            flash(error, 'danger')
+        else:
+            db.session.add(rule)
+            db.session.commit()
+            audit.record('policy.create', 'policy_rule', rule.id, kind=kind, value=value,
+                         scope=rule.scope_label())
+            flash(f'Rule added: agents may not use {value} on {rule.scope_label()}.', 'success')
+        return redirect(url_for('agent_policy'))
+    rules = PolicyRule.query.order_by(PolicyRule.scope, PolicyRule.kind, PolicyRule.value).all()
+    return render_template('agent_policy.html', rules=rules,
+                           groups=HostGroup.query.order_by(HostGroup.name).all(),
+                           hosts=Host.query.order_by(Host.name).all())
+
+
+@app.route('/agents/policy/<int:rule_id>/delete', methods=['POST'])
+@admin_required
+def agent_policy_delete(rule_id):
+    rule = db.session.get(PolicyRule, rule_id) or abort(404)
+    label, kind, value = rule.scope_label(), rule.kind, rule.value
+    db.session.delete(rule)
+    db.session.commit()
+    audit.record('policy.delete', 'policy_rule', rule_id, kind=kind, value=value, scope=label)
+    flash(f'Rule removed: {value} ({label}).', 'warning')
+    return redirect(url_for('agent_policy'))
+
+
+# ---------------------------------------------------------------------------
+# Agent setup: how to connect, and the Agent Skill
+# ---------------------------------------------------------------------------
+
+def _skill_text():
+    with open(os.path.join(SKILL_DIR, 'SKILL.md'), encoding='utf-8') as f:
+        return f.read()
+
+
+@app.route('/agents/setup')
+@admin_required
+def agent_setup():
+    # A guess for the instructions: same host as the web UI, default MCP port
+    parts = urlsplit(request.host_url)
+    hostname = parts.hostname or '127.0.0.1'
+    if ':' in hostname:
+        hostname = f'[{hostname}]'
+    port = os.environ.get('MCP_HOST_PORT') or os.environ.get('MCP_PORT') or '8765'
+    return render_template('agent_setup.html', skill=_skill_text(),
+                           mcp_url=f"{parts.scheme or 'http'}://{hostname}:{port}/mcp")
+
+
+@app.route('/agents/skill.zip')
+@admin_required
+def agent_skill_download():
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for root, _, files in os.walk(SKILL_DIR):
+            for name in sorted(files):
+                path = os.path.join(root, name)
+                archive.write(path, os.path.join('subnet-whisperer', os.path.relpath(path, SKILL_DIR)))
+    buffer.seek(0)
+    return send_file(buffer, mimetype='application/zip', as_attachment=True,
+                     download_name='subnet-whisperer-skill.zip')

@@ -1,7 +1,9 @@
 # Design: Agent Access through MCP
 
-Status: **phase 1 implemented** (read-only actions); phases 2 and 3 are proposals.
-See "Phase 1 as built" in section 16 for where the implementation differs.
+Status: **phases 1 and 2 implemented** (read and write actions, deny policy, bulk runs,
+Agent Skill); phase 3 is a proposal. See "Phase 1 as built" and "Phase 2 as built" in
+section 16 for where the implementation differs from the original proposal. Phase 2
+replaced per-run approval with a deny policy (section 7).
 Last updated: 2026-12-03
 
 ## 1. Summary
@@ -13,8 +15,9 @@ proposal adds an **MCP server** so that AI agents can act on Linux servers
 
 The agent never sees a password, private key or sudo password. It can only
 run **actions an administrator has defined in advance**, on **hosts it has
-been granted**, and every call is audited. Risky actions wait for a human to
-approve them in the web UI.
+been granted**, every call is checked against a **deny policy** of commands
+and paths that must never be used (globally, per host group or per host), and
+every call is audited.
 
 This is the same idea as a privileged access management (PAM) broker, applied
 to agents.
@@ -27,7 +30,9 @@ to agents.
 - An administrator decides, per agent, which hosts and which actions are allowed.
 - Every agent call is attributable (which agent, which host, which action,
   which parameters, what happened) in the existing audit log and log file.
-- Actions that change a system can require human approval.
+- Actions that change a system are limited by grants and a deny policy of
+  commands and paths (per host, group or globally), not by per-run approval
+  (section 7; the approval design in sections 4-15 was superseded in phase 2).
 - An agent's access can be revoked instantly.
 - Safe to enable by default settings: a fresh install exposes nothing until an
   admin creates an agent token and grants it something.
@@ -56,7 +61,7 @@ and run ..." must not be able to cause damage.
 | Agent tries to learn SSH or sudo credentials | Credentials are only decrypted inside the server process; no tool returns them; output is masked (section 8) |
 | Agent runs a destructive or unintended command | Only predefined actions; parameters are typed and validated; no free-form shell by default (section 5) |
 | Agent bypasses a command blocklist (`python -c`, `find -exec`, base64, scripts) | Not relying on a blocklist; allowlist of actions instead |
-| Prompt injection through command output | Output is labelled as untrusted data; write actions need approval from a human outside the agent's own client (section 7) |
+| Prompt injection through command output | Output is labelled as untrusted data; a refusal is final; the deny policy and compose guard limit what any action can reach, whatever the agent was told (section 7) |
 | Stolen agent token | Tokens are hashed at rest, scoped, expiring, revocable, optionally bound to source addresses, rate limited (section 6) |
 | Agent reaches hosts it should not | Grants are per host group; hosts must be in the inventory; `ALLOWED_SCAN_NETWORKS` still applies |
 | Agent floods servers or the app | Per-token rate limits and concurrency caps; global kill switch (section 9) |
@@ -216,31 +221,67 @@ the token's concurrency cap.
 TLS is mandatory in practice: the token travels in a header. The MCP endpoint
 is published on `127.0.0.1` by default, like the web UI.
 
-## 7. Approvals
+## 7. Deny policy instead of approvals
 
-Two different mechanisms exist, and only one of them is a security control.
+The first version of this design had write actions wait for an admin to approve
+each run in the web UI. That does not work for the intended use: an agent asked to
+fix something on 1000 servers would produce thousands of approval requests, and a
+human clicking through them is not a control. Phase 2 therefore has **no per-run
+approval**. Control comes from rules decided in advance:
 
-### 7.1 Web UI approval (the control)
+1. **Actions** are still the only commands an agent can run, written by an admin,
+   with typed parameters. Write actions are allowed; each action has a risk label
+   (`read`/`write`) shown to admins and agents.
+2. **Grants** decide which actions an agent may run on which host groups.
+3. The **deny policy** lists commands and paths that agents may never use, with a
+   scope of all hosts, a host group or one host:
+   - *command rules* are a program name with optional leading arguments and
+     shell wildcards (`reboot`, `mkfs*`, `docker system prune`,
+     `systemctl stop ssh*`), matched against every simple command of the
+     rendered action, including commands inside `$(...)`, after `sudo`/`env`
+     prefixes, inside `if`/`for` bodies and inside `sh -c '...'` scripts;
+   - *path rules* are a file, a folder ending in `/` (the folder and everything
+     in it) or a pattern (`/home/*/.ssh/`, `*/.env`), matched against every
+     absolute path written in the rendered command (also `--opt=/path`) and
+     against path parameters;
+   - path parameters are resolved **on the server** with `readlink -f` (with
+     the action's own privileges) right before the action runs, and the result
+     is checked again against the action's allowed folders and the policy, so a
+     symlink cannot lead out of an allowed folder.
+4. A default policy (disk and partition tools, firewall, user and password
+   tools, power, destructive Docker commands, `/etc/shadow`, `/etc/sudoers`,
+   SSH configuration and keys, `/root/`, `/boot/`, `/var/lib/docker/`, raw
+   disks, `.env` files) is created once at first start; admins can change it.
+   An action whose command conflicts with a global rule cannot be saved.
+5. A refused run is stored with status `refused`, logged and audited, and the
+   agent is told why. The Agent Skill tells agents that refusals are final.
 
-- A run of an action with `requires_approval` is stored as
-  `pending_approval` and the tool returns immediately with the run id and
-  that status.
-- Any admin can approve; there is no separate approver role. Admins see a queue (**Approvals** page, with a badge in the navigation)
-  showing agent, host, action, parameters and the exact rendered command.
-  They approve or reject, optionally with a note.
-- Approved runs execute; the agent learns the outcome by calling `get_run`.
-- Pending runs expire after `APPROVAL_TIMEOUT_MINUTES` (default 30).
-- The approver is a logged-in human in a different channel from the agent, so
-  a prompt-injected agent cannot approve its own request.
+The policy is a check on what the action's command says, not a sandbox: a
+command that reaches a denied path indirectly (a recursive search of a parent
+folder) is not seen. Least privilege for the SSH account on the targets
+(section 13) remains the real boundary; the policy keeps admin mistakes and
+agent-chosen parameters away from the most dangerous places.
 
-### 7.2 MCP elicitation (a convenience only)
+### 7.1 Compose files
 
-The MCP SDK lets a tool ask the client's user a question before running
-(elicitation). This is useful as a confirmation prompt for the person
-operating the agent, but the answer comes from the agent's own client, which
-is the side we do not trust. It must **never** replace web UI approval for
-write actions. It may be offered as an optional extra confirmation for read
-actions on sensitive hosts.
+Writing and applying a compose file is running code as root: one
+`privileged: true` or a bind mount of `/` gives a container the whole host, and
+a command deny list cannot see that. `compose_guard.py` lists every setting in
+a compose file that reaches outside its containers (privileged, capabilities,
+host namespaces, devices, security options, cgroup parent, bind mounts and
+`env_file`/build/config/secret paths outside the project folder,
+`volumes_from`, `include`/`extends`, volume `driver_opts.device`). An agent's
+edit is refused if the new file has any such setting the current file does
+not; settings already there stay allowed, so existing deployments keep
+working. The content travels on stdin (never on the command line), is
+validated with `docker compose config` before it replaces the file, the old
+file is kept as a timestamped backup, and only its size and hash are stored.
+
+### 7.2 MCP elicitation
+
+The MCP SDK lets a tool ask the client's user a question before running. The
+answer comes from the agent's own client, the side we do not trust, so it is
+not used as a control.
 
 ## 8. What the agent gets back
 
@@ -503,39 +544,64 @@ Differences from the proposal above:
 - Runs left `running` when the MCP server stops are marked failed at its next
   start.
 
-### Phase 2: write actions with approval
+### Phase 2 as built: write actions under a deny policy
 
-- `requires_approval`, the approval queue and expiry, `cancel_run`,
-  `run_action_on_group`, approval worker, navigation badge.
-- Starter write actions.
-- Tests: an agent cannot approve its own run; expired and rejected runs never
-  execute; an approved run executes exactly once.
+- **No per-run approval** (section 7). Write actions run when granted;
+  `requires_approval`, the approval queue and `cancel_run` were dropped.
+- **Deny policy**: `policy_rules` table (kind `command`/`path`, scope
+  global/group/host), admin page **Deny Policy**, default rules seeded once,
+  checked before connecting (rendered command and path values) and on the
+  server after `readlink -f` for path parameters. Saving an action that
+  conflicts with a global rule is refused.
+- **`text` parameters** (one per action, sent on stdin after the sudo
+  password, max 1 MiB, stored only as size and hash) and **`name_pattern`**
+  for path parameters; template placeholders may follow `VAR=` and precede
+  `;`.
+- **Bulk runs**: `run_action_on_hosts` (a group and/or host names) runs in a
+  thread pool (`AGENT_PARALLEL_HOSTS`, default 20; at most
+  `AGENT_MAX_HOSTS_PER_CALL`, default 1000, hosts per call), shares one
+  `batch_id`, returns a status summary with output cut per host, and is
+  audited as one `run.batch` event instead of one event per host. Hosts that
+  are not granted or are refused by policy are listed as `refused` without
+  stopping the rest. `list_groups`, and `list_hosts` with group filter and
+  paging, were added for large fleets.
+- **Starter actions** grew to 24 in five categories (Server health, Services,
+  Logs, Docker, Docker Compose), including `server_health`, `docker_health`,
+  `docker_restart_failed`, `compose_write` and `compose_apply`. Installations
+  from phase 1 get the new ones once; actions an admin deleted are not
+  re-created.
+- **Agent Skill**: `agent_skill/subnet-whisperer/SKILL.md` (agentskills.io
+  format) explains actions, refusals, untrusted output and playbooks. It is
+  downloadable from the new **Agent Setup** page and served by the MCP server
+  as the resource `skill://subnet-whisperer/SKILL.md`.
+- **Compose guard** (section 7.1).
 
 ### Phase 3: optional extras
 
-- Free-form commands with mandatory approval (section 15).
+- Free-form commands (section 15); without approvals this would need a much
+  stronger sandbox on the targets than a deny list, so it stays unlikely.
 - OAuth 2.1 with an external identity provider.
-- Notifications for pending approvals (email or webhook).
+- Notifications on refusals or failed batches (email or webhook).
 - Stopping a running command.
 
 ## 17. Decisions and open questions
 
 ### Decided
 
-- **Approvals**: any admin can approve. No separate approver role.
+- **No per-run approval** (phase 2): actions, grants and the deny policy are
+  the controls, so agents can work across many servers.
 - **Agent tokens**: admins only. Non-admin users cannot create agents.
 - **Output cap for agents**: 64 KB per stream by default (`AGENT_MAX_OUTPUT_BYTES`).
 - **Agent activity is always logged** (section 10), including refused calls.
 
 ### Open
 
-1. **Where approved runs execute** (web process or MCP process); affects what
-   happens when one of them is down.
-2. **OAuth timing.** The SDK's authorization is OAuth-shaped. Opaque app
+1. **OAuth timing.** The SDK's authorization is OAuth-shaped. Opaque app
    tokens are simpler for self-hosted installs; confirm during phase 1 that
    common MCP clients accept a static bearer token for a remote server, and
    decide whether OAuth moves earlier.
-3. **Parallel group runs**: reuse the scan thread pool, or a separate small pool?
+2. ~~Parallel group runs~~: decided, a separate pool per bulk call in the MCP
+   process (`AGENT_PARALLEL_HOSTS`).
 
 ## 18. Why not just expose "run command" with a blocklist
 
@@ -544,6 +610,6 @@ written to catch mistakes; the code and README say it is not a security
 boundary. Anything that can start a program can start an interpreter, and an
 interpreter can do everything the account can do. A list of forbidden words
 cannot enumerate that. The approach in this document (fixed actions, typed
-parameters, grants, approval by a human outside the agent's client, and least
-privilege on the target) limits the agent to what an admin has explicitly
+parameters, grants, a deny policy checked on the rendered command and on the
+server, and least privilege on the target) limits the agent to what an admin has explicitly
 decided is acceptable.

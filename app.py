@@ -249,10 +249,11 @@ with app.app_context():
             db.session.rollback()
             logger.info("Initial admin account already exists (created by another process)")
 
-    # Starter read-only actions for agent access (created once, disabled)
+    # Starter actions (created disabled) and the default deny policy for agent access
     import agent_service
     try:
         agent_service.seed_starter_actions()
+        agent_service.seed_default_policy()
     except IntegrityError:
         db.session.rollback()
 
@@ -1691,7 +1692,7 @@ def audit_log():
     events = (query.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
               .offset((page - 1) * AUDIT_PAGE_SIZE).limit(AUDIT_PAGE_SIZE).all())
     categories = ['auth', 'user', 'scan', 'credential', 'schedule', 'template', 'retention',
-                  'agent', 'run', 'host', 'host_group', 'action']
+                  'agent', 'run', 'host', 'host_group', 'action', 'policy']
     return render_template('audit.html', events=events, total=total, page=page,
                            pages=max((total + AUDIT_PAGE_SIZE - 1) // AUDIT_PAGE_SIZE, 1),
                            action=action, actor=actor, categories=categories)

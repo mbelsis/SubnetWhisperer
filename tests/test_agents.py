@@ -81,7 +81,11 @@ class AgentActionsTestCase(unittest.TestCase):
     def test_parameter_definition_errors(self):
         check = self.aa.validate_parameter_definitions
         self.assertTrue(check({}))
-        self.assertTrue(check([{'name': 'x', 'type': 'text'}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'texty'}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'text', 'max_length': 0}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'text', 'check': 'yaml'}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'text', 'check': 'compose'}]))  # needs one path
+        self.assertTrue(check([{'name': 'x', 'type': 'path', 'allowed_prefixes': ['/a/'], 'name_pattern': '('}]))
         self.assertTrue(check([{'name': 'x', 'type': 'enum', 'values': []}]))
         self.assertTrue(check([{'name': 'x', 'type': 'int', 'min': 5, 'max': 1}]))
         self.assertTrue(check([{'name': 'x', 'type': 'path', 'allowed_prefixes': ['/var/log']}]))
@@ -120,6 +124,148 @@ class AgentActionsTestCase(unittest.TestCase):
                 errors, _, _ = self.aa.validate_action(spec['name'], spec['command_template'],
                                                        spec.get('parameters', []))
                 self.assertEqual(errors, [])
+
+
+class PolicyAndComposeTestCase(unittest.TestCase):
+    """Phase 2 pure logic: template rules, stdin text, deny policy matching, compose guard."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib
+        import sys
+        for name in ('agent_actions', 'compose_guard'):
+            sys.modules.pop(name, None)
+        cls.aa = importlib.import_module('agent_actions')
+        cls.cg = importlib.import_module('compose_guard')
+
+    def test_assignment_and_semicolon_placeholders(self):
+        parse, render = self.aa.parse_template, self.aa.render_command
+        self.assertEqual(parse('f={file}; cat -- "$f"')[1], [])
+        self.assertEqual(parse('ls {dir};')[1], [])
+        self.assertEqual(parse('docker ps --filter name={c}')[1], [])
+        for bad in ('x{file}', '{file}x', 'cat {file}.bak', '"$x"={file}', 'a=b{file}', 'echo ={file}'):
+            with self.subTest(bad=bad):
+                self.assertTrue(parse(bad)[1])
+        self.assertEqual(render('f={file}; cat -- "$f"', {'file': "/a b/'c"}),
+                         "f='/a b/'\"'\"'c'; cat -- \"$f\"")
+
+    def test_text_parameters_go_to_stdin_only(self):
+        text = {'name': 'content', 'type': 'text', 'max_length': 10}
+        path = {'name': 'file', 'type': 'path', 'allowed_prefixes': ['/opt/']}
+        self.assertTrue(self.aa.validate_action('write_file', 'cat > {content}', [text])[0])
+        self.assertEqual(self.aa.validate_action('write_file', 'cat > {file}', [path, text])[0], [])
+        self.assertTrue(self.aa.validate_action('write_file', 'cat > {file}', [path, text, {**text, 'name': 'b'}])[0])
+        self.assertEqual(self.aa.validate_arguments([text], {'content': 'line\n$(id)'})['content'], 'line\n$(id)')
+        for bad in ({'content': 'x' * 11}, {'content': 'a\x00b'}, {'content': 5}, {}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(self.aa.ArgumentError):
+                    self.aa.validate_arguments([text], bad)
+        self.assertEqual(self.aa.stdin_parameter([path, text])['name'], 'content')
+
+    def test_path_name_pattern(self):
+        d = {'name': 'file', 'type': 'path', 'allowed_prefixes': ['/opt/'],
+             'name_pattern': r'(docker-)?compose(\.[A-Za-z0-9_-]+)?\.ya?ml'}
+        for ok in ('/opt/app/compose.yaml', '/opt/a/docker-compose.yml', '/opt/a/compose.prod.yml'):
+            self.assertEqual(self.aa.validate_arguments([d], {'file': ok})['file'], ok)
+        for bad in ('/opt/app/.env', '/opt/app/compose.yaml.bak', '/opt/app/x.yml', '/etc/compose.yml'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(self.aa.ArgumentError):
+                    self.aa.validate_arguments([d], {'file': bad})
+
+    def test_command_policy_matching(self):
+        check = self.aa.check_command_policy
+        commands = ['reboot', 'mkfs*', 'docker system prune', 'systemctl stop ssh*', 'rm']
+        paths = ['/etc/shadow', '/root/', '/home/*/.ssh/', '*/.env']
+        refused = [
+            'reboot', '/sbin/reboot', 'sudo -n reboot', 'echo hi; reboot', 'true && reboot now',
+            'x=$(reboot)', 'sh -c "reboot"', "bash -c 'echo; mkfs.ext4 /dev/sdb'",
+            'for i in 1 2; do rm -f /tmp/x; done', 'if true; then reboot; fi',
+            'docker system prune -af', 'systemctl stop sshd', 'env FOO=1 reboot',
+            'cat /etc/shadow', 'ls /root', 'ls /root/.bashrc', 'cat /home/bob/.ssh/id_rsa',
+            'cat /opt/app/.env', 'grep x --file=/etc/shadow', 'cat /etc/../etc/shadow',
+        ]
+        for command in refused:
+            with self.subTest(command=command):
+                self.assertIsNotNone(check(command, commands, paths))
+        allowed = ['docker system df', 'systemctl stop nginx', 'docker restart web', 'cat /etc/hosts',
+                   'ls /rootfs', 'echo reboot', 'cat /home/bob/notes', 'grep -r rm /var/log/syslog',
+                   'for c in a b; do docker restart "$c"; done']
+        for command in allowed:
+            with self.subTest(command=command):
+                self.assertIsNone(check(command, commands, paths))
+
+    def test_path_patterns_and_values(self):
+        denied = self.aa.path_denied
+        self.assertEqual(denied('/root', ['/root/']), '/root/')
+        self.assertEqual(denied('/root/a/b', ['/root/']), '/root/')
+        self.assertIsNone(denied('/rootkit', ['/root/']))
+        self.assertEqual(denied('/dev/sda1', ['/dev/sd*']), '/dev/sd*')
+        self.assertIsNone(denied('/etc/shadow.bak', ['/etc/shadow']))
+        v = self.aa.validate_policy_value
+        self.assertIsNone(v('command', 'docker system prune'))
+        self.assertIsNone(v('path', '*/.env'))
+        self.assertTrue(v('command', '/sbin/reboot'))
+        self.assertTrue(v('path', 'etc/shadow'))
+        self.assertTrue(v('other', 'x'))
+        self.assertTrue(v('command', ''))
+
+    def test_compose_guard(self):
+        new = self.cg.new_risky_features
+        base = 'services:\n  web:\n    image: nginx\n'
+        risky = {
+            'privileged': '    privileged: true\n',
+            'cap_add': '    cap_add: [SYS_ADMIN]\n',
+            'pid host': '    pid: host\n',
+            'network host': '    network_mode: host\n',
+            'device': '    devices: ["/dev/sda:/dev/sda"]\n',
+            'security_opt': '    security_opt: ["apparmor=unconfined"]\n',
+            'bind root': '    volumes: ["/:/host"]\n',
+            'docker socket': '    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]\n',
+            'home': '    volumes: ["~/:/h"]\n',
+            'variable': '    volumes: ["${DATA}:/d"]\n',
+            'parent': '    volumes: ["../other:/o"]\n',
+            'long bind': '    volumes:\n      - type: bind\n        source: /etc\n        target: /e\n',
+            'env_file': '    env_file: /etc/shadow\n',
+            'build': '    build: /\n',
+            'volumes_from': '    volumes_from: [db]\n',
+        }
+        for label, extra in risky.items():
+            with self.subTest(label=label):
+                self.assertTrue(new(base, base + extra))
+        safe = ['    volumes: ["./html:/usr/share/nginx/html", "data:/data", "/cache"]\n',
+                '    env_file: .env.web\n', '    build: ./app\n', '    ports: ["80:80"]\n',
+                '    network_mode: bridge\n', '    restart: unless-stopped\n']
+        for extra in safe:
+            with self.subTest(extra=extra):
+                self.assertEqual(new(base, base + extra), [])
+        top = [base + 'include: [other.yml]\n',
+               base + 'volumes:\n  data:\n    driver_opts: {type: none, o: bind, device: /}\n',
+               base + 'secrets:\n  s:\n    file: /etc/shadow\n']
+        for text in top:
+            self.assertTrue(new(base, text))
+        existing = base + '    privileged: true\n    volumes: ["/var/log:/logs"]\n'
+        self.assertEqual(new(existing, existing.replace('nginx', 'nginx:1.27')), [])
+        self.assertTrue(new('', existing))  # a new file gets nothing for free
+        self.assertTrue(new('not: [valid', existing))  # an unreadable current file grants nothing
+        with self.assertRaises(self.cg.ComposeError):
+            new(base, 'services: [')
+        with self.assertRaises(self.cg.ComposeError):
+            new(base, '- a list')
+
+    def test_default_actions_pass_default_policy(self):
+        commands = [c for c, _ in self.aa.DEFAULT_POLICY['command']]
+        paths = [p for p, _ in self.aa.DEFAULT_POLICY['path']]
+        names = [a['name'] for a in self.aa.STARTER_ACTIONS]
+        self.assertEqual(len(names), len(set(names)))
+        for spec in self.aa.STARTER_ACTIONS:
+            with self.subTest(action=spec['name']):
+                errors, _, preview = self.aa.validate_action(spec['name'], spec['command_template'],
+                                                             spec.get('parameters', []))
+                self.assertEqual(errors, [])
+                self.assertIsNone(self.aa.check_command_policy(preview, commands, paths))
+                self.assertIn(spec.get('risk', 'read'), self.aa.RISKS)
+        for name in ('server_health', 'docker_health', 'docker_restart_failed', 'compose_write'):
+            self.assertIn(name, names)
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +336,7 @@ class AgentAccessTestCase(unittest.TestCase):
         self.client = self.app.test_client()
         os.environ.pop('ALLOWED_SCAN_NETWORKS', None)
         with self.app.app_context():
-            for model in (m.ActionRun, m.AgentGrant, m.AgentToken, m.AuditEvent, m.AppSetting):
+            for model in (m.ActionRun, m.AgentGrant, m.AgentToken, m.AuditEvent, m.AppSetting, m.PolicyRule):
                 self.db.session.query(model).delete()
             self.db.session.execute(m.host_group_members.delete())
             for model in (m.Host, m.HostGroup, m.Action, m.CredentialSet, m.User):
@@ -202,6 +348,7 @@ class AgentAccessTestCase(unittest.TestCase):
             self.db.session.add_all([admin, viewer])
             self.db.session.commit()
             self.svc.seed_starter_actions()  # already seeded flag was cleared with AppSetting
+            self.svc.seed_default_policy()
 
             from encryption_utils import encrypt_data
             cred = m.CredentialSet(username='ops', auth_type='password', priority=1,
@@ -243,17 +390,31 @@ class AgentAccessTestCase(unittest.TestCase):
             agent = self.svc.load_active_agent(agent_id or self.agent_id)
             return getattr(self.svc, f'tool_{tool}')(agent, ip, *args)
 
-    def fake_ssh(self, stdout='ok\n', stderr='', exit_status=0, timed_out=False, needs_password=True):
+    def fake_ssh(self, stdout='ok\n', stderr='', exit_status=0, timed_out=False, needs_password=True,
+                 symlinks=None, files=None):
+        """Fake SSH. symlinks: {path: real path} for readlink -f; files: {path: content} for cat."""
         client = mock.MagicMock()
-        calls = {}
+        calls = {'checks': [], 'commands': []}
 
         def try_connect(ip, port, attempts, errors):
             calls['connect'] = (ip, port, attempts[0]['username'])
+            calls.setdefault('hosts', []).append(ip)
             return client, attempts[0]
 
         def run_command(c, command, timeout=None, stdin_data=None, max_bytes=None):
+            if 'readlink -f -- ' in command:
+                calls['checks'].append(command)
+                target = next((real for path, real in (symlinks or {}).items() if path in command), '')
+                return {'exit_status': 0 if target else 1, 'stdout': target + '\n' if target else '',
+                        'stderr': '', 'timed_out': False}
+            if files is not None and "cat -- " in command and 'mktemp' not in command:
+                calls['checks'].append(command)
+                content = next((text for path, text in files.items() if path in command), None)
+                return {'exit_status': 0 if content is not None else 1, 'stdout': content or '',
+                        'stderr': '' if content is not None else 'No such file', 'timed_out': False}
             calls['command'], calls['stdin'], calls['max_bytes'] = command, stdin_data, max_bytes
             calls['timeout'] = timeout
+            calls['commands'].append(command)
             return {'exit_status': exit_status, 'stdout': stdout, 'stderr': stderr, 'timed_out': timed_out}
 
         patches = [mock.patch.object(self.svc.ssh_utils, '_try_connect', side_effect=try_connect),
@@ -418,14 +579,15 @@ class AgentAccessTestCase(unittest.TestCase):
         self.assertIn('/dev/sda1', result['stdout'])
         self.assertIn('untrusted', result['note'])
         self.assertEqual(calls['connect'], ('10.0.0.11', 22, 'ops'))
-        self.assertEqual(calls['command'], 'df -h')
+        import agent_actions
+        self.assertEqual(calls['command'], agent_actions._DISK)
         self.assertIsNone(calls['stdin'])
         self.assertEqual(calls['max_bytes'], self.svc.AGENT_MAX_OUTPUT_BYTES)
         with self.app.app_context():
             run = self.db.session.get(self.models.ActionRun, result['run_id'])
             self.assertEqual((run.agent_name, run.source_ip, run.host_name, run.host_address, run.action_name),
                              ('bot1', '192.0.2.10', 'web1', '10.0.0.11', 'disk_usage'))
-            self.assertEqual(run.rendered_command, 'df -h')
+            self.assertEqual(run.rendered_command, agent_actions._DISK)
             self.assertIsNotNone(run.started_at)
             self.assertIsNotNone(run.finished_at)
         self.assertEqual(self.audit_actions(), ['run.request', 'run.finish'])
@@ -552,7 +714,8 @@ class AgentAccessTestCase(unittest.TestCase):
             ('run_action', {'host': 'db1', 'action': 'disk_usage'}),
         ])
         self.assertEqual({t.name for t in tools.tools},
-                         {'list_hosts', 'list_actions', 'run_action', 'get_run', 'list_runs'})
+                         {'list_groups', 'list_hosts', 'list_actions', 'run_action', 'run_action_on_hosts',
+                          'get_run', 'list_runs'})
         self.assertFalse(hosts.is_error)
         self.assertEqual({h['name'] for h in hosts.structured_content['hosts']}, {'web1', 'db1'})
         self.assertFalse(run.is_error)
@@ -741,6 +904,265 @@ class AgentAccessTestCase(unittest.TestCase):
         self.assertIn('web2', [h['name'] for h in self.call('list_hosts')['hosts']])
         self.client.post(f'/agents/groups/{group_id}/delete')
         self.assertEqual([h['name'] for h in self.call('list_hosts')['hosts']], ['db1'])
+
+    # -- phase 2: deny policy, write actions, stdin, compose, bulk ------------------
+
+    def add_rule(self, kind, value, scope='global', group=None, host=None):
+        m = self.models
+        with self.app.app_context():
+            rule = m.PolicyRule(kind=kind, value=value, scope=scope,
+                                host_group_id=m.HostGroup.query.filter_by(name=group).one().id if group else None,
+                                host_id=m.Host.query.filter_by(name=host).one().id if host else None)
+            self.db.session.add(rule)
+            self.db.session.commit()
+
+    def grant(self, action_name, group='web', agent_id=None, enable=True):
+        m = self.models
+        with self.app.app_context():
+            action = m.Action.query.filter_by(name=action_name).one()
+            action.enabled = enable
+            group_id = m.HostGroup.query.filter_by(name=group).one().id
+            self.db.session.add(m.AgentGrant(agent_token_id=agent_id or self.agent_id,
+                                             host_group_id=group_id, action_id=action.id))
+            self.db.session.commit()
+
+    def test_default_policy_is_seeded_once(self):
+        with self.app.app_context():
+            rules = {(r.kind, r.value) for r in self.models.PolicyRule.query}
+            self.assertIn(('command', 'reboot'), rules)
+            self.assertIn(('path', '/etc/shadow'), rules)
+            self.models.PolicyRule.query.filter_by(value='reboot').delete()
+            self.db.session.commit()
+            self.assertEqual(self.svc.seed_default_policy(), 0)
+            self.assertIsNone(self.models.PolicyRule.query.filter_by(value='reboot').first())
+
+    def test_policy_scopes(self):
+        calls = self.fake_ssh()
+        with self.app.app_context():
+            uptime = self.models.Action.query.filter_by(name='uptime_load').one()
+            uptime.enabled = True
+            self.db.session.commit()
+        self.grant('uptime_load', group='db')
+        self.add_rule('command', 'uptime', scope='group', group='db')
+        with self.assertRaisesRegex(self.svc.AgentDenied, "'uptime' is denied by policy"):
+            self.call('run_action', 'db1', 'uptime_load', {})
+        self.assertEqual(self.call('run_action', 'web1', 'uptime_load', {})['status'], 'succeeded')
+        self.add_rule('command', 'df', scope='host', host='web1')
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'denied by policy'):
+            self.call('run_action', 'web1', 'disk_usage', {})
+        self.add_rule('path', '/var/log/secure')
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'denied by policy'):
+            self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/secure'})
+        self.assertEqual(calls['commands'], ['uptime'])
+        self.assertEqual(self.audit_actions().count('agent.denied'), 3)
+
+    def test_symlink_into_denied_or_outside_folder_is_refused(self):
+        calls = self.fake_ssh(symlinks={'/var/log/link': '/etc/shadow', '/var/log/out': '/opt/app/log'})
+        result = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/link'})
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('resolves to /etc/shadow', result['error'])
+        result = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/out'})
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('must be under /var/log/', result['error'])
+        self.assertEqual(calls['commands'], [])  # tail never ran
+        self.assertTrue(all('sudo -k -S' in c for c in calls['checks']))  # checked with the action's rights
+        self.assertEqual(self.audit_actions().count('agent.denied'), 2)
+        self.assertTrue(any('event=denied' in line and 'resolves to /etc/shadow' in line
+                            for line in self.capture.lines))
+        ok = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/syslog'})
+        self.assertEqual(ok['status'], 'succeeded')
+
+    def test_write_actions_run_without_approval_when_granted(self):
+        calls = self.fake_ssh(stdout='web\n')
+        self.grant('docker_restart')
+        result = self.call('run_action', 'web1', 'docker_restart', {'container': 'web'})
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertIn('docker restart -- web', calls['command'])
+        actions = {a['name']: a for a in self.call('list_actions')['actions']}
+        self.assertEqual(actions['docker_restart']['risk'], 'write')
+        self.assertEqual(actions['docker_restart']['category'], 'Docker')
+        with self.assertRaises(self.svc.AgentDenied):
+            self.call('run_action', 'web1', 'docker_restart', {'container': '-rf'})
+
+    def test_compose_write_sends_content_on_stdin_and_hides_it(self):
+        current = 'services:\n  web:\n    image: nginx:1.26\n    environment: [DB_PASSWORD=Hunter2-Secret]\n'
+        new = current.replace('1.26', '1.27')
+        calls = self.fake_ssh(stdout='saved\n', files={'/opt/app/compose.yaml': current})
+        self.grant('compose_write')
+        result = self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/compose.yaml', 'content': new})
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.assertEqual(calls['stdin'], 'Sud0-Pa55word!\n' + new)
+        self.assertNotIn('Hunter2', calls['command'])
+        self.assertRegex(result['parameters']['content'], r'^<\d+ bytes, sha256 [0-9a-f]{16}>$')
+        with self.app.app_context():
+            run = self.db.session.get(self.models.ActionRun, result['run_id'])
+            self.assertNotIn('Hunter2', run.parameters + run.rendered_command)
+        self.assertNotIn('Hunter2', '\n'.join(self.capture.lines))
+
+    def test_compose_write_refuses_new_host_access(self):
+        current = 'services:\n  web:\n    image: nginx\n    volumes: ["/var/log/nginx:/logs"]\n'
+        calls = self.fake_ssh(files={'/opt/app/compose.yaml': current})
+        self.grant('compose_write')
+        escalate = current + '    privileged: true\n'
+        result = self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/compose.yaml', 'content': escalate})
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('privileged', result['error'])
+        mount = current.replace('"/var/log/nginx:/logs"', '"/var/log/nginx:/logs", "/:/host"')
+        result = self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/compose.yaml', 'content': mount})
+        self.assertIn('bind mount /', result['error'])
+        broken = self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/compose.yaml', 'content': 'services: ['})
+        self.assertIn('not a valid compose file', broken['error'])
+        self.assertEqual(calls['commands'], [])
+        same = self.call('run_action', 'web1', 'compose_write',
+                         {'file': '/opt/app/compose.yaml', 'content': current.replace('nginx', 'nginx:1.27')})
+        self.assertEqual(same['status'], 'succeeded')
+        with self.assertRaises(self.svc.AgentDenied):  # file name pattern
+            self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/.env', 'content': 'X=1'})
+
+    def test_bulk_run_on_group_and_hosts(self):
+        m = self.models
+        with self.app.app_context():
+            cred_id = m.CredentialSet.query.one().id
+            web = m.HostGroup.query.filter_by(name='web').one()
+            for i in range(2, 6):
+                host = m.Host(name=f'web{i}', address=f'10.0.0.{10 + i}', credential_set_id=cred_id)
+                host.groups.append(web)
+                self.db.session.add(host)
+            self.db.session.commit()
+        self.add_rule('command', 'df', scope='host', host='web3')
+        calls = self.fake_ssh(stdout='Filesystem\n' + 'x' * 5000)
+        result = self.call('run_action_on_hosts', 'disk_usage', None, 'web', None, 300)
+        self.assertEqual(result['hosts'], 5)
+        self.assertEqual(result['summary'], {'succeeded': 4, 'refused': 1})
+        by_host = {r['host']: r for r in result['results']}
+        self.assertEqual(by_host['web3']['status'], 'refused')
+        self.assertIn('[... ', by_host['web1']['stdout'])
+        self.assertLess(len(by_host['web1']['stdout']), 400)
+        self.assertEqual(sorted(calls['hosts']), ['10.0.0.11', '10.0.0.12', '10.0.0.14', '10.0.0.15'])
+        runs = self.call('list_runs', None, 100, result['batch_id'])['runs']
+        self.assertEqual(len(runs), 4)
+        self.assertTrue(all(r['batch_id'] == result['batch_id'] for r in runs))
+        full = self.call('get_run', by_host['web1']['run_id'])
+        self.assertGreater(len(full['stdout']), 5000)
+        mixed = self.call('run_action_on_hosts', 'disk_usage', ['web1', 'db1', 'nohost'], None, None, 2000)
+        self.assertEqual({r['host']: r['status'] for r in mixed['results']},
+                         {'web1': 'succeeded', 'db1': 'refused', 'nohost': 'refused'})
+        actions = self.audit_actions()
+        self.assertEqual(actions.count('run.batch'), 2)
+        self.assertNotIn('run.request', actions)  # bulk runs are not audited one by one
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'no grant for this action on group db'):
+            self.call('run_action_on_hosts', 'disk_usage', None, 'db', None, 2000)
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'give hosts'):
+            self.call('run_action_on_hosts', 'disk_usage', [], None, None, 2000)
+        with mock.patch.object(self.svc, 'AGENT_MAX_HOSTS_PER_CALL', 3):
+            with self.assertRaisesRegex(self.svc.AgentDenied, 'too many hosts'):
+                self.call('run_action_on_hosts', 'disk_usage', None, 'web', None, 2000)
+
+    def test_list_groups_and_paged_hosts(self):
+        groups = {g['name']: g for g in self.call('list_groups')['groups']}
+        self.assertEqual(groups['web']['actions'], ['disk_usage', 'tail_log'])
+        self.assertEqual(groups['db']['hosts'], 1)
+        page = self.call('list_hosts', None, 1, 1)
+        self.assertEqual((page['total'], len(page['hosts'])), (2, 1))
+        self.assertEqual([h['name'] for h in self.call('list_hosts', 'db', 200, 0)['hosts']], ['db1'])
+
+    def test_upgrade_from_phase1_seeds_new_actions_only(self):
+        m = self.models
+        with self.app.app_context():
+            m.AppSetting.query.delete()
+            m.AgentGrant.query.delete()
+            m.Action.query.filter(m.Action.name.notin_(['disk_usage', 'tail_log'])).delete()
+            m.Action.query.filter_by(name='tail_log').one().category = None
+            self.db.session.commit()
+            m.set_setting(self.svc.STARTER_SEEDED_KEY, 'yes')  # a phase 1 installation
+            created = self.svc.seed_starter_actions()
+            names = {a.name for a in m.Action.query}
+            self.assertIn('server_health', names)
+            self.assertIn('compose_write', names)
+            self.assertNotIn('os_release', names)  # deleted by the admin in phase 1: stays deleted
+            new_names = {a['name'] for a in self.aa_starter()} - set(self.phase1())
+            self.assertEqual(created, len(new_names))
+            self.assertEqual(m.Action.query.filter_by(name='tail_log').one().category, 'Logs')
+            self.assertFalse(m.Action.query.filter_by(name='server_health').one().enabled)
+            self.assertEqual(self.svc.seed_starter_actions(), 0)
+
+    def aa_starter(self):
+        import agent_actions
+        return agent_actions.STARTER_ACTIONS
+
+    def phase1(self):
+        import agent_actions
+        return agent_actions.PHASE1_STARTER_NAMES
+
+    def test_policy_page(self):
+        self.login()
+        with self.app.app_context():
+            group_id = self.models.HostGroup.query.filter_by(name='db').one().id
+        self.assertEqual(self.client.get('/agents/policy').status_code, 200)
+        self.client.post('/agents/policy', data={'kind': 'command', 'value': ' docker   compose  restart ',
+                                                 'scope': 'group', 'host_group_id': str(group_id)})
+        self.client.post('/agents/policy', data={'kind': 'path', 'value': 'relative/path', 'scope': 'global'})
+        self.client.post('/agents/policy', data={'kind': 'path', 'value': '/srv/x', 'scope': 'host', 'host_id': '999'})
+        with self.app.app_context():
+            rule = self.models.PolicyRule.query.filter_by(value='docker compose restart').one()
+            self.assertEqual(rule.scope_label(), 'group db')
+            self.assertIsNone(self.models.PolicyRule.query.filter_by(value='relative/path').first())
+            self.assertIsNone(self.models.PolicyRule.query.filter_by(value='/srv/x').first())
+            rule_id = rule.id
+        self.client.post(f'/agents/policy/{rule_id}/delete')
+        self.assertEqual(self.audit_actions()[-2:], ['policy.create', 'policy.delete'])
+        self.login('viewer', base.VIEWER_PASSWORD)
+        self.assertEqual(self.client.post('/agents/policy', data={'kind': 'command', 'value': 'x'}).status_code, 302)
+
+    def test_action_form_refuses_global_policy_conflict_and_saves_risk(self):
+        self.login()
+        form = {'name': 'list_cron', 'title': 'Cron', 'command_template': 'crontab -l', 'parameters': '[]',
+                'timeout_seconds': '30', 'risk': 'write', 'category': 'Power'}
+        page = self.client.post('/agents/actions/new', data=form).get_data(as_text=True)
+        self.assertIn('conflicts with the deny policy', page)
+        form.update(name='restart_nginx', command_template='systemctl restart nginx')
+        self.assertEqual(self.client.post('/agents/actions/new', data=form).status_code, 302)
+        with self.app.app_context():
+            action = self.models.Action.query.filter_by(name='restart_nginx').one()
+            self.assertEqual((action.risk, action.category), ('write', 'Power'))
+
+    def test_setup_page_and_skill_download(self):
+        import io
+        import re
+        import zipfile
+        self.login()
+        page = self.client.get('/agents/setup').get_data(as_text=True)
+        self.assertIn('http://localhost:8765/mcp', page)
+        response = self.client.get('/agents/skill.zip')
+        self.assertEqual(response.status_code, 200)
+        archive = zipfile.ZipFile(io.BytesIO(response.data))
+        self.assertEqual(archive.namelist(), ['subnet-whisperer/SKILL.md'])
+        text = archive.read('subnet-whisperer/SKILL.md').decode()
+        front = re.match(r'^---\n(.*?)\n---\n', text, re.S).group(1)
+        import yaml
+        meta = yaml.safe_load(front)
+        self.assertEqual(meta['name'], 'subnet-whisperer')  # must match the folder name
+        self.assertRegex(meta['name'], r'^[a-z0-9]+(-[a-z0-9]+)*$')
+        self.assertLessEqual(len(meta['description']), 1024)
+        self.assertLessEqual(len(meta.get('compatibility', '')), 500)
+        for tool in ('list_groups', 'run_action_on_hosts', 'get_run'):
+            self.assertIn(tool, text)
+
+    def test_mcp_skill_resource(self):
+        import httpx2
+        from mcp.client import Client
+        from mcp.client.streamable_http import streamable_http_client
+        url = f'http://127.0.0.1:{self.port}/mcp'
+
+        async def go():
+            headers = {'Authorization': f'Bearer {self.token}'}
+            async with Client(streamable_http_client(url, http_client=httpx2.AsyncClient(headers=headers))) as c:
+                resources = await c.list_resources()
+                content = await c.read_resource('skill://subnet-whisperer/SKILL.md')
+                return resources, content
+        resources, content = asyncio.run(go())
+        self.assertIn('skill://subnet-whisperer/SKILL.md', [str(r.uri) for r in resources.resources])
+        self.assertIn('name: subnet-whisperer', content.contents[0].text)
 
 
 if __name__ == '__main__':
