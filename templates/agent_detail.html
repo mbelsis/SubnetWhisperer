@@ -1,0 +1,89 @@
+{% extends 'base.html' %}
+{% block title %}Agent {{ agent.name }}{% endblock %}
+{% block content %}
+{% set st = agent.status(now) %}
+<div class="d-flex align-items-center mb-3">
+    <h1 class="me-3"><i class="fas fa-robot me-2"></i> {{ agent.name }}</h1>
+    <span class="badge bg-{{ 'success' if st == 'active' else 'secondary' }} fs-6">{{ st }}</span>
+    <div class="ms-auto">
+        <a class="btn btn-outline-secondary" href="{{ url_for('agent_activity', agent=agent.name) }}"><i class="fas fa-list-check me-1"></i> Activity</a>
+        <a class="btn btn-outline-secondary" href="{{ url_for('audit_log', action='agent.denied', actor='agent:' ~ agent.name) }}">Refusals</a>
+        <a class="btn btn-outline-secondary" href="{{ url_for('agents') }}">Back</a>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header">Grants: which actions this agent may run on which host groups</div>
+    <div class="card-body">
+        {% if not groups or not actions %}
+        <p class="text-muted mb-0">Add <a href="{{ url_for('agent_hosts') }}">host groups</a> and <a href="{{ url_for('agent_actions') }}">actions</a> first.</p>
+        {% else %}
+        <form method="POST" action="{{ url_for('agent_grants', agent_id=agent.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="table-responsive">
+            <table class="table table-sm align-middle">
+                <thead><tr><th>Action</th>{% for g in groups %}<th class="text-center">{{ g.name }}<br><small class="text-muted">{{ g.hosts|length }} host{{ '' if g.hosts|length == 1 else 's' }}</small></th>{% endfor %}</tr></thead>
+                <tbody>
+                {% for a in actions %}
+                <tr>
+                    <td>{{ a.name }} {% if a.risk == 'write' %}<span class="badge bg-danger">write</span>{% endif %} {% if a.exempt_paths() %}<span class="badge bg-primary" title="{{ a.exempt_paths()|join(', ') }}">policy exempt</span>{% endif %} {% if a.use_sudo %}<span class="badge bg-warning text-dark">root</span>{% endif %}
+                        {% if not a.enabled %}<span class="badge bg-secondary">disabled</span>{% endif %}</td>
+                    {% for g in groups %}
+                    <td class="text-center"><input class="form-check-input" type="checkbox" name="grant" value="{{ g.id }}:{{ a.id }}" {% if (g.id, a.id) in granted %}checked{% endif %} aria-label="{{ a.name }} on {{ g.name }}"></td>
+                    {% endfor %}
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            </div>
+            <p class="form-text">Disabled actions stay granted but cannot be run until they are enabled. Write actions change servers without asking anyone: grant them only on groups where that is acceptable, and use the <a href="{{ url_for('agent_policy') }}">deny policy</a> for what must never happen.</p>
+            <button class="btn btn-primary">Save grants</button>
+        </form>
+        {% endif %}
+    </div>
+</div>
+
+<div class="row">
+<div class="col-lg-6 mb-4"><div class="card h-100">
+    <div class="card-header">Token and limits</div>
+    <div class="card-body">
+        <dl class="row mb-3">
+            <dt class="col-5">Token</dt><dd class="col-7"><code>{{ agent.token_prefix }}…</code></dd>
+            <dt class="col-5">Created (UTC)</dt><dd class="col-7">{{ agent.created_at.strftime('%Y-%m-%d %H:%M') if agent.created_at else '-' }}</dd>
+            <dt class="col-5">Expires (UTC)</dt><dd class="col-7">{{ agent.expires_at.strftime('%Y-%m-%d %H:%M') if agent.expires_at else 'never' }}</dd>
+            <dt class="col-5">Last used (UTC)</dt><dd class="col-7">{{ agent.last_used_at.strftime('%Y-%m-%d %H:%M') if agent.last_used_at else '-' }}</dd>
+            {% if agent.revoked_at %}<dt class="col-5">Revoked (UTC)</dt><dd class="col-7">{{ agent.revoked_at.strftime('%Y-%m-%d %H:%M') }}</dd>{% endif %}
+        </dl>
+        <form method="POST" action="{{ url_for('agent_settings', agent_id=agent.id) }}" class="row g-2">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="col-12"><label class="form-label" for="nets">Allowed source networks</label>
+                <input class="form-control" id="nets" name="allowed_source_networks" value="{{ agent.allowed_source_networks or '' }}" placeholder="empty = anywhere"></div>
+            <div class="col-6"><label class="form-label" for="rate">Calls per minute</label>
+                <input class="form-control" id="rate" name="rate_limit_per_minute" type="number" min="1" max="1000" value="{{ agent.rate_limit_per_minute }}"></div>
+            <div class="col-6"><label class="form-label" for="conc">Parallel runs</label>
+                <input class="form-control" id="conc" name="max_concurrent_runs" type="number" min="1" max="20" value="{{ agent.max_concurrent_runs }}"></div>
+            <div class="col-12"><button class="btn btn-outline-primary">Save limits</button></div>
+        </form>
+        <hr>
+        <div class="d-flex gap-2">
+        {% if not agent.revoked_at %}
+        <form method="POST" action="{{ url_for('agent_revoke', agent_id=agent.id) }}" onsubmit="return confirm('Revoke this token? The agent stops working immediately.');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-outline-danger">Revoke token</button>
+        </form>
+        {% endif %}
+        <form method="POST" action="{{ url_for('agent_delete', agent_id=agent.id) }}" onsubmit="return confirm('Delete this agent and its grants? Its runs stay in the activity log.');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-danger">Delete agent</button>
+        </form>
+        </div>
+    </div>
+</div></div>
+<div class="col-lg-6 mb-4"><div class="card h-100">
+    <div class="card-header">Recent runs</div>
+    <div class="card-body p-0">
+        {% include 'agent_runs_table.html' %}
+    </div>
+</div></div>
+</div>
+{% endblock %}

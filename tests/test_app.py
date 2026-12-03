@@ -37,6 +37,10 @@ def load_app_with_temp_db():
         "retention",
         "migrations",
         "migrations.schema",
+        "agent_actions",
+        "agent_service",
+        "agent_admin",
+        "mcp_server",
     ]
     for module_name in modules_to_clear:
         sys.modules.pop(module_name, None)

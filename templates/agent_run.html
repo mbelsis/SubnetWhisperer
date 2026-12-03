@@ -1,0 +1,24 @@
+{% extends 'base.html' %}
+{% block title %}Agent run {{ run.id }}{% endblock %}
+{% block content %}
+<div class="d-flex align-items-center mb-3">
+    <h1 class="me-3">Run #{{ run.id }}</h1>
+    <span class="badge bg-{{ {'succeeded': 'success', 'failed': 'danger', 'timed_out': 'warning', 'running': 'info', 'refused': 'dark'}.get(run.status, 'secondary') }} fs-6">{{ run.status }}</span>
+    <a class="btn btn-outline-secondary ms-auto" href="{{ url_for('agent_activity') }}">Back</a>
+</div>
+<div class="card mb-3"><div class="card-body">
+<dl class="row mb-0">
+    <dt class="col-sm-3">Agent</dt><dd class="col-sm-9">{{ run.agent_name }} <span class="text-muted">from {{ run.source_ip or '-' }}</span></dd>
+    <dt class="col-sm-3">Host</dt><dd class="col-sm-9">{{ run.host_name }} <span class="text-muted">({{ run.host_address }})</span></dd>
+    <dt class="col-sm-3">Action</dt><dd class="col-sm-9">{{ run.action_name }}</dd>
+    <dt class="col-sm-3">Parameters</dt><dd class="col-sm-9"><code>{{ run.parameters }}</code></dd>
+    <dt class="col-sm-3">Command sent</dt><dd class="col-sm-9"><code>{{ run.rendered_command }}</code></dd>
+    <dt class="col-sm-3">Requested (UTC)</dt><dd class="col-sm-9">{{ run.requested_at }}</dd>
+    <dt class="col-sm-3">Finished (UTC)</dt><dd class="col-sm-9">{{ run.finished_at or '-' }}{% if run.duration() is not none %} ({{ '%.1f'|format(run.duration()) }} s){% endif %}</dd>
+    <dt class="col-sm-3">Exit status</dt><dd class="col-sm-9">{{ run.exit_status if run.exit_status is not none else '-' }}{% if run.truncated %} <span class="badge bg-warning text-dark">output truncated</span>{% endif %}</dd>
+    {% if run.error_message %}<dt class="col-sm-3">Error</dt><dd class="col-sm-9 text-danger">{{ run.error_message }}</dd>{% endif %}
+</dl>
+</div></div>
+<div class="card mb-3"><div class="card-header">stdout</div><div class="card-body"><pre class="mb-0" style="max-height: 32rem; overflow: auto;">{{ run.stdout or '' }}</pre></div></div>
+<div class="card"><div class="card-header">stderr</div><div class="card-body"><pre class="mb-0" style="max-height: 16rem; overflow: auto;">{{ run.stderr or '' }}</pre></div></div>
+{% endblock %}

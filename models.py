@@ -390,6 +390,237 @@ class ScheduledScan(db.Model):
         return next_run
 
 
+
+# ---------------------------------------------------------------------------
+# Agent access (MCP). See docs/design/mcp-agent-access.md
+# ---------------------------------------------------------------------------
+
+host_group_members = db.Table(
+    'host_group_members',
+    db.Column('host_id', db.Integer, db.ForeignKey('hosts.id'), primary_key=True),
+    db.Column('host_group_id', db.Integer, db.ForeignKey('host_groups.id'), primary_key=True)
+)
+
+
+class HostGroup(db.Model):
+    __tablename__ = 'host_groups'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(64), unique=True, nullable=False)
+    description = db.Column(db.String(255))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    hosts = db.relationship('Host', secondary=host_group_members, back_populates='groups',
+                            order_by='Host.name')
+
+
+class Host(db.Model):
+    """A named server agents can act on. Uses exactly one saved credential set."""
+    __tablename__ = 'hosts'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(64), unique=True, nullable=False)
+    address = db.Column(db.String(64), nullable=False)
+    port = db.Column(db.Integer, default=22, nullable=False)
+    credential_set_id = db.Column(db.Integer, db.ForeignKey('credential_sets.id'), nullable=False)
+    description = db.Column(db.String(255))
+    enabled = db.Column(db.Boolean, default=True, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    credential_set = db.relationship('CredentialSet')
+    groups = db.relationship('HostGroup', secondary=host_group_members, back_populates='hosts',
+                             order_by='HostGroup.name')
+
+
+class Action(db.Model):
+    """An admin-defined command template with typed parameters that agents may run."""
+    __tablename__ = 'actions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(64), unique=True, nullable=False)  # slug used by agents
+    title = db.Column(db.String(120), nullable=False)
+    description = db.Column(db.Text)  # shown to the agent
+    command_template = db.Column(db.Text, nullable=False)
+    parameters = db.Column(db.Text, default='[]', nullable=False)  # JSON list of definitions
+    use_sudo = db.Column(db.Boolean, default=False, nullable=False)
+    risk = db.Column(db.String(10), default='read', nullable=False)  # read | write
+    category = db.Column(db.String(64))  # groups actions in the UI and for agents
+    timeout_seconds = db.Column(db.Integer, default=30, nullable=False)
+    max_output_bytes = db.Column(db.Integer)  # optional, below AGENT_MAX_OUTPUT_BYTES
+    enabled = db.Column(db.Boolean, default=False, nullable=False)
+    # JSON list of deny-policy path rules this (read) action may still use, e.g. /root/.ssh/
+    policy_exempt_paths = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def parameter_definitions(self):
+        loaded = _load_json(self.parameters)
+        return loaded if isinstance(loaded, list) else []
+
+    def exempt_paths(self):
+        """Policy exemptions; they only ever apply to read actions."""
+        loaded = _load_json(self.policy_exempt_paths)
+        if self.risk != 'read' or not isinstance(loaded, list):
+            return []
+        return [p for p in loaded if isinstance(p, str)]
+
+
+class AgentToken(db.Model):
+    """An AI agent's credential for the MCP server. Only the SHA-256 hash is stored."""
+    __tablename__ = 'agent_tokens'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(64), unique=True, nullable=False)
+    token_hash = db.Column(db.String(64), unique=True, nullable=False)
+    token_prefix = db.Column(db.String(16), nullable=False)  # shown to recognise the token
+    created_by_id = db.Column(db.Integer)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    expires_at = db.Column(db.DateTime)
+    last_used_at = db.Column(db.DateTime)
+    revoked_at = db.Column(db.DateTime)
+    allowed_source_networks = db.Column(db.Text)  # optional CIDR list
+    rate_limit_per_minute = db.Column(db.Integer, default=30, nullable=False)
+    max_concurrent_runs = db.Column(db.Integer, default=2, nullable=False)
+
+    grants = db.relationship('AgentGrant', cascade='all, delete-orphan', backref='agent_token')
+
+    @property
+    def actor(self):
+        return f"agent:{self.name}"
+
+    def status(self, now=None):
+        now = now or datetime.utcnow()
+        if self.revoked_at:
+            return 'revoked'
+        if self.expires_at and self.expires_at <= now:
+            return 'expired'
+        return 'active'
+
+
+class AgentGrant(db.Model):
+    """Agent may run action on every host of host group."""
+    __tablename__ = 'agent_grants'
+
+    agent_token_id = db.Column(db.Integer, db.ForeignKey('agent_tokens.id'), primary_key=True)
+    host_group_id = db.Column(db.Integer, db.ForeignKey('host_groups.id'), primary_key=True)
+    action_id = db.Column(db.Integer, db.ForeignKey('actions.id'), primary_key=True)
+
+
+class ActionRun(db.Model):
+    """One action run by an agent on one host: the full record of who, what, where and the outcome."""
+    __tablename__ = 'action_runs'
+
+    id = db.Column(db.Integer, primary_key=True)
+    agent_token_id = db.Column(db.Integer, index=True)
+    agent_name = db.Column(db.String(64), nullable=False)  # kept if the token is deleted
+    source_ip = db.Column(db.String(64))
+    action_id = db.Column(db.Integer)
+    action_name = db.Column(db.String(64), nullable=False)
+    host_id = db.Column(db.Integer)
+    host_name = db.Column(db.String(64), nullable=False)
+    host_address = db.Column(db.String(64))
+    parameters = db.Column(db.Text)  # JSON of validated values
+    rendered_command = db.Column(db.Text)  # exactly what was sent (masked)
+    # running, succeeded, failed, timed_out, refused (stopped by policy after it was requested)
+    status = db.Column(db.String(20), nullable=False, index=True)
+    batch_id = db.Column(db.String(32), index=True)  # set for runs started together by run_action_on_hosts
+    exit_status = db.Column(db.Integer)
+    stdout = db.Column(db.Text)
+    stderr = db.Column(db.Text)
+    truncated = db.Column(db.Boolean, default=False)
+    error_message = db.Column(db.Text)
+    requested_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    started_at = db.Column(db.DateTime)
+    finished_at = db.Column(db.DateTime)
+
+    def duration(self):
+        if self.started_at and self.finished_at:
+            return (self.finished_at - self.started_at).total_seconds()
+        return None
+
+    def to_dict(self, include_output=True):
+        data = {
+            'run_id': self.id,
+            'batch_id': self.batch_id,
+            'agent': self.agent_name,
+            'source_ip': self.source_ip,
+            'host': self.host_name,
+            'host_address': self.host_address,
+            'action': self.action_name,
+            'parameters': _load_json(self.parameters) or {},
+            'command': self.rendered_command,
+            'status': self.status,
+            'exit_status': self.exit_status,
+            'error': self.error_message,
+            'truncated': bool(self.truncated),
+            'requested_at': _iso(self.requested_at),
+            'started_at': _iso(self.started_at),
+            'finished_at': _iso(self.finished_at),
+            'duration_seconds': self.duration(),
+        }
+        if include_output:
+            data['stdout'] = self.stdout or ''
+            data['stderr'] = self.stderr or ''
+        return data
+
+
+class PolicyRule(db.Model):
+    """Deny policy: a command or path agents may never use, everywhere, in a host group or on one host."""
+    __tablename__ = 'policy_rules'
+
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String(10), nullable=False)  # command | path
+    value = db.Column(db.String(255), nullable=False)
+    scope = db.Column(db.String(10), default='global', nullable=False)  # global | group | host
+    host_group_id = db.Column(db.Integer, db.ForeignKey('host_groups.id'))
+    host_id = db.Column(db.Integer, db.ForeignKey('hosts.id'))
+    description = db.Column(db.String(255))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    host_group = db.relationship('HostGroup')
+    host = db.relationship('Host')
+
+    def scope_label(self):
+        if self.scope == 'group':
+            return f"group {self.host_group.name}" if self.host_group else 'group ?'
+        if self.scope == 'host':
+            return f"host {self.host.name}" if self.host else 'host ?'
+        return 'all hosts'
+
+
+class AppSetting(db.Model):
+    """Small key/value store for settings changed at run time (e.g. the MCP kill switch)."""
+    __tablename__ = 'app_settings'
+
+    key = db.Column(db.String(64), primary_key=True)
+    value = db.Column(db.Text)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+def get_setting(key, default=None):
+    row = db.session.get(AppSetting, key)
+    return row.value if row is not None else default
+
+
+def set_setting(key, value):
+    row = db.session.get(AppSetting, key)
+    if row is None:
+        row = AppSetting(key=key)
+        db.session.add(row)
+    row.value = value
+    db.session.commit()
+
+
+def purge_old_action_runs(days, now=None):
+    """Delete finished agent runs older than `days` days. Returns the number removed."""
+    if not days or days <= 0:
+        return 0
+    cutoff = (now or datetime.utcnow()) - timedelta(days=days)
+    result = db.session.execute(ActionRun.__table__.delete().where(
+        ActionRun.requested_at < cutoff, ActionRun.status.notin_(('running', 'pending_approval'))))
+    db.session.commit()
+    return result.rowcount or 0
+
 def fail_stale_scan_sessions(now=None):
     """Mark scans that stopped sending heartbeats (app restart or crash) as failed.
 

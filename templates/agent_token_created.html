@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% block title %}Agent token created{% endblock %}
+{% block content %}
+<h1><i class="fas fa-key me-2"></i> Token for {{ agent.name }}</h1>
+<div class="alert alert-warning"><strong>Copy this token now.</strong> It is not stored and cannot be shown again; only its hash is kept. If it is lost, delete the agent and create a new one.</div>
+<div class="card mb-3"><div class="card-body">
+    <div class="input-group">
+        <input id="token" class="form-control font-monospace" value="{{ token }}" readonly>
+        <button class="btn btn-outline-secondary" type="button" onclick="navigator.clipboard.writeText(document.getElementById('token').value)"><i class="fas fa-copy"></i> Copy</button>
+    </div>
+</div></div>
+<div class="card mb-3"><div class="card-header">Connect an agent</div><div class="card-body">
+    <p>The MCP server runs as its own process (<code>python mcp_server.py</code>, or the <code>mcp</code> service in docker compose). Example for Claude Code:</p>
+    <pre class="mb-0"><code>claude mcp add --transport http subnet-whisperer http://&lt;mcp-host&gt;:8765/mcp \
+  --header "Authorization: Bearer &lt;token&gt;"</code></pre>
+</div></div>
+<a class="btn btn-primary" href="{{ url_for('agent_detail', agent_id=agent.id) }}">Next: grant actions</a>
+{% endblock %}

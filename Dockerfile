@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Pinned uv binary, used only to export the lock file
-COPY --from=ghcr.io/astral-sh/uv:0.5.11 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.12 /uv /usr/local/bin/uv
 
 WORKDIR /build
 COPY pyproject.toml uv.lock ./
@@ -54,7 +54,8 @@ RUN mkdir -p instance logs && chown -R appuser:appuser instance logs
 
 USER appuser
 
-EXPOSE 5000
+# 5000: web app; 8765: MCP server (python mcp_server.py, the 'mcp' compose service)
+EXPOSE 5000 8765
 
 # One worker process so only one scheduler runs per container (scheduled runs
 # are also claimed atomically in the database). Threads handle concurrency.

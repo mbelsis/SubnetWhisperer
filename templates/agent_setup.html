@@ -1,0 +1,32 @@
+{% extends 'base.html' %}
+{% block title %}Agent setup{% endblock %}
+{% block content %}
+<h1><i class="fas fa-plug me-2"></i> Agent setup</h1>
+<p class="lead">Connect an AI agent to the MCP server and give it the Subnet Whisperer skill, so it knows how to work with hosts, actions and the deny policy.</p>
+
+<div class="card mb-4"><div class="card-header">1. Start the MCP server</div><div class="card-body">
+    <pre class="mb-0"><code>docker compose --profile mcp up -d web mcp     # Docker
+python3 mcp_server.py                          # local install</code></pre>
+</div></div>
+
+<div class="card mb-4"><div class="card-header">2. Create a token and grant actions</div><div class="card-body">
+    On <a href="{{ url_for('agents') }}">Agents</a>, create a token for the agent and tick which actions it may run on which host groups. Enable the <a href="{{ url_for('agent_actions') }}">actions</a> you want to offer, and review the <a href="{{ url_for('agent_policy') }}">deny policy</a>.
+</div></div>
+
+<div class="card mb-4"><div class="card-header">3. Connect the agent</div><div class="card-body">
+    <p>The MCP endpoint is probably <code>{{ mcp_url }}</code> (same host as this page, port <code>MCP_PORT</code>). For Claude Code:</p>
+    <pre><code>claude mcp add --transport http subnet-whisperer {{ mcp_url }} \
+  --header "Authorization: Bearer &lt;token&gt;"</code></pre>
+    <p class="mb-0">Other MCP clients: a "Streamable HTTP" server with the header <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+</div></div>
+
+<div class="card mb-4"><div class="card-header d-flex align-items-center">4. Install the Agent Skill
+    <a class="btn btn-sm btn-primary ms-auto" href="{{ url_for('agent_skill_download') }}"><i class="fas fa-download me-1"></i> Download skill (.zip)</a></div>
+<div class="card-body">
+    <p>The skill teaches the agent the workflow: discover groups and actions, run on many hosts at once, read before writing, respect refusals, and playbooks for server health, Docker and Docker Compose. Unzip it into the agent's skills folder, for example:</p>
+    <pre><code>unzip subnet-whisperer-skill.zip -d ~/.claude/skills/        # Claude Code, all projects
+unzip subnet-whisperer-skill.zip -d .claude/skills/          # one project</code></pre>
+    <p>The MCP server also offers it as the resource <code>skill://subnet-whisperer/SKILL.md</code>, and its instructions point the agent there.</p>
+    <details><summary>Show SKILL.md</summary><pre class="mt-2" style="max-height: 30rem; overflow: auto;">{{ skill }}</pre></details>
+</div></div>
+{% endblock %}

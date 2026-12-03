@@ -1,0 +1,1415 @@
+"""Tests for agent access through MCP: actions, authorisation, limits, logging, MCP endpoint, admin pages."""
+import asyncio
+import json
+import logging
+import os
+import socket
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+import test_app as base
+
+
+# ---------------------------------------------------------------------------
+# Pure: templates, parameters, rendering (no database)
+# ---------------------------------------------------------------------------
+
+class AgentActionsTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib
+        import sys
+        sys.modules.pop('agent_actions', None)
+        cls.aa = importlib.import_module('agent_actions')
+
+    def test_template_placeholders_must_be_separate_unquoted_words(self):
+        parse = self.aa.parse_template
+        self.assertEqual(parse('tail -n {lines} -- {file}')[1], [])
+        self.assertTrue(parse("grep '{pattern}' /var/log/syslog")[1])
+        self.assertTrue(parse('grep "{pattern}" /var/log/syslog')[1])
+        self.assertTrue(parse('cat /var/log/{file}')[1])
+        self.assertTrue(parse('cat {file}.log')[1])
+        self.assertTrue(parse("echo 'unbalanced")[1])
+        self.assertTrue(parse('echo {Bad}')[1])
+        self.assertTrue(parse('echo }')[1])
+        self.assertTrue(parse('df -h\nrm -rf /')[1])
+        segments, errors = parse("awk '{{print $1}}' /etc/hostname")
+        self.assertEqual(errors, [])
+        self.assertEqual(self.aa.render_command("awk '{{print $1}}' /etc/hostname", {}),
+                         "awk '{print $1}' /etc/hostname")
+
+    def test_render_quotes_every_value(self):
+        render = self.aa.render_command
+        self.assertEqual(render('tail -n {lines} -- {file}', {'lines': 5, 'file': '/var/log/my app.log'}),
+                         "tail -n 5 -- '/var/log/my app.log'")
+        self.assertEqual(render('echo {x}', {'x': "a'; rm -rf / #"}), "echo 'a'\"'\"'; rm -rf / #'")
+        self.assertEqual(render('echo {x}', {'x': '$(id)'}), "echo '$(id)'")
+
+    def test_parameter_validation(self):
+        defs = [
+            {'name': 'service', 'type': 'enum', 'values': ['nginx', 'cron']},
+            {'name': 'lines', 'type': 'int', 'min': 1, 'max': 500, 'default': 100},
+            {'name': 'file', 'type': 'path', 'allowed_prefixes': ['/var/log/']},
+            {'name': 'unit', 'type': 'pattern', 'regex': '[a-z0-9@._-]+', 'max_length': 20},
+        ]
+        self.assertEqual(self.aa.validate_parameter_definitions(defs), [])
+        ok = dict(service='nginx', file='/var/log/syslog', unit='ssh.service')
+        values = self.aa.validate_arguments(defs, ok)
+        self.assertEqual(values['lines'], 100)
+        self.assertEqual(self.aa.validate_arguments(defs, {**ok, 'lines': '7'})['lines'], 7)
+        bad = [
+            {**ok, 'service': 'nginx; id'},
+            {**ok, 'service': 'NGINX'},
+            {**ok, 'lines': 0}, {**ok, 'lines': 501}, {**ok, 'lines': True}, {**ok, 'lines': 1.5},
+            {**ok, 'file': '/var/log/../../etc/shadow'}, {**ok, 'file': '/var/logs/x'},
+            {**ok, 'file': 'var/log/syslog'}, {**ok, 'file': '/var/log//syslog'},
+            {**ok, 'file': '/var/log/syslog\nid'}, {**ok, 'file': '/etc/shadow'},
+            {**ok, 'unit': '-rf'}, {**ok, 'unit': 'a b'}, {**ok, 'unit': '$(id)'}, {**ok, 'unit': 'x' * 21},
+            {**ok, 'extra': 1}, {'file': '/var/log/syslog', 'unit': 'x'},
+        ]
+        for arguments in bad:
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(self.aa.ArgumentError):
+                    self.aa.validate_arguments(defs, arguments)
+        with self.assertRaises(self.aa.ArgumentError):
+            self.aa.validate_arguments(defs, ['not', 'a', 'dict'])
+
+    def test_parameter_definition_errors(self):
+        check = self.aa.validate_parameter_definitions
+        self.assertTrue(check({}))
+        self.assertTrue(check([{'name': 'x', 'type': 'texty'}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'text', 'max_length': 0}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'text', 'check': 'yaml'}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'text', 'check': 'compose'}]))  # needs one path
+        self.assertTrue(check([{'name': 'x', 'type': 'path', 'allowed_prefixes': ['/a/'], 'name_pattern': '('}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'enum', 'values': []}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'int', 'min': 5, 'max': 1}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'path', 'allowed_prefixes': ['/var/log']}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'path', 'allowed_prefixes': ['/var/../etc/']}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'pattern', 'regex': '('}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'enum', 'values': ['a'], 'default': 'b'}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'enum', 'values': ['a'], 'shell': True}]))
+        self.assertTrue(check([{'name': 'x', 'type': 'enum', 'values': ['a']},
+                               {'name': 'x', 'type': 'enum', 'values': ['a']}]))
+
+    def test_validate_action(self):
+        defs = [{'name': 'file', 'type': 'path', 'allowed_prefixes': ['/var/log/']}]
+        errors, warnings, preview = self.aa.validate_action('tail_log', 'tail -- {file}', defs)
+        self.assertEqual(errors, [])
+        self.assertEqual(preview, 'tail -- /var/log/example')
+        self.assertTrue(self.aa.validate_action('tail_log', 'tail -- {other}', defs)[0])
+        self.assertTrue(self.aa.validate_action('tail_log', 'tail /var/log/syslog', defs)[0])
+        self.assertTrue(self.aa.validate_action('Bad Name', 'df -h', [])[0])
+        blocked = self.aa.validate_action('wipe', 'rm -rf /', [])[0]
+        self.assertTrue(any('always-blocked' in e for e in blocked))
+        self.assertTrue(self.aa.validate_action('fmt', 'mkfs.ext4 /dev/sda1', [])[0])
+        _, warnings, _ = self.aa.validate_action('pipe', 'ps aux | head -n 20', [])
+        self.assertTrue(any('shell operators' in w for w in warnings))
+        _, warnings, _ = self.aa.validate_action(
+            'finder', 'find -- {file}', [{'name': 'file', 'type': 'path', 'allowed_prefixes': ['/var/log/']}])
+        self.assertTrue(any('find' in w for w in warnings))
+
+    def test_wrap_sudo(self):
+        self.assertEqual(self.aa.wrap_sudo("tail -- '/var/log/a b'", True),
+                         "sudo -k -S -p '' sh -c 'tail -- '\"'\"'/var/log/a b'\"'\"''")
+        self.assertEqual(self.aa.wrap_sudo('df -h', False), "sudo -n sh -c 'df -h'")
+
+    def test_starter_actions_are_valid(self):
+        for spec in self.aa.STARTER_ACTIONS:
+            with self.subTest(action=spec['name']):
+                errors, _, _ = self.aa.validate_action(spec['name'], spec['command_template'],
+                                                       spec.get('parameters', []))
+                self.assertEqual(errors, [])
+
+
+class PolicyAndComposeTestCase(unittest.TestCase):
+    """Phase 2 pure logic: template rules, stdin text, deny policy matching, compose guard."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib
+        import sys
+        for name in ('agent_actions', 'compose_guard'):
+            sys.modules.pop(name, None)
+        cls.aa = importlib.import_module('agent_actions')
+        cls.cg = importlib.import_module('compose_guard')
+
+    def test_assignment_and_semicolon_placeholders(self):
+        parse, render = self.aa.parse_template, self.aa.render_command
+        self.assertEqual(parse('f={file}; cat -- "$f"')[1], [])
+        self.assertEqual(parse('ls {dir};')[1], [])
+        self.assertEqual(parse('docker ps --filter name={c}')[1], [])
+        for bad in ('x{file}', '{file}x', 'cat {file}.bak', '"$x"={file}', 'a=b{file}', 'echo ={file}'):
+            with self.subTest(bad=bad):
+                self.assertTrue(parse(bad)[1])
+        self.assertEqual(render('f={file}; cat -- "$f"', {'file': "/a b/'c"}),
+                         "f='/a b/'\"'\"'c'; cat -- \"$f\"")
+
+    def test_text_parameters_go_to_stdin_only(self):
+        text = {'name': 'content', 'type': 'text', 'max_length': 10}
+        path = {'name': 'file', 'type': 'path', 'allowed_prefixes': ['/opt/']}
+        self.assertTrue(self.aa.validate_action('write_file', 'cat > {content}', [text])[0])
+        self.assertEqual(self.aa.validate_action('write_file', 'cat > {file}', [path, text])[0], [])
+        self.assertTrue(self.aa.validate_action('write_file', 'cat > {file}', [path, text, {**text, 'name': 'b'}])[0])
+        self.assertEqual(self.aa.validate_arguments([text], {'content': 'line\n$(id)'})['content'], 'line\n$(id)')
+        for bad in ({'content': 'x' * 11}, {'content': 'a\x00b'}, {'content': 5}, {}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(self.aa.ArgumentError):
+                    self.aa.validate_arguments([text], bad)
+        self.assertEqual(self.aa.stdin_parameter([path, text])['name'], 'content')
+
+    def test_path_name_pattern(self):
+        d = {'name': 'file', 'type': 'path', 'allowed_prefixes': ['/opt/'],
+             'name_pattern': r'(docker-)?compose(\.[A-Za-z0-9_-]+)?\.ya?ml'}
+        for ok in ('/opt/app/compose.yaml', '/opt/a/docker-compose.yml', '/opt/a/compose.prod.yml'):
+            self.assertEqual(self.aa.validate_arguments([d], {'file': ok})['file'], ok)
+        for bad in ('/opt/app/.env', '/opt/app/compose.yaml.bak', '/opt/app/x.yml', '/etc/compose.yml'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(self.aa.ArgumentError):
+                    self.aa.validate_arguments([d], {'file': bad})
+
+    def test_command_policy_matching(self):
+        check = self.aa.check_command_policy
+        commands = ['reboot', 'mkfs*', 'docker system prune', 'systemctl stop ssh*', 'rm']
+        paths = ['/etc/shadow', '/root/', '/home/*/.ssh/', '*/.env']
+        refused = [
+            'reboot', '/sbin/reboot', 'sudo -n reboot', 'echo hi; reboot', 'true && reboot now',
+            'x=$(reboot)', 'sh -c "reboot"', "bash -c 'echo; mkfs.ext4 /dev/sdb'",
+            'for i in 1 2; do rm -f /tmp/x; done', 'if true; then reboot; fi',
+            'docker system prune -af', 'systemctl stop sshd', 'env FOO=1 reboot',
+            'cat /etc/shadow', 'ls /root', 'ls /root/.bashrc', 'cat /home/bob/.ssh/id_rsa',
+            'cat /opt/app/.env', 'grep x --file=/etc/shadow', 'cat /etc/../etc/shadow',
+        ]
+        for command in refused:
+            with self.subTest(command=command):
+                self.assertIsNotNone(check(command, commands, paths))
+        allowed = ['docker system df', 'systemctl stop nginx', 'docker restart web', 'cat /etc/hosts',
+                   'ls /rootfs', 'echo reboot', 'cat /home/bob/notes', 'grep -r rm /var/log/syslog',
+                   'for c in a b; do docker restart "$c"; done']
+        for command in allowed:
+            with self.subTest(command=command):
+                self.assertIsNone(check(command, commands, paths))
+
+    def test_path_patterns_and_values(self):
+        denied = self.aa.path_denied
+        self.assertEqual(denied('/root', ['/root/']), '/root/')
+        self.assertEqual(denied('/root/a/b', ['/root/']), '/root/')
+        self.assertIsNone(denied('/rootkit', ['/root/']))
+        self.assertEqual(denied('/dev/sda1', ['/dev/sd*']), '/dev/sd*')
+        self.assertIsNone(denied('/etc/shadow.bak', ['/etc/shadow']))
+        v = self.aa.validate_policy_value
+        self.assertIsNone(v('command', 'docker system prune'))
+        self.assertIsNone(v('path', '*/.env'))
+        self.assertTrue(v('command', '/sbin/reboot'))
+        self.assertTrue(v('path', 'etc/shadow'))
+        self.assertTrue(v('other', 'x'))
+        self.assertTrue(v('command', ''))
+
+    def test_compose_guard(self):
+        new = self.cg.new_risky_features
+        base = 'services:\n  web:\n    image: nginx\n'
+        risky = {
+            'privileged': '    privileged: true\n',
+            'cap_add': '    cap_add: [SYS_ADMIN]\n',
+            'pid host': '    pid: host\n',
+            'network host': '    network_mode: host\n',
+            'device': '    devices: ["/dev/sda:/dev/sda"]\n',
+            'security_opt': '    security_opt: ["apparmor=unconfined"]\n',
+            'bind root': '    volumes: ["/:/host"]\n',
+            'docker socket': '    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]\n',
+            'home': '    volumes: ["~/:/h"]\n',
+            'variable': '    volumes: ["${DATA}:/d"]\n',
+            'parent': '    volumes: ["../other:/o"]\n',
+            'long bind': '    volumes:\n      - type: bind\n        source: /etc\n        target: /e\n',
+            'env_file': '    env_file: /etc/shadow\n',
+            'build': '    build: /\n',
+            'volumes_from': '    volumes_from: [db]\n',
+        }
+        for label, extra in risky.items():
+            with self.subTest(label=label):
+                self.assertTrue(new(base, base + extra))
+        safe = ['    volumes: ["./html:/usr/share/nginx/html", "data:/data", "/cache"]\n',
+                '    env_file: .env.web\n', '    build: ./app\n', '    ports: ["80:80"]\n',
+                '    network_mode: bridge\n', '    restart: unless-stopped\n']
+        for extra in safe:
+            with self.subTest(extra=extra):
+                self.assertEqual(new(base, base + extra), [])
+        top = [base + 'include: [other.yml]\n',
+               base + 'volumes:\n  data:\n    driver_opts: {type: none, o: bind, device: /}\n',
+               base + 'secrets:\n  s:\n    file: /etc/shadow\n']
+        for text in top:
+            self.assertTrue(new(base, text))
+        existing = base + '    privileged: true\n    volumes: ["/var/log:/logs"]\n'
+        self.assertEqual(new(existing, existing.replace('nginx', 'nginx:1.27')), [])
+        self.assertTrue(new('', existing))  # a new file gets nothing for free
+        self.assertTrue(new('not: [valid', existing))  # an unreadable current file grants nothing
+        with self.assertRaises(self.cg.ComposeError):
+            new(base, 'services: [')
+        with self.assertRaises(self.cg.ComposeError):
+            new(base, '- a list')
+
+    def test_command_substitution_inside_quotes_is_checked(self):
+        check = self.aa.check_command_policy
+        for command in ('echo "$(reboot)"', 'echo "a $(reboot) b"', 'echo `reboot`', 'echo "`reboot`"',
+                        'v="$(sh -c reboot)"', 'echo "$(echo "$(reboot)")"',
+                        'grep x | echo "$(printf \')\' ; reboot)"'):
+            with self.subTest(command=command):
+                self.assertIsNotNone(check(command, ['reboot'], []))
+        self.assertIsNotNone(check('[ "$(cat /etc/shadow)" = x ]', [], ['/etc/shadow']))
+        for command in ("echo '$(reboot)'", "awk '{print $(NF)}'", 'echo $((1+2))', 'echo "\\$(reboot)"'):
+            with self.subTest(command=command):
+                self.assertIsNone(check(command, ['reboot'], []))
+
+    def test_template_length_limit(self):
+        long = 'echo ' + 'x' * self.aa.MAX_TEMPLATE_LENGTH
+        errors, _, preview = self.aa.validate_action('too_long', long, [])
+        self.assertIn('limit is', errors[0])
+        self.assertIsNone(preview)
+
+    def test_starter_scripts_are_valid_shell_and_fit(self):
+        import shutil
+        import subprocess
+        shells = [s for s in ('sh', 'bash', 'dash') if shutil.which(s)]
+        for spec in self.aa.STARTER_ACTIONS:
+            with self.subTest(action=spec['name']):
+                self.assertLessEqual(len(spec['command_template']), self.aa.MAX_TEMPLATE_LENGTH)
+                command = self.aa.render_command(spec['command_template'],
+                                                 self.aa.sample_values(spec.get('parameters', [])))
+                for shell in shells:
+                    result = subprocess.run([shell, '-n', '-c', command], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, f'{shell}: {result.stderr}')
+
+    def test_security_audit_actions(self):
+        security = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Security audit']
+        self.assertEqual(len(security), 14)
+        ir = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Incident investigation']
+        self.assertEqual(len(ir), 17)
+        for spec in ir:
+            with self.subTest(action=spec['name']):
+                self.assertEqual(spec.get('risk', 'read'), 'read')
+                self.assertEqual(self.aa.validate_exemptions(spec.get('policy_exempt_paths', []), 'read'), [])
+                self.assertNotIn('authorized_keys"; cat', spec['command_template'])
+        for spec in security:
+            with self.subTest(action=spec['name']):
+                self.assertEqual(spec.get('risk', 'read'), 'read')
+                self.assertTrue(spec['use_sudo'])
+                self.assertIn('OK, WARN, FAIL or INFO', spec['description'])
+        users = next(a for a in security if a['name'] == 'security_users')['command_template']
+        self.assertIn('getent shadow', users)
+        self.assertNotIn('/etc/shadow', users)  # never names the denied path
+        self.assertNotIn('print $2', users)  # never prints the password field
+
+    def test_default_actions_pass_default_policy(self):
+        commands = [c for c, _ in self.aa.DEFAULT_POLICY['command']]
+        paths = [p for p, _ in self.aa.DEFAULT_POLICY['path']]
+        names = [a['name'] for a in self.aa.STARTER_ACTIONS]
+        self.assertEqual(len(names), len(set(names)))
+        for spec in self.aa.STARTER_ACTIONS:
+            with self.subTest(action=spec['name']):
+                errors, _, preview = self.aa.validate_action(spec['name'], spec['command_template'],
+                                                             spec.get('parameters', []))
+                self.assertEqual(errors, [])
+                self.assertIsNone(self.aa.check_command_policy(preview, commands, paths,
+                                                                spec.get('policy_exempt_paths', ())))
+                self.assertIn(spec.get('risk', 'read'), self.aa.RISKS)
+        for name in ('server_health', 'docker_health', 'docker_restart_failed', 'compose_write'):
+            self.assertIn(name, names)
+
+
+class IncidentAnalysisTestCase(unittest.TestCase):
+    """ir_analysis: correlation of investigation records across hosts (pure)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib
+        import sys
+        sys.modules.pop('ir_analysis', None)
+        cls.ia = importlib.import_module('ir_analysis')
+
+    @staticmethod
+    def rec(kind, **fields):
+        return 'REC\t' + kind + ''.join(f'\t{k}={v}' for k, v in fields.items())
+
+    def run_for(self, host, *records, action='ir_auth_events'):
+        return {'host': host, 'action': action, 'stdout': 'INFO header\n' + '\n'.join(records) + '\n'}
+
+    def kinds(self, result):
+        return [f['kind'] for f in result['findings']]
+
+    def test_parse_records_ignores_other_lines(self):
+        text = 'OK fine\nREC\tlogin\tuser=a\tsrc=1.2.3.4\nREC\t\tbad\nREC\tx\tnoequals\tk=v=w\n'
+        self.assertEqual(self.ia.parse_records(text),
+                         [('login', {'user': 'a', 'src': '1.2.3.4'}), ('x', {'k': 'v=w'})])
+
+    def test_same_user_on_many_hosts_in_a_short_time(self):
+        runs = [self.run_for(f'h{i}', self.rec('login', ts=f'2026-12-03T10:{i:02d}:00+00:00', user='deploy',
+                                                src='10.0.0.9', result='accepted', method='publickey'))
+                for i in range(5)]
+        result = self.ia.analyze(runs, window_minutes=20, min_hosts=3)
+        spread = [f for f in result['findings'] if f['kind'] == 'login_spread']
+        self.assertEqual(len(spread), 1)
+        self.assertEqual(spread[0]['severity'], 'high')
+        self.assertEqual(len(spread[0]['hosts']), 5)
+        self.assertIn('user deploy logged in to 5 hosts within 20 minutes', spread[0]['title'])
+        self.assertIn('source_spread', self.kinds(result))
+        # spread over hours: not within the window
+        slow = [self.run_for(f'h{i}', self.rec('login', ts=f'2026-12-03T{10 + i}:00:00+00:00', user='deploy',
+                                               src='10.0.0.9', result='accepted')) for i in range(5)]
+        self.assertNotIn('login_spread', self.kinds(self.ia.analyze(slow, window_minutes=20, min_hosts=3)))
+        # Subnet Whisperer's own account is labelled info, not high
+        own = self.ia.analyze(runs, own_users={f'h{i}': 'deploy' for i in range(5)})
+        spread = [f for f in own['findings'] if f['kind'] == 'login_spread'][0]
+        self.assertEqual(spread['severity'], 'info')
+        self.assertTrue(spread['own_account'])
+        self.assertNotIn('source_spread', self.kinds(own))
+
+    def test_public_source_on_several_hosts_is_high(self):
+        runs = [self.run_for(h, self.rec('login', ts='Dec  3 10:00:00', user=u, src='203.0.113.50',
+                                         result='accepted')) for h, u in (('a', 'backup'), ('b', 'root'))]
+        finding = [f for f in self.ia.analyze(runs)['findings'] if f['kind'] == 'source_spread'][0]
+        self.assertEqual(finding['severity'], 'high')
+        self.assertIn('203.0.113.50 (public address) logged in to 2 hosts', finding['title'])
+
+    def test_brute_force_success_and_spray(self):
+        runs = [
+            self.run_for('a', self.rec('failsum', src='198.51.100.7', count=40, first='2026-12-03T09:00:00+00:00',
+                                       last='2026-12-03T09:30:00+00:00', users='root,admin,'),
+                         self.rec('login', ts='2026-12-03T09:31:00+00:00', user='admin', src='198.51.100.7',
+                                  result='accepted', method='password')),
+            self.run_for('b', self.rec('failsum', src='198.51.100.7', count=12, first='2026-12-03T09:05:00+00:00',
+                                       last='2026-12-03T09:20:00+00:00', users='root,')),
+            self.run_for('c', self.rec('failsum', src='198.51.100.7', count=3, first='2026-12-03T09:05:00+00:00',
+                                       last='2026-12-03T09:06:00+00:00', users='root,')),
+        ]
+        result = self.ia.analyze(runs)
+        brute = [f for f in result['findings'] if f['kind'] == 'brute_force_success']
+        self.assertEqual([f['hosts'] for f in brute], [['a']])
+        spray = [f for f in result['findings'] if f['kind'] == 'password_spray'][0]
+        self.assertEqual(spray['hosts'], ['a', 'b', 'c'])
+        self.assertEqual(spray['severity'], 'high')  # it succeeded somewhere
+        self.assertIn('logged in successfully on a', spray['title'])
+
+    def test_hash_outlier_compares_same_package_version_only(self):
+        def h(host, sha, ver='1:9.2p1-2'):
+            return self.run_for(host, self.rec('hash', path='/usr/sbin/sshd', sha256=sha, pkg='openssh-server', ver=ver),
+                                action='ir_binary_hashes')
+        runs = [h('a', 'aa'), h('b', 'aa'), h('c', 'aa'), h('d', 'ff'), h('e', 'bb', ver='1:9.6p1-1')]
+        result = self.ia.analyze(runs)
+        outliers = [f for f in result['findings'] if f['kind'] == 'hash_outlier']
+        self.assertEqual(len(outliers), 1)
+        self.assertEqual(outliers[0]['hosts'], ['d'])
+        self.assertEqual({(e['sha256'], e['hosts']) for e in result['hashes_to_check']},
+                         {('aa', 3), ('ff', 1), ('bb', 1)})
+
+    def test_rare_items_and_flags(self):
+        runs = []
+        for i in range(6):
+            records = [self.rec('listen', proto='tcp', port='22', proc='sshd'),
+                       self.rec('user', name='ops', uid='1000', flag='')]
+            if i == 4:
+                records += [self.rec('listen', proto='tcp', port='4444', proc='bash', flag='shell_socket'),
+                            self.rec('key', user='root', fp='SHA256:evil', comment='x@kali', flag='recent'),
+                            self.rec('proc', pid='77', exe='/dev/shm/.x', comm='[kworker/0:1]',
+                                     flag='deleted_exe,fake_kthread')]
+            runs.append(self.run_for(f'h{i}', *records, action='ir_network'))
+        result = self.ia.analyze(runs)
+        rare = [f for f in result['findings'] if f['kind'] == 'rare']
+        self.assertTrue(any('4444' in f['title'] and f['hosts'] == ['h4'] for f in rare))
+        self.assertFalse(any('port 22' in f['title'] or ' 22 ' in f['title'] for f in rare))
+        flags = {f['kind'] for f in result['findings'] if f['kind'].startswith('flag:')}
+        self.assertTrue({'flag:shell_socket', 'flag:deleted_exe', 'flag:fake_kthread', 'flag:recent'} <= flags)
+        self.assertEqual(result['findings'][0]['severity'], 'high')  # sorted by severity
+        self.assertEqual(result['hosts'], [f'h{i}' for i in range(6)])
+
+    def test_same_new_user_on_several_hosts(self):
+        runs = [self.run_for(h, self.rec('acct', ts='2026-12-03T03:1%d:00+00:00' % i, action='new_user', user='sysupd'),
+                             action='ir_users') for i, h in enumerate(('a', 'b', 'c'))]
+        finding = [f for f in self.ia.analyze(runs)['findings'] if f['kind'] == 'account_spread'][0]
+        self.assertEqual(finding['severity'], 'high')
+        self.assertIn('new user for sysupd on 3 hosts within 2 minutes', finding['title'])
+
+    def test_package_modified_is_merged_across_hosts(self):
+        runs = [self.run_for(h, self.rec('modified', path='/usr/bin/ps', pkg='procps', detail='checksum differs'),
+                             action='ir_package_integrity') for h in ('a', 'b')]
+        mods = [f for f in self.ia.analyze(runs)['findings'] if f['kind'] == 'package_modified']
+        self.assertEqual(len(mods), 1)
+        self.assertEqual(mods[0]['hosts'], ['a', 'b'])
+
+
+# ---------------------------------------------------------------------------
+# Database-backed: service, MCP endpoint, admin pages
+# ---------------------------------------------------------------------------
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+class _LogCapture(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+class AgentAccessTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        had_log_file = 'LOG_FILE' in os.environ
+        cls.db_path, cls.app_module = base.load_app_with_temp_db()
+        cls.app = cls.app_module.app
+        cls.db = cls.app_module.db
+        import agent_service
+        import mcp_server
+        import models
+        if not had_log_file:
+            os.environ.pop('LOG_FILE', None)
+        cls.svc, cls.mcp_server, cls.models = agent_service, mcp_server, models
+        cls.capture = _LogCapture()
+        logging.getLogger('agent').addHandler(cls.capture)
+        logging.getLogger('audit').addHandler(cls.capture)
+
+        import uvicorn
+        cls.port = _free_port()
+        cls.server = uvicorn.Server(uvicorn.Config(mcp_server.create_app(), host='127.0.0.1',
+                                                   port=cls.port, log_config=None, log_level='warning'))
+        cls.thread = threading.Thread(target=cls.server.run, daemon=True)
+        cls.thread.start()
+        deadline = time.time() + 10
+        while not cls.server.started and time.time() < deadline:
+            time.sleep(0.05)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.should_exit = True
+        cls.thread.join(timeout=10)
+        logging.getLogger('agent').removeHandler(cls.capture)
+        logging.getLogger('audit').removeHandler(cls.capture)
+        with cls.app.app_context():
+            cls.db.session.remove()
+            cls.db.drop_all()
+            cls.db.engine.dispose()
+        db_file = Path(cls.db_path)
+        if db_file.exists():
+            db_file.unlink()
+
+    def setUp(self):
+        m = self.models
+        self.capture.lines.clear()
+        self.svc.rate_limiter.reset()
+        self.mcp_server.auth_failures.reset()
+        self.client = self.app.test_client()
+        os.environ.pop('ALLOWED_SCAN_NETWORKS', None)
+        with self.app.app_context():
+            for model in (m.ActionRun, m.AgentGrant, m.AgentToken, m.AuditEvent, m.AppSetting, m.PolicyRule):
+                self.db.session.query(model).delete()
+            self.db.session.execute(m.host_group_members.delete())
+            for model in (m.Host, m.HostGroup, m.Action, m.CredentialSet, m.User):
+                self.db.session.query(model).delete()
+            admin = m.User(username='admin', is_admin=True)
+            admin.set_password(base.ADMIN_PASSWORD)
+            viewer = m.User(username='viewer', is_admin=False)
+            viewer.set_password(base.VIEWER_PASSWORD)
+            self.db.session.add_all([admin, viewer])
+            self.db.session.commit()
+            self.svc.seed_starter_actions()  # already seeded flag was cleared with AppSetting
+            self.svc.seed_default_policy()
+
+            from encryption_utils import encrypt_data
+            cred = m.CredentialSet(username='ops', auth_type='password', priority=1,
+                                   password_encrypted=encrypt_data('Ssh-Pa55word!'),
+                                   sudo_password_encrypted=encrypt_data('Sud0-Pa55word!'))
+            self.db.session.add(cred)
+            self.db.session.commit()
+            web = m.HostGroup(name='web')
+            db_group = m.HostGroup(name='db')
+            self.db.session.add_all([web, db_group])
+            web1 = m.Host(name='web1', address='10.0.0.11', port=22, credential_set_id=cred.id)
+            db1 = m.Host(name='db1', address='10.0.0.21', port=22, credential_set_id=cred.id)
+            web1.groups.append(web)
+            db1.groups.append(db_group)
+            self.db.session.add_all([web1, db1])
+            for name in ('disk_usage', 'tail_log', 'memory_usage'):
+                m.Action.query.filter_by(name=name).one().enabled = True
+            self.db.session.commit()
+            agent, self.token = self.svc.create_agent_token('bot1', admin.id, expires_days=30)
+            other, self.other_token = self.svc.create_agent_token('bot2', admin.id)
+            disk = m.Action.query.filter_by(name='disk_usage').one()
+            tail = m.Action.query.filter_by(name='tail_log').one()
+            memory = m.Action.query.filter_by(name='memory_usage').one()
+            uptime = m.Action.query.filter_by(name='uptime_load').one()  # granted but disabled
+            self.db.session.add_all([
+                m.AgentGrant(agent_token_id=agent.id, host_group_id=web.id, action_id=disk.id),
+                m.AgentGrant(agent_token_id=agent.id, host_group_id=web.id, action_id=tail.id),
+                m.AgentGrant(agent_token_id=agent.id, host_group_id=web.id, action_id=uptime.id),
+                m.AgentGrant(agent_token_id=agent.id, host_group_id=db_group.id, action_id=memory.id),
+                m.AgentGrant(agent_token_id=other.id, host_group_id=db_group.id, action_id=memory.id),
+            ])
+            self.db.session.commit()
+            self.agent_id, self.other_id = agent.id, other.id
+
+    # -- helpers ---------------------------------------------------------
+
+    def call(self, tool, *args, agent_id=None, ip='192.0.2.10'):
+        with self.app.app_context():
+            agent = self.svc.load_active_agent(agent_id or self.agent_id)
+            return getattr(self.svc, f'tool_{tool}')(agent, ip, *args)
+
+    def fake_ssh(self, stdout='ok\n', stderr='', exit_status=0, timed_out=False, needs_password=True,
+                 symlinks=None, files=None):
+        """Fake SSH. symlinks: {path: real path} for readlink -f; files: {path: content} for cat."""
+        client = mock.MagicMock()
+        calls = {'checks': [], 'commands': []}
+
+        def try_connect(ip, port, attempts, errors):
+            calls['connect'] = (ip, port, attempts[0]['username'])
+            calls.setdefault('hosts', []).append(ip)
+            return client, attempts[0]
+
+        def run_command(c, command, timeout=None, stdin_data=None, max_bytes=None):
+            if 'readlink -f -- ' in command:
+                calls['checks'].append(command)
+                target = next((real for path, real in (symlinks or {}).items() if path in command), '')
+                return {'exit_status': 0 if target else 1, 'stdout': target + '\n' if target else '',
+                        'stderr': '', 'timed_out': False}
+            if files is not None and "cat -- " in command and 'mktemp' not in command:
+                calls['checks'].append(command)
+                content = next((text for path, text in files.items() if path in command), None)
+                return {'exit_status': 0 if content is not None else 1, 'stdout': content or '',
+                        'stderr': '' if content is not None else 'No such file', 'timed_out': False}
+            calls['command'], calls['stdin'], calls['max_bytes'] = command, stdin_data, max_bytes
+            calls['timeout'] = timeout
+            calls['commands'].append(command)
+            return {'exit_status': exit_status, 'stdout': stdout, 'stderr': stderr, 'timed_out': timed_out}
+
+        patches = [mock.patch.object(self.svc.ssh_utils, '_try_connect', side_effect=try_connect),
+                   mock.patch.object(self.svc.ssh_utils, 'run_command', side_effect=run_command),
+                   mock.patch.object(self.svc.ssh_utils, 'check_sudo', return_value=(True, needs_password))]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return calls
+
+    def audit_actions(self):
+        with self.app.app_context():
+            return [e.action for e in self.models.AuditEvent.query.order_by(self.models.AuditEvent.id)]
+
+    def login(self, username='admin', password=base.ADMIN_PASSWORD):
+        return self.client.post('/login', data={'username': username, 'password': password})
+
+    # -- authentication ----------------------------------------------------
+
+    def test_tokens_are_stored_hashed(self):
+        with self.app.app_context():
+            agent = self.db.session.get(self.models.AgentToken, self.agent_id)
+            self.assertTrue(self.token.startswith('swa_'))
+            self.assertNotEqual(agent.token_hash, self.token)
+            self.assertEqual(agent.token_hash, self.svc.hash_token(self.token))
+            self.assertEqual(agent.token_prefix, self.token[:12])
+
+    def test_authenticate(self):
+        Denied = self.svc.AgentDenied
+        with self.app.app_context():
+            self.assertEqual(self.svc.authenticate(self.token, '192.0.2.1').id, self.agent_id)
+            for bad in (None, '', 'nope', 'swa_unknown', self.token + 'x'):
+                with self.assertRaises(Denied):
+                    self.svc.authenticate(bad, '192.0.2.1')
+            agent = self.db.session.get(self.models.AgentToken, self.agent_id)
+            agent.allowed_source_networks = '10.1.0.0/16'
+            self.db.session.commit()
+            with self.assertRaises(Denied):
+                self.svc.authenticate(self.token, '192.0.2.1')
+            self.assertEqual(self.svc.authenticate(self.token, '10.1.2.3').id, self.agent_id)
+            agent.allowed_source_networks = 'not-a-network'  # unparsable restriction fails closed
+            self.db.session.commit()
+            with self.assertRaises(Denied):
+                self.svc.authenticate(self.token, '10.1.2.3')
+            agent.allowed_source_networks = '10.1.0.0/16'
+            self.db.session.commit()
+            agent.expires_at = datetime.utcnow() - timedelta(seconds=1)
+            self.db.session.commit()
+            with self.assertRaisesRegex(Denied, 'expired'):
+                self.svc.authenticate(self.token, '10.1.2.3')
+            agent.expires_at, agent.revoked_at = None, datetime.utcnow()
+            self.db.session.commit()
+            with self.assertRaisesRegex(Denied, 'revoked'):
+                self.svc.authenticate(self.token, '10.1.2.3')
+            with self.assertRaises(Denied):
+                self.svc.load_active_agent(self.agent_id)
+
+    # -- grants --------------------------------------------------------------
+
+    def test_agent_sees_only_granted_enabled_hosts_and_actions(self):
+        hosts = {h['name']: h for h in self.call('list_hosts')['hosts']}
+        self.assertEqual(set(hosts), {'web1', 'db1'})
+        self.assertEqual(hosts['web1']['actions'], ['disk_usage', 'tail_log'])  # uptime_load disabled
+        self.assertEqual(hosts['db1']['actions'], ['memory_usage'])
+        actions = {a['name']: a for a in self.call('list_actions')['actions']}
+        self.assertEqual(set(actions), {'disk_usage', 'memory_usage', 'tail_log'})
+        self.assertTrue(actions['tail_log']['runs_as_root'])
+        self.assertEqual(actions['tail_log']['parameters'][1]['allowed_prefixes'], ['/var/log/'])
+        other_hosts = [h['name'] for h in self.call('list_hosts', agent_id=self.other_id)['hosts']]
+        self.assertEqual(other_hosts, ['db1'])
+        dumped = json.dumps(self.call('list_hosts'))
+        self.assertNotIn('10.0.0.11', dumped)
+        self.assertNotIn('ops', dumped)
+
+    def test_run_without_grant_is_refused_and_logged(self):
+        self.fake_ssh()
+        Denied = self.svc.AgentDenied
+        cases = [('db1', 'disk_usage'), ('web1', 'memory_usage'), ('web1', 'uptime_load'),
+                 ('nohost', 'disk_usage'), ('web1', 'nosuchaction')]
+        for host, action in cases:
+            with self.subTest(host=host, action=action):
+                with self.assertRaisesRegex(Denied, 'no grant'):
+                    self.call('run_action', host, action, {})
+        with self.assertRaisesRegex(Denied, 'no grant'):
+            self.call('run_action', 'web1', 'disk_usage', {}, agent_id=self.other_id)
+        self.assertEqual(self.audit_actions(), ['agent.denied'] * 6)
+        denied_lines = [line for line in self.capture.lines if 'event=denied' in line]
+        self.assertEqual(len(denied_lines), 6)
+        self.assertIn('agent="bot1" ip=192.0.2.10', denied_lines[0])
+        with self.app.app_context():
+            self.assertEqual(self.models.ActionRun.query.count(), 0)
+            host = self.models.Host.query.filter_by(name='web1').one()
+            host.enabled = False
+            self.db.session.commit()
+        with self.assertRaisesRegex(Denied, 'no grant'):
+            self.call('run_action', 'web1', 'disk_usage', {})
+
+    def test_invalid_parameters_are_refused_before_connecting(self):
+        calls = self.fake_ssh()
+        for params in ({'file': '/etc/shadow'}, {'file': '/var/log/../../etc/shadow'},
+                       {'file': '/var/log/syslog', 'lines': 100000}, {'file': '/var/log/syslog', 'cmd': 'id'},
+                       {'lines': 5}):
+            with self.subTest(params=params):
+                with self.assertRaises(self.svc.AgentDenied):
+                    self.call('run_action', 'web1', 'tail_log', params)
+        self.assertNotIn('connect', calls)
+        self.assertEqual(self.audit_actions(), ['agent.denied'] * 5)
+
+    def test_allowed_scan_networks_apply_to_hosts(self):
+        self.fake_ssh()
+        os.environ['ALLOWED_SCAN_NETWORKS'] = '192.168.0.0/16'
+        try:
+            with self.assertRaisesRegex(self.svc.AgentDenied, 'ALLOWED_SCAN_NETWORKS'):
+                self.call('run_action', 'web1', 'disk_usage', {})
+        finally:
+            os.environ.pop('ALLOWED_SCAN_NETWORKS', None)
+
+    # -- limits ----------------------------------------------------------------
+
+    def test_kill_switch_refuses_everything(self):
+        with self.app.app_context():
+            self.svc.set_kill_switch(True)
+        for tool, args in (('list_hosts', ()), ('list_actions', ()), ('run_action', ('web1', 'disk_usage', {}))):
+            with self.subTest(tool=tool):
+                with self.assertRaisesRegex(self.svc.AgentDenied, 'kill switch'):
+                    self.call(tool, *args)
+        with self.app.app_context():
+            self.svc.set_kill_switch(False)
+        self.assertTrue(self.call('list_hosts')['hosts'])
+
+    def test_rate_limit(self):
+        with self.app.app_context():
+            agent = self.db.session.get(self.models.AgentToken, self.agent_id)
+            agent.rate_limit_per_minute = 3
+            self.db.session.commit()
+        for _ in range(3):
+            self.call('list_actions')
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'rate limit'):
+            self.call('list_actions')
+        self.call('list_actions', agent_id=self.other_id)  # per agent
+
+    def test_concurrency_limit(self):
+        self.fake_ssh()
+        limiter = self.svc.concurrency_limiter
+        self.assertTrue(limiter.acquire(self.agent_id, 2))
+        self.assertTrue(limiter.acquire(self.agent_id, 2))
+        try:
+            with self.assertRaisesRegex(self.svc.AgentDenied, 'too many runs'):
+                self.call('run_action', 'web1', 'disk_usage', {})
+        finally:
+            limiter.release(self.agent_id)
+            limiter.release(self.agent_id)
+        self.assertEqual(self.call('run_action', 'web1', 'disk_usage', {})['status'], 'succeeded')
+
+    # -- execution and logging ---------------------------------------------------
+
+    def test_successful_run_is_recorded_and_logged(self):
+        calls = self.fake_ssh(stdout='Filesystem Size\n/dev/sda1 10G\n')
+        result = self.call('run_action', 'web1', 'disk_usage', None)
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertEqual(result['exit_status'], 0)
+        self.assertIn('/dev/sda1', result['stdout'])
+        self.assertIn('untrusted', result['note'])
+        self.assertEqual(calls['connect'], ('10.0.0.11', 22, 'ops'))
+        import agent_actions
+        self.assertEqual(calls['command'], agent_actions._DISK)
+        self.assertIsNone(calls['stdin'])
+        self.assertEqual(calls['max_bytes'], self.svc.AGENT_MAX_OUTPUT_BYTES)
+        with self.app.app_context():
+            run = self.db.session.get(self.models.ActionRun, result['run_id'])
+            self.assertEqual((run.agent_name, run.source_ip, run.host_name, run.host_address, run.action_name),
+                             ('bot1', '192.0.2.10', 'web1', '10.0.0.11', 'disk_usage'))
+            self.assertEqual(run.rendered_command, agent_actions._DISK)
+            self.assertIsNotNone(run.started_at)
+            self.assertIsNotNone(run.finished_at)
+        self.assertEqual(self.audit_actions(), ['run.request', 'run.finish'])
+        agent_lines = [line for line in self.capture.lines if f"run={result['run_id']} " in line]
+        self.assertTrue(any('event=requested' in line for line in agent_lines))
+        self.assertTrue(any('event=finished status=succeeded exit=0' in line for line in agent_lines))
+        everything = '\n'.join(self.capture.lines)
+        self.assertNotIn(self.token, everything)
+        self.assertNotIn(self.token[12:], everything)
+
+    def test_sudo_run_sends_password_on_stdin_and_redacts_secrets(self):
+        leaked = 'line1\nSsh-Pa55word! and Sud0-Pa55word!\n'
+        calls = self.fake_ssh(stdout=leaked, stderr='warn Sud0-Pa55word!')
+        result = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/my app.log', 'lines': 5})
+        self.assertEqual(calls['command'],
+                         "sudo -k -S -p '' sh -c 'tail -n 5 -- '\"'\"'/var/log/my app.log'\"'\"''")
+        self.assertEqual(calls['stdin'], 'Sud0-Pa55word!\n')
+        for text in (result['stdout'], result['stderr'], result['command'], json.dumps(result)):
+            self.assertNotIn('Pa55word', text)
+        self.assertEqual(result['parameters'], {'file': '/var/log/my app.log', 'lines': 5})
+        with self.app.app_context():
+            run = self.db.session.get(self.models.ActionRun, result['run_id'])
+            self.assertNotIn('Pa55word', (run.stdout or '') + (run.stderr or '') + run.rendered_command)
+        self.assertNotIn('Pa55word', '\n'.join(self.capture.lines))
+
+    def test_passwordless_sudo_uses_sudo_n(self):
+        calls = self.fake_ssh(needs_password=False)
+        self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/syslog'})
+        self.assertEqual(calls['command'], "sudo -n sh -c 'tail -n 100 -- /var/log/syslog'")
+        self.assertIsNone(calls['stdin'])
+
+    def test_failed_timed_out_and_unreachable_runs(self):
+        self.fake_ssh(stdout='', stderr='boom', exit_status=2)
+        result = self.call('run_action', 'web1', 'disk_usage', {})
+        self.assertEqual((result['status'], result['exit_status']), ('failed', 2))
+        mock.patch.stopall()
+        self.fake_ssh(stdout='partial', stderr='Command timed out after 30 seconds', exit_status=-1, timed_out=True)
+        self.assertEqual(self.call('run_action', 'web1', 'disk_usage', {})['status'], 'timed_out')
+        mock.patch.stopall()
+        with mock.patch.object(self.svc.ssh_utils, '_try_connect',
+                               side_effect=lambda ip, port, attempts, errors: (errors.append('Connection refused'), (None, None))[1]):
+            result = self.call('run_action', 'web1', 'disk_usage', {})
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('Connection refused', result['error'])
+        with self.app.app_context():
+            self.assertEqual(self.models.ActionRun.query.filter_by(status='running').count(), 0)
+
+    def test_truncation_flag_and_output_cap(self):
+        limit = self.svc.AGENT_MAX_OUTPUT_BYTES
+        self.fake_ssh(stdout='x' * 10 + f'\n[output truncated at {limit} bytes]')
+        self.assertTrue(self.call('run_action', 'web1', 'disk_usage', {})['truncated'])
+        mock.patch.stopall()
+        self.fake_ssh(stdout='[output truncated at 5 bytes] said the server\n')
+        self.assertFalse(self.call('run_action', 'web1', 'disk_usage', {})['truncated'])
+
+    def test_runs_are_private_to_their_agent(self):
+        self.fake_ssh()
+        run_id = self.call('run_action', 'db1', 'memory_usage', {})['run_id']
+        self.assertEqual(self.call('get_run', run_id)['run_id'], run_id)
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'not found'):
+            self.call('get_run', run_id, agent_id=self.other_id)
+        self.assertEqual([r['run_id'] for r in self.call('list_runs', None, 10)['runs']], [run_id])
+        self.assertEqual(self.call('list_runs', None, 10, agent_id=self.other_id)['runs'], [])
+        self.assertNotIn('stdout', self.call('list_runs', 'succeeded', 10)['runs'][0])
+
+    def test_retention_purges_old_finished_runs(self):
+        self.fake_ssh()
+        run_id = self.call('run_action', 'web1', 'disk_usage', {})['run_id']
+        with self.app.app_context():
+            run = self.db.session.get(self.models.ActionRun, run_id)
+            run.requested_at = datetime.utcnow() - timedelta(days=40)
+            self.db.session.add(self.models.ActionRun(agent_name='x', action_name='y', host_name='z',
+                                                      status='running',
+                                                      requested_at=datetime.utcnow() - timedelta(days=40)))
+            self.db.session.commit()
+            self.assertEqual(self.models.purge_old_action_runs(30), 1)
+            self.assertEqual(self.models.ActionRun.query.count(), 1)  # the running one stays
+
+    def test_starter_actions_seeded_once_and_disabled(self):
+        with self.app.app_context():
+            names = {a.name for a in self.models.Action.query}
+            self.assertIn('service_status', names)
+            self.assertFalse(self.models.Action.query.filter_by(name='os_release').one().enabled)
+            self.models.Action.query.filter_by(name='os_release').delete()
+            self.db.session.commit()
+            self.assertEqual(self.svc.seed_starter_actions(), 0)
+            self.assertIsNone(self.models.Action.query.filter_by(name='os_release').first())
+
+    # -- MCP over HTTP -------------------------------------------------------------
+
+    def mcp(self, token, calls):
+        import httpx2
+        from mcp.client import Client
+        from mcp.client.streamable_http import streamable_http_client
+        url = f'http://127.0.0.1:{self.port}/mcp'
+
+        async def go():
+            headers = {'Authorization': f'Bearer {token}'}
+            async with Client(streamable_http_client(url, http_client=httpx2.AsyncClient(headers=headers))) as c:
+                results = []
+                for name, args in calls:
+                    results.append(await (c.list_tools() if name == '*' else c.call_tool(name, args)))
+                return results
+        return asyncio.run(go())
+
+    def test_mcp_endpoint_requires_a_valid_token(self):
+        import httpx2
+        url = f'http://127.0.0.1:{self.port}/mcp'
+        body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+        self.assertEqual(httpx2.post(url, json=body).status_code, 401)
+        response = httpx2.post(url, json=body, headers={'Authorization': 'Bearer swa_wrong'})
+        self.assertEqual(response.status_code, 401)
+        self.assertIn('Bearer', response.headers.get('www-authenticate', ''))
+        self.assertEqual(httpx2.get(f'http://127.0.0.1:{self.port}/healthz').status_code, 200)
+        failures = [line for line in self.capture.lines if 'event=auth_failed' in line]
+        self.assertEqual(len(failures), 2)
+        self.assertIn('prefix="swa_wrong"', failures[1])
+
+    def test_mcp_tools_over_http(self):
+        self.fake_ssh(stdout='Mem: 100\n')
+        tools, hosts, run, denied = self.mcp(self.token, [
+            ('*', None), ('list_hosts', {}),
+            ('run_action', {'host': 'db1', 'action': 'memory_usage', 'parameters': {}}),
+            ('run_action', {'host': 'db1', 'action': 'disk_usage'}),
+        ])
+        self.assertEqual({t.name for t in tools.tools},
+                         {'list_groups', 'list_hosts', 'list_actions', 'run_action', 'run_action_on_hosts',
+                          'get_run', 'list_runs', 'analyze_batches'})
+        self.assertFalse(hosts.is_error)
+        self.assertEqual({h['name'] for h in hosts.structured_content['hosts']}, {'web1', 'db1'})
+        self.assertFalse(run.is_error)
+        self.assertEqual(run.structured_content['stdout'], 'Mem: 100\n')
+        self.assertEqual(run.structured_content['source_ip'], '127.0.0.1')
+        self.assertTrue(denied.is_error)
+        self.assertIn('no grant', denied.content[0].text)
+
+    def test_mcp_failed_auth_throttle(self):
+        import httpx2
+        url = f'http://127.0.0.1:{self.port}/mcp'
+        statuses = [httpx2.post(url, json={}, headers={'Authorization': 'Bearer swa_bad'}).status_code
+                    for _ in range(self.mcp_server.AUTH_FAILURES_PER_IP + 1)]
+        self.assertEqual(statuses[-1], 429)
+        self.assertEqual(set(statuses[:-1]), {401})
+
+    def test_client_ip_with_trusted_proxies(self):
+        scope = {'client': ('10.9.9.9', 1234),
+                 'headers': [(b'x-forwarded-for', b'198.51.100.7, 203.0.113.5')]}
+        with mock.patch.object(self.mcp_server, 'TRUSTED_PROXY_COUNT', 0):
+            self.assertEqual(self.mcp_server.client_ip(scope), '10.9.9.9')
+        with mock.patch.object(self.mcp_server, 'TRUSTED_PROXY_COUNT', 1):
+            self.assertEqual(self.mcp_server.client_ip(scope), '203.0.113.5')
+        with mock.patch.object(self.mcp_server, 'TRUSTED_PROXY_COUNT', 2):
+            self.assertEqual(self.mcp_server.client_ip(scope), '198.51.100.7')
+        with mock.patch.object(self.mcp_server, 'TRUSTED_PROXY_COUNT', 3):
+            self.assertEqual(self.mcp_server.client_ip(scope), '10.9.9.9')
+
+    def test_interrupted_runs_are_failed_at_startup(self):
+        with self.app.app_context():
+            self.db.session.add(self.models.ActionRun(agent_name='x', action_name='y', host_name='z',
+                                                      status='running', started_at=datetime.utcnow()))
+            self.db.session.commit()
+        self.mcp_server.fail_interrupted_runs()
+        with self.app.app_context():
+            run = self.models.ActionRun.query.one()
+            self.assertEqual(run.status, 'failed')
+            self.assertIn('interrupted', run.error_message)
+
+    # -- admin pages ---------------------------------------------------------------
+
+    def test_agent_pages_are_admin_only(self):
+        self.login('viewer', base.VIEWER_PASSWORD)
+        for url in ('/agents', '/agents/hosts', '/agents/actions', '/agents/activity',
+                    f'/agents/{self.agent_id}', '/agents/actions/new'):
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 302)
+        self.assertEqual(self.client.post('/agents/new', data={'name': 'evil'}).status_code, 302)
+        self.assertEqual(self.client.post('/agents/kill-switch', data={'state': 'on'}).status_code, 302)
+        with self.app.app_context():
+            self.assertIsNone(self.models.AgentToken.query.filter_by(name='evil').first())
+            self.assertFalse(self.svc.kill_switch_on())
+
+    def test_admin_pages_render(self):
+        self.fake_ssh()
+        run_id = self.call('run_action', 'web1', 'disk_usage', {})['run_id']
+        self.login()
+        for url in ('/agents', '/agents/hosts', '/agents/actions', '/agents/activity',
+                    '/agents/activity?agent=bot1&status=succeeded', f'/agents/{self.agent_id}',
+                    '/agents/actions/new', f'/agents/runs/{run_id}', '/settings',
+                    '/audit?action=agent'):
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, 200)
+        with self.app.app_context():
+            action_id = self.models.Action.query.filter_by(name='tail_log').one().id
+            host_id = self.models.Host.query.filter_by(name='web1').one().id
+        self.assertEqual(self.client.get(f'/agents/actions/{action_id}/edit').status_code, 200)
+        self.assertEqual(self.client.get(f'/agents/hosts/{host_id}/edit').status_code, 200)
+        page = self.client.get(f'/agents/runs/{run_id}').get_data(as_text=True)
+        self.assertIn('df -h', page)
+
+    def test_create_token_shows_it_once(self):
+        self.login()
+        response = self.client.post('/agents/new', data={
+            'name': 'claude-ops', 'expires_days': '0', 'rate_limit_per_minute': '10',
+            'max_concurrent_runs': '1', 'allowed_source_networks': '10.0.0.0/8'})
+        self.assertEqual(response.status_code, 200)
+        page = response.get_data(as_text=True)
+        import re
+        token = re.search(r'value="(swa_[A-Za-z0-9_-]+)"', page).group(1)
+        with self.app.app_context():
+            row = self.models.AgentToken.query.filter_by(name='claude-ops').one()
+            self.assertEqual(row.token_hash, self.svc.hash_token(token))
+            self.assertIsNone(row.expires_at)
+            self.assertEqual((row.rate_limit_per_minute, row.max_concurrent_runs), (10, 1))
+            event = self.models.AuditEvent.query.filter_by(action='agent.create').one()
+            self.assertNotIn(token, event.details)
+        self.assertNotIn(token, self.client.get('/agents').get_data(as_text=True))
+        self.assertEqual(self.client.post('/agents/new', data={'name': 'claude-ops'}).status_code, 302)
+        self.assertEqual(self.client.post('/agents/new', data={'name': 'Bad Name!'}).status_code, 302)
+        self.client.post('/agents/new', data={'name': 'net', 'allowed_source_networks': 'not-a-net'})
+        with self.app.app_context():
+            self.assertEqual(self.models.AgentToken.query.count(), 3)
+
+    def test_grants_form_and_revoke(self):
+        self.login()
+        with self.app.app_context():
+            web = self.models.HostGroup.query.filter_by(name='web').one()
+            disk = self.models.Action.query.filter_by(name='disk_usage').one()
+            g, a = web.id, disk.id
+        response = self.client.post(f'/agents/{self.other_id}/grants',
+                                    data={'grant': [f'{g}:{a}', '9999:1', 'junk']})
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('web1', [h['name'] for h in self.call('list_hosts', agent_id=self.other_id)['hosts']])
+        with self.app.app_context():
+            event = self.models.AuditEvent.query.filter_by(action='agent.grants').one()
+            self.assertIn('web/disk_usage', event.details)
+            self.assertIn('db/memory_usage', event.details)  # the grant not re-submitted is revoked
+        self.client.post(f'/agents/{self.other_id}/revoke')
+        with self.assertRaises(self.svc.AgentDenied):
+            self.call('list_hosts', agent_id=self.other_id)
+        self.client.post(f'/agents/{self.other_id}/delete')
+        with self.app.app_context():
+            self.assertIsNone(self.db.session.get(self.models.AgentToken, self.other_id))
+            self.assertEqual(self.models.AgentGrant.query.filter_by(agent_token_id=self.other_id).count(), 0)
+
+    def test_kill_switch_page(self):
+        self.login()
+        self.client.post('/agents/kill-switch', data={'state': 'on'})
+        with self.app.app_context():
+            self.assertTrue(self.svc.kill_switch_on())
+        self.assertIn('Kill switch is', self.client.get('/agents').get_data(as_text=True))
+        self.client.post('/agents/kill-switch', data={'state': 'off'})
+        with self.app.app_context():
+            self.assertFalse(self.svc.kill_switch_on())
+        self.assertEqual(self.audit_actions()[-2:], ['agent.kill_switch', 'agent.kill_switch'])
+
+    def test_action_form_validation(self):
+        self.login()
+        base_form = {'name': 'grep_log', 'title': 'Grep', 'timeout_seconds': '30', 'enabled': 'on',
+                     'parameters': json.dumps([{'name': 'word', 'type': 'pattern', 'regex': '[a-z]+'}])}
+        quoted = self.client.post('/agents/actions/new', data={**base_form, 'command_template': "grep '{word}' /var/log/syslog"})
+        self.assertIn('inside quotes', quoted.get_data(as_text=True))
+        blocked = self.client.post('/agents/actions/new', data={**base_form, 'parameters': '[]', 'command_template': 'rm -rf /'})
+        self.assertIn('always-blocked', blocked.get_data(as_text=True))
+        bad_json = self.client.post('/agents/actions/new', data={**base_form, 'parameters': '[{', 'command_template': 'df'})
+        self.assertIn('not valid JSON', bad_json.get_data(as_text=True))
+        piped = {**base_form, 'command_template': 'grep -- {word} /var/log/syslog | tail -n 20'}
+        needs_ack = self.client.post('/agents/actions/new', data=piped)
+        self.assertIn('I understand', needs_ack.get_data(as_text=True))
+        with self.app.app_context():
+            self.assertIsNone(self.models.Action.query.filter_by(name='grep_log').first())
+        saved = self.client.post('/agents/actions/new', data={**piped, 'acknowledge': 'on'})
+        self.assertEqual(saved.status_code, 302)
+        with self.app.app_context():
+            action = self.models.Action.query.filter_by(name='grep_log').one()
+            self.assertTrue(action.enabled)
+            self.assertEqual(action.parameter_definitions()[0]['regex'], '[a-z]+')
+            self.assertEqual(action.risk, 'read')
+        self.assertIn('action.create', self.audit_actions())
+        duplicate = self.client.post('/agents/actions/new', data={**piped, 'acknowledge': 'on'})
+        self.assertIn('already exists', duplicate.get_data(as_text=True))
+
+    def test_credential_set_used_by_a_host_cannot_be_deleted(self):
+        self.login()
+        with self.app.app_context():
+            cred_id = self.models.CredentialSet.query.one().id
+        response = self.client.post('/delete_credential', data={'credential_id': cred_id}, follow_redirects=True)
+        self.assertIn('used by agent host(s) db1, web1', response.get_data(as_text=True))
+        with self.app.app_context():
+            self.assertIsNotNone(self.db.session.get(self.models.CredentialSet, cred_id))
+
+    def test_host_form_validation(self):
+        self.login()
+        with self.app.app_context():
+            cred_id = self.models.CredentialSet.query.one().id
+            group_id = self.models.HostGroup.query.filter_by(name='web').one().id
+        form = {'name': 'web2', 'address': '10.0.0.12', 'port': '2222', 'credential_set_id': str(cred_id),
+                'groups': [str(group_id)], 'enabled': 'on'}
+        for bad in ({'address': '10.0.0.0/24'}, {'address': 'example.com'}, {'port': '70000'},
+                    {'credential_set_id': '999'}, {'name': 'Web 2'}, {'name': 'web1'}):
+            with self.subTest(bad=bad):
+                self.client.post('/agents/hosts', data={**form, **bad})
+                with self.app.app_context():
+                    self.assertEqual(self.models.Host.query.count(), 2)
+        os.environ['ALLOWED_SCAN_NETWORKS'] = '192.168.0.0/16'
+        self.client.post('/agents/hosts', data=form)
+        os.environ.pop('ALLOWED_SCAN_NETWORKS')
+        with self.app.app_context():
+            self.assertEqual(self.models.Host.query.count(), 2)
+        self.client.post('/agents/hosts', data=form)
+        with self.app.app_context():
+            host = self.models.Host.query.filter_by(name='web2').one()
+            self.assertEqual((host.port, [g.name for g in host.groups]), (2222, ['web']))
+        self.assertIn('web2', [h['name'] for h in self.call('list_hosts')['hosts']])
+        self.client.post(f'/agents/groups/{group_id}/delete')
+        self.assertEqual([h['name'] for h in self.call('list_hosts')['hosts']], ['db1'])
+
+    # -- phase 2: deny policy, write actions, stdin, compose, bulk ------------------
+
+    def add_rule(self, kind, value, scope='global', group=None, host=None):
+        m = self.models
+        with self.app.app_context():
+            rule = m.PolicyRule(kind=kind, value=value, scope=scope,
+                                host_group_id=m.HostGroup.query.filter_by(name=group).one().id if group else None,
+                                host_id=m.Host.query.filter_by(name=host).one().id if host else None)
+            self.db.session.add(rule)
+            self.db.session.commit()
+
+    def grant(self, action_name, group='web', agent_id=None, enable=True):
+        m = self.models
+        with self.app.app_context():
+            action = m.Action.query.filter_by(name=action_name).one()
+            action.enabled = enable
+            group_id = m.HostGroup.query.filter_by(name=group).one().id
+            self.db.session.add(m.AgentGrant(agent_token_id=agent_id or self.agent_id,
+                                             host_group_id=group_id, action_id=action.id))
+            self.db.session.commit()
+
+    def test_default_policy_is_seeded_once(self):
+        with self.app.app_context():
+            rules = {(r.kind, r.value) for r in self.models.PolicyRule.query}
+            self.assertIn(('command', 'reboot'), rules)
+            self.assertIn(('path', '/etc/shadow'), rules)
+            self.models.PolicyRule.query.filter_by(value='reboot').delete()
+            self.db.session.commit()
+            self.assertEqual(self.svc.seed_default_policy(), 0)
+            self.assertIsNone(self.models.PolicyRule.query.filter_by(value='reboot').first())
+
+    def test_policy_scopes(self):
+        calls = self.fake_ssh()
+        with self.app.app_context():
+            uptime = self.models.Action.query.filter_by(name='uptime_load').one()
+            uptime.enabled = True
+            self.db.session.commit()
+        self.grant('uptime_load', group='db')
+        self.add_rule('command', 'uptime', scope='group', group='db')
+        with self.assertRaisesRegex(self.svc.AgentDenied, "'uptime' is denied by policy"):
+            self.call('run_action', 'db1', 'uptime_load', {})
+        self.assertEqual(self.call('run_action', 'web1', 'uptime_load', {})['status'], 'succeeded')
+        self.add_rule('command', 'df', scope='host', host='web1')
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'denied by policy'):
+            self.call('run_action', 'web1', 'disk_usage', {})
+        self.add_rule('path', '/var/log/secure')
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'denied by policy'):
+            self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/secure'})
+        self.assertEqual(calls['commands'], ['uptime'])
+        self.assertEqual(self.audit_actions().count('agent.denied'), 3)
+
+    def test_symlink_into_denied_or_outside_folder_is_refused(self):
+        calls = self.fake_ssh(symlinks={'/var/log/link': '/etc/shadow', '/var/log/out': '/opt/app/log'})
+        result = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/link'})
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('resolves to /etc/shadow', result['error'])
+        result = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/out'})
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('must be under /var/log/', result['error'])
+        self.assertEqual(calls['commands'], [])  # tail never ran
+        self.assertTrue(all('sudo -k -S' in c for c in calls['checks']))  # checked with the action's rights
+        self.assertEqual(self.audit_actions().count('agent.denied'), 2)
+        self.assertTrue(any('event=denied' in line and 'resolves to /etc/shadow' in line
+                            for line in self.capture.lines))
+        ok = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/syslog'})
+        self.assertEqual(ok['status'], 'succeeded')
+
+    def test_write_actions_run_without_approval_when_granted(self):
+        calls = self.fake_ssh(stdout='web\n')
+        self.grant('docker_restart')
+        result = self.call('run_action', 'web1', 'docker_restart', {'container': 'web'})
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertIn('docker restart -- web', calls['command'])
+        actions = {a['name']: a for a in self.call('list_actions')['actions']}
+        self.assertEqual(actions['docker_restart']['risk'], 'write')
+        self.assertEqual(actions['docker_restart']['category'], 'Docker')
+        with self.assertRaises(self.svc.AgentDenied):
+            self.call('run_action', 'web1', 'docker_restart', {'container': '-rf'})
+
+    def test_compose_write_sends_content_on_stdin_and_hides_it(self):
+        current = 'services:\n  web:\n    image: nginx:1.26\n    environment: [DB_PASSWORD=Hunter2-Secret]\n'
+        new = current.replace('1.26', '1.27')
+        calls = self.fake_ssh(stdout='saved\n', files={'/opt/app/compose.yaml': current})
+        self.grant('compose_write')
+        result = self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/compose.yaml', 'content': new})
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.assertEqual(calls['stdin'], 'Sud0-Pa55word!\n' + new)
+        self.assertNotIn('Hunter2', calls['command'])
+        self.assertRegex(result['parameters']['content'], r'^<\d+ bytes, sha256 [0-9a-f]{16}>$')
+        with self.app.app_context():
+            run = self.db.session.get(self.models.ActionRun, result['run_id'])
+            self.assertNotIn('Hunter2', run.parameters + run.rendered_command)
+        self.assertNotIn('Hunter2', '\n'.join(self.capture.lines))
+
+    def test_compose_write_refuses_new_host_access(self):
+        current = 'services:\n  web:\n    image: nginx\n    volumes: ["/var/log/nginx:/logs"]\n'
+        calls = self.fake_ssh(files={'/opt/app/compose.yaml': current})
+        self.grant('compose_write')
+        escalate = current + '    privileged: true\n'
+        result = self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/compose.yaml', 'content': escalate})
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('privileged', result['error'])
+        mount = current.replace('"/var/log/nginx:/logs"', '"/var/log/nginx:/logs", "/:/host"')
+        result = self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/compose.yaml', 'content': mount})
+        self.assertIn('bind mount /', result['error'])
+        broken = self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/compose.yaml', 'content': 'services: ['})
+        self.assertIn('not a valid compose file', broken['error'])
+        self.assertEqual(calls['commands'], [])
+        same = self.call('run_action', 'web1', 'compose_write',
+                         {'file': '/opt/app/compose.yaml', 'content': current.replace('nginx', 'nginx:1.27')})
+        self.assertEqual(same['status'], 'succeeded')
+        with self.assertRaises(self.svc.AgentDenied):  # file name pattern
+            self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/.env', 'content': 'X=1'})
+
+    def test_bulk_run_on_group_and_hosts(self):
+        m = self.models
+        with self.app.app_context():
+            cred_id = m.CredentialSet.query.one().id
+            web = m.HostGroup.query.filter_by(name='web').one()
+            for i in range(2, 6):
+                host = m.Host(name=f'web{i}', address=f'10.0.0.{10 + i}', credential_set_id=cred_id)
+                host.groups.append(web)
+                self.db.session.add(host)
+            self.db.session.commit()
+        self.add_rule('command', 'df', scope='host', host='web3')
+        calls = self.fake_ssh(stdout='Filesystem\n' + 'x' * 5000)
+        result = self.call('run_action_on_hosts', 'disk_usage', None, 'web', None, 300)
+        self.assertEqual(result['hosts'], 5)
+        self.assertEqual(result['summary'], {'succeeded': 4, 'refused': 1})
+        by_host = {r['host']: r for r in result['results']}
+        self.assertEqual(by_host['web3']['status'], 'refused')
+        self.assertIn('[... ', by_host['web1']['stdout'])
+        self.assertLess(len(by_host['web1']['stdout']), 400)
+        self.assertEqual(sorted(calls['hosts']), ['10.0.0.11', '10.0.0.12', '10.0.0.14', '10.0.0.15'])
+        runs = self.call('list_runs', None, 100, result['batch_id'])['runs']
+        self.assertEqual(len(runs), 4)
+        self.assertTrue(all(r['batch_id'] == result['batch_id'] for r in runs))
+        full = self.call('get_run', by_host['web1']['run_id'])
+        self.assertGreater(len(full['stdout']), 5000)
+        mixed = self.call('run_action_on_hosts', 'disk_usage', ['web1', 'db1', 'nohost'], None, None, 2000)
+        self.assertEqual({r['host']: r['status'] for r in mixed['results']},
+                         {'web1': 'succeeded', 'db1': 'refused', 'nohost': 'refused'})
+        actions = self.audit_actions()
+        self.assertEqual(actions.count('run.batch'), 2)
+        self.assertNotIn('run.request', actions)  # bulk runs are not audited one by one
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'no grant for this action on group db'):
+            self.call('run_action_on_hosts', 'disk_usage', None, 'db', None, 2000)
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'give hosts'):
+            self.call('run_action_on_hosts', 'disk_usage', [], None, None, 2000)
+        with mock.patch.object(self.svc, 'AGENT_MAX_HOSTS_PER_CALL', 3):
+            with self.assertRaisesRegex(self.svc.AgentDenied, 'too many hosts'):
+                self.call('run_action_on_hosts', 'disk_usage', None, 'web', None, 2000)
+
+    def test_list_groups_and_paged_hosts(self):
+        groups = {g['name']: g for g in self.call('list_groups')['groups']}
+        self.assertEqual(groups['web']['actions'], ['disk_usage', 'tail_log'])
+        self.assertEqual(groups['db']['hosts'], 1)
+        page = self.call('list_hosts', None, 1, 1)
+        self.assertEqual((page['total'], len(page['hosts'])), (2, 1))
+        self.assertEqual([h['name'] for h in self.call('list_hosts', 'db', 200, 0)['hosts']], ['db1'])
+
+    def test_upgrade_from_phase1_seeds_new_actions_only(self):
+        m = self.models
+        with self.app.app_context():
+            m.AppSetting.query.delete()
+            m.AgentGrant.query.delete()
+            m.Action.query.filter(m.Action.name.notin_(['disk_usage', 'tail_log'])).delete()
+            m.Action.query.filter_by(name='tail_log').one().category = None
+            self.db.session.commit()
+            m.set_setting(self.svc.STARTER_SEEDED_KEY, 'yes')  # a phase 1 installation
+            created = self.svc.seed_starter_actions()
+            names = {a.name for a in m.Action.query}
+            self.assertIn('server_health', names)
+            self.assertIn('compose_write', names)
+            self.assertNotIn('os_release', names)  # deleted by the admin in phase 1: stays deleted
+            new_names = {a['name'] for a in self.aa_starter()} - set(self.phase1())
+            self.assertEqual(created, len(new_names))
+            self.assertEqual(m.Action.query.filter_by(name='tail_log').one().category, 'Logs')
+            self.assertFalse(m.Action.query.filter_by(name='server_health').one().enabled)
+            self.assertEqual(self.svc.seed_starter_actions(), 0)
+
+    def aa_starter(self):
+        import agent_actions
+        return agent_actions.STARTER_ACTIONS
+
+    def phase1(self):
+        import agent_actions
+        return agent_actions.PHASE1_STARTER_NAMES
+
+    def test_policy_page(self):
+        self.login()
+        with self.app.app_context():
+            group_id = self.models.HostGroup.query.filter_by(name='db').one().id
+        self.assertEqual(self.client.get('/agents/policy').status_code, 200)
+        self.client.post('/agents/policy', data={'kind': 'command', 'value': ' docker   compose  restart ',
+                                                 'scope': 'group', 'host_group_id': str(group_id)})
+        self.client.post('/agents/policy', data={'kind': 'path', 'value': 'relative/path', 'scope': 'global'})
+        self.client.post('/agents/policy', data={'kind': 'path', 'value': '/srv/x', 'scope': 'host', 'host_id': '999'})
+        with self.app.app_context():
+            rule = self.models.PolicyRule.query.filter_by(value='docker compose restart').one()
+            self.assertEqual(rule.scope_label(), 'group db')
+            self.assertIsNone(self.models.PolicyRule.query.filter_by(value='relative/path').first())
+            self.assertIsNone(self.models.PolicyRule.query.filter_by(value='/srv/x').first())
+            rule_id = rule.id
+        self.client.post(f'/agents/policy/{rule_id}/delete')
+        self.assertEqual(self.audit_actions()[-2:], ['policy.create', 'policy.delete'])
+        self.login('viewer', base.VIEWER_PASSWORD)
+        self.assertEqual(self.client.post('/agents/policy', data={'kind': 'command', 'value': 'x'}).status_code, 302)
+
+    def test_action_form_refuses_global_policy_conflict_and_saves_risk(self):
+        self.login()
+        form = {'name': 'list_cron', 'title': 'Cron', 'command_template': 'crontab -l', 'parameters': '[]',
+                'timeout_seconds': '30', 'risk': 'write', 'category': 'Power'}
+        page = self.client.post('/agents/actions/new', data=form).get_data(as_text=True)
+        self.assertIn('conflicts with the deny policy', page)
+        form.update(name='restart_nginx', command_template='systemctl restart nginx')
+        self.assertEqual(self.client.post('/agents/actions/new', data=form).status_code, 302)
+        with self.app.app_context():
+            action = self.models.Action.query.filter_by(name='restart_nginx').one()
+            self.assertEqual((action.risk, action.category), ('write', 'Power'))
+
+    def test_setup_page_and_skill_download(self):
+        import io
+        import re
+        import zipfile
+        self.login()
+        page = self.client.get('/agents/setup').get_data(as_text=True)
+        self.assertIn('http://localhost:8765/mcp', page)
+        response = self.client.get('/agents/skill.zip')
+        self.assertEqual(response.status_code, 200)
+        archive = zipfile.ZipFile(io.BytesIO(response.data))
+        self.assertEqual(archive.namelist(), ['subnet-whisperer/SKILL.md'])
+        text = archive.read('subnet-whisperer/SKILL.md').decode()
+        front = re.match(r'^---\n(.*?)\n---\n', text, re.S).group(1)
+        import yaml
+        meta = yaml.safe_load(front)
+        self.assertEqual(meta['name'], 'subnet-whisperer')  # must match the folder name
+        self.assertRegex(meta['name'], r'^[a-z0-9]+(-[a-z0-9]+)*$')
+        self.assertLessEqual(len(meta['description']), 1024)
+        self.assertLessEqual(len(meta.get('compatibility', '')), 500)
+        for tool in ('list_groups', 'run_action_on_hosts', 'get_run'):
+            self.assertIn(tool, text)
+
+    def test_mcp_skill_resource(self):
+        import httpx2
+        from mcp.client import Client
+        from mcp.client.streamable_http import streamable_http_client
+        url = f'http://127.0.0.1:{self.port}/mcp'
+
+        async def go():
+            headers = {'Authorization': f'Bearer {self.token}'}
+            async with Client(streamable_http_client(url, http_client=httpx2.AsyncClient(headers=headers))) as c:
+                resources = await c.list_resources()
+                content = await c.read_resource('skill://subnet-whisperer/SKILL.md')
+                return resources, content
+        resources, content = asyncio.run(go())
+        self.assertIn('skill://subnet-whisperer/SKILL.md', [str(r.uri) for r in resources.resources])
+        self.assertIn('name: subnet-whisperer', content.contents[0].text)
+
+    def test_policy_exemption_lets_read_action_use_protected_path(self):
+        m = self.models
+        with self.app.app_context():
+            keys = m.Action.query.filter_by(name='ir_ssh_keys').one()
+            self.assertEqual(keys.exempt_paths(), ['/root/.ssh/', '/home/*/.ssh/'])
+            self.assertIn('/root/.ssh/authorized_keys', keys.command_template)
+        calls = self.fake_ssh(stdout='REC\tkey\tuser=root\tfp=SHA256:x\n')
+        self.grant('ir_ssh_keys')
+        result = self.call('run_action', 'web1', 'ir_ssh_keys', {})
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.assertIn('/root/.ssh/authorized_keys', calls['command'])
+        listed = {a['name']: a for a in self.call('list_actions')['actions']}
+        self.assertEqual(listed['ir_ssh_keys']['policy_exemptions'], ['/root/.ssh/', '/home/*/.ssh/'])
+        # a write action never gets the exemption, even if one is stored
+        with self.app.app_context():
+            keys = m.Action.query.filter_by(name='ir_ssh_keys').one()
+            keys.risk = 'write'
+            self.db.session.commit()
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'denied by policy'):
+            self.call('run_action', 'web1', 'ir_ssh_keys', {})
+        # exemptions are per path: another protected path in the same action is still refused
+        with self.app.app_context():
+            keys = m.Action.query.filter_by(name='ir_ssh_keys').one()
+            keys.risk = 'read'
+            keys.command_template += '; cat /etc/shadow'
+            self.db.session.commit()
+        with self.assertRaisesRegex(self.svc.AgentDenied, '/etc/shadow is (denied|blocked)'):
+            self.call('run_action', 'web1', 'ir_ssh_keys', {})
+
+    def test_action_form_exemptions(self):
+        self.login()
+        form = {'name': 'read_root_keys', 'title': 'Keys', 'command_template': 'ls -l /root/.ssh/authorized_keys',
+                'parameters': '[]', 'timeout_seconds': '30', 'risk': 'read', 'exempt_paths': ''}
+        page = self.client.post('/agents/actions/new', data=form).get_data(as_text=True)
+        self.assertIn('conflicts with the deny policy', page)
+        form['exempt_paths'] = '/root/.ssh/\n'
+        self.assertEqual(self.client.post('/agents/actions/new', data=form).status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(self.models.Action.query.filter_by(name='read_root_keys').one().exempt_paths(),
+                             ['/root/.ssh/'])
+        bad = dict(form, name='write_root_keys', risk='write')
+        self.assertIn('Only read actions can have policy exemptions',
+                      self.client.post('/agents/actions/new', data=bad).get_data(as_text=True))
+        broad = dict(form, name='everything', exempt_paths='/')
+        self.assertIn('too broad', self.client.post('/agents/actions/new', data=broad).get_data(as_text=True))
+        self.assertIn('policy exempt', self.client.get('/agents/actions').get_data(as_text=True))
+
+    def test_analyze_batches_tool(self):
+        m = self.models
+        with self.app.app_context():
+            cred_id = m.CredentialSet.query.one().id
+            web = m.HostGroup.query.filter_by(name='web').one()
+            for i in range(2, 5):
+                host = m.Host(name=f'web{i}', address=f'10.0.0.{10 + i}', credential_set_id=cred_id)
+                host.groups.append(web)
+                self.db.session.add(host)
+            self.db.session.commit()
+        self.grant('ir_auth_events')
+        stdout = ('REC\tlogin\tts=2026-12-03T10:00:00+00:00\tuser=intruder\tsrc=203.0.113.9\tresult=accepted\n'
+                  'REC\tlogin\tts=2026-12-03T10:01:00+00:00\tuser=deploy\tsrc=10.0.0.5\tresult=accepted\n')
+        self.fake_ssh(stdout=stdout)
+        batch = self.call('run_action_on_hosts', 'ir_auth_events', None, 'web', {}, 2000)
+        self.assertEqual(batch['summary'], {'succeeded': 4})
+        result = self.call('analyze_batches', [batch['batch_id']], 20, 3)
+        titles = ' | '.join(f['title'] for f in result['findings'])
+        self.assertIn('user intruder logged in to 4 hosts', titles)
+        self.assertIn('203.0.113.9 (public address)', titles)
+        self.assertEqual(result['runs'], 4)
+        self.assertIn('not verdicts', result['note'])
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'batch_ids'):
+            self.call('analyze_batches', ['not-a-batch'], 20, 3)
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'no runs of yours'):
+            self.call('analyze_batches', ['0123456789abcdef'], 20, 3)
+
+
+if __name__ == '__main__':
+    unittest.main()

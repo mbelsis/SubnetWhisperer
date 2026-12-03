@@ -1,0 +1,30 @@
+{% extends 'base.html' %}
+{% block title %}Agent Activity{% endblock %}
+{% block content %}
+<h1><i class="fas fa-list-check me-2"></i> Agent Activity</h1>
+<p class="lead">Every action an agent ran: who, from where, on which host, with which parameters, and the outcome. Refused calls are in the <a href="{{ url_for('audit_log', action='agent.denied') }}">audit log</a>. Times are UTC.</p>
+<form method="GET" action="{{ url_for('agent_activity') }}" class="row g-2 align-items-end mb-3">
+    <div class="col-sm-3 col-md-2"><label class="form-label" for="agent">Agent</label><input id="agent" name="agent" class="form-control" value="{{ agent }}"></div>
+    <div class="col-sm-3 col-md-2"><label class="form-label" for="host">Host</label><input id="host" name="host" class="form-control" value="{{ host }}"></div>
+    <div class="col-sm-3 col-md-2"><label class="form-label" for="action">Action</label><input id="action" name="action" class="form-control" value="{{ action }}"></div>
+    <div class="col-sm-3 col-md-2"><label class="form-label" for="status">Status</label>
+        <select id="status" name="status" class="form-select"><option value="">All</option>
+        {% for s in statuses %}<option value="{{ s }}" {% if status == s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></div>
+    {% if batch %}<input type="hidden" name="batch" value="{{ batch }}"><div class="col-auto"><span class="badge bg-secondary">batch {{ batch }}</span></div>{% endif %}
+    <div class="col-auto"><button class="btn btn-primary"><i class="fas fa-filter me-1"></i> Filter</button>
+        <a href="{{ url_for('agent_activity') }}" class="btn btn-outline-secondary">Reset</a></div>
+    <div class="col text-end text-muted small">{{ total }} run{{ '' if total == 1 else 's' }}</div>
+</form>
+<div class="card"><div class="card-body p-0">
+    {% set show_agent = true %}
+    {% include 'agent_runs_table.html' %}
+</div></div>
+{% if pages > 1 %}
+<nav class="mt-3"><ul class="pagination">
+    {% set args = {'agent': agent, 'host': host, 'action': action, 'status': status, 'batch': batch} %}
+    <li class="page-item {% if page <= 1 %}disabled{% endif %}"><a class="page-link" href="{{ url_for('agent_activity', page=page - 1, **args) }}">Newer</a></li>
+    <li class="page-item disabled"><span class="page-link">Page {{ page }} of {{ pages }}</span></li>
+    <li class="page-item {% if page >= pages %}disabled{% endif %}"><a class="page-link" href="{{ url_for('agent_activity', page=page + 1, **args) }}">Older</a></li>
+</ul></nav>
+{% endif %}
+{% endblock %}
