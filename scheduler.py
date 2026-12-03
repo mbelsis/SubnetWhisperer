@@ -8,7 +8,8 @@ from sqlalchemy import update
 from app import db, app
 from models import ScheduledScan, ScanSession, scheduled_scan_sessions
 from ssh_utils import start_scan_session
-from subnet_utils import parse_subnet_input
+from models import fail_stale_scan_sessions
+from subnet_utils import parse_subnet_input, disallowed_targets
 from encryption_utils import decrypt_data
 
 # Configure logging
@@ -61,6 +62,11 @@ class SchedulerService:
             try:
                 with app.app_context():
                     try:
+                        try:
+                            fail_stale_scan_sessions()
+                        except Exception:
+                            db.session.rollback()
+                            logger.exception("Could not clean up interrupted scans")
                         self._check_scheduled_scans()
                     finally:
                         db.session.remove()
@@ -134,6 +140,15 @@ class SchedulerService:
         if not ip_addresses:
             logger.warning(f"No valid IP addresses found for scheduled scan {scheduled_scan.id}")
             return None
+
+        # ALLOWED_SCAN_NETWORKS may have changed since the schedule was saved
+        rejected = set(disallowed_targets(ip_addresses))
+        if rejected:
+            logger.warning(f"Scheduled scan {scheduled_scan.id}: skipping {len(rejected)} address(es) "
+                           f"outside ALLOWED_SCAN_NETWORKS")
+            ip_addresses = [ip for ip in ip_addresses if ip not in rejected]
+            if not ip_addresses:
+                return None
 
         # Get commands
         commands = []

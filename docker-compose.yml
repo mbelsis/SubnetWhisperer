@@ -22,13 +22,21 @@ x-app-environment: &app-environment
   MAX_SCAN_IPS: ${MAX_SCAN_IPS:-65536}
   MAX_CONCURRENCY: ${MAX_CONCURRENCY:-100}
   START_SCHEDULER: ${START_SCHEDULER:-true}
+  ALLOWED_SCAN_NETWORKS: ${ALLOWED_SCAN_NETWORKS:-}
+  TRUSTED_PROXY_COUNT: ${TRUSTED_PROXY_COUNT:-0}
+  LOGIN_MAX_FAILURES_PER_USER: ${LOGIN_MAX_FAILURES_PER_USER:-5}
+  LOGIN_MAX_FAILURES_PER_IP: ${LOGIN_MAX_FAILURES_PER_IP:-20}
+  LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
+  SQLITE_WAL: ${SQLITE_WAL:-true}
 
 services:
   web:
     build: .
     ports:
-      # Host port: set HOST_PORT if 5000 is taken (on macOS, AirPlay Receiver uses 5000)
-      - "${HOST_PORT:-5000}:5000"
+      # Host port: set HOST_PORT if 5000 is taken (on macOS, AirPlay Receiver uses 5000).
+      # Published on 127.0.0.1 only, because the app speaks plain HTTP: put an HTTPS
+      # reverse proxy in front, or set HOST_BIND=0.0.0.0 to expose it directly.
+      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-5000}:5000"
     volumes:
       - ./instance:/app/instance
       - ./logs:/app/logs
@@ -40,7 +48,7 @@ services:
   web-postgres:
     build: .
     ports:
-      - "${HOST_PORT:-5000}:5000"
+      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-5000}:5000"
     volumes:
       - ./instance:/app/instance
       - ./logs:/app/logs

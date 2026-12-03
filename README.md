@@ -219,7 +219,9 @@ make prune          # Host-wide 'docker system prune', asks for confirmation fir
 
 The Makefile uses `docker compose`. For the legacy binary run `make COMPOSE=docker-compose <target>`.
 
-Compose reads `.env` from the project folder and passes these variables to the app: `ENCRYPTION_KEY`, `FLASK_SECRET_KEY` (legacy, no default), `SESSION_SECRET`, `ADMIN_PASSWORD`, `SESSION_COOKIE_SECURE`, `COMMAND_SANITIZATION`, `SSH_HOST_KEY_POLICY`, `MAX_SCAN_IPS`, `MAX_CONCURRENCY`, `START_SCHEDULER` and `DATABASE_URL`. Empty values count as unset.
+Compose reads `.env` from the project folder and passes these variables to the app: `ENCRYPTION_KEY`, `FLASK_SECRET_KEY` (legacy, no default), `SESSION_SECRET`, `ADMIN_PASSWORD`, `SESSION_COOKIE_SECURE`, `COMMAND_SANITIZATION`, `SSH_HOST_KEY_POLICY`, `MAX_SCAN_IPS`, `MAX_CONCURRENCY`, `START_SCHEDULER`, `ALLOWED_SCAN_NETWORKS`, `TRUSTED_PROXY_COUNT`, `LOGIN_MAX_FAILURES_PER_USER`, `LOGIN_MAX_FAILURES_PER_IP`, `LOGIN_LOCKOUT_MINUTES`, `SQLITE_WAL` and `DATABASE_URL`. Empty values count as unset.
+
+- **Port binding**: the app is published on `127.0.0.1` only (`HOST_BIND`, default `127.0.0.1`), because it speaks plain HTTP and SSH passwords and keys are entered in it. To reach it from other machines, put an HTTPS reverse proxy in front (and set `SESSION_COOKIE_SECURE=true` and `TRUSTED_PROXY_COUNT=1`), or set `HOST_BIND=0.0.0.0` on a network you trust.
 
 - **Encryption key**: if `ENCRYPTION_KEY` is not set, the app creates `instance/.encryption_key` in the bind-mounted `./instance` folder on first start. Back it up.
 - **PostgreSQL**: the `postgres` profile takes `POSTGRES_USER` (default `postgres`), `POSTGRES_PASSWORD` (required) and `POSTGRES_DB` (default `subnet_whisperer`) and builds `DATABASE_URL` from them. The database port is **not** published on the host; only the app container can reach it. Use a password without URL-special characters (`@ : / ? #`).
@@ -268,7 +270,12 @@ All settings are environment variables. [.env.example](.env.example) documents e
 | `FLASK_HOST` | `127.0.0.1` | Bind address (`main.py` only) |
 | `PORT` | `5000` | Port (`main.py` only) |
 | `HOST_PORT` | `5000` | Host port published by docker compose |
+| `HOST_BIND` | `127.0.0.1` | Host address docker compose publishes on |
 | `SESSION_COOKIE_SECURE` | `false` | Send the session cookie over HTTPS only |
+| `TRUSTED_PROXY_COUNT` | `0` | Number of reverse proxies whose `X-Forwarded-*` headers are trusted |
+| `LOGIN_MAX_FAILURES_PER_USER` | `5` | Failed logins per username before it is locked out for a while |
+| `LOGIN_MAX_FAILURES_PER_IP` | `20` | Failed logins per client address before it is locked out for a while |
+| `LOGIN_LOCKOUT_MINUTES` | `15` | Window for the two limits above |
 | `COMMAND_SANITIZATION` | `enabled` | Command filter mode (`enabled` or `disabled`) |
 | `SSH_HOST_KEY_POLICY` | `tofu` | `tofu`, `reject` or `warn` |
 | `SSH_KNOWN_HOSTS_FILE` | `instance/known_hosts` | Known-hosts file used by the app |
@@ -277,6 +284,8 @@ All settings are environment variables. [.env.example](.env.example) documents e
 | `SSH_MAX_OUTPUT_BYTES` | `1048576` | Output kept per stream per command (truncated beyond this) |
 | `MAX_SCAN_IPS` | `65536` | Maximum IP addresses per scan |
 | `MAX_CONCURRENCY` | `100` | Maximum concurrent connections per scan (minimum 1) |
+| `ALLOWED_SCAN_NETWORKS` | unset | Networks any scan may target (CIDR/addresses/ranges); unset = any |
+| `SQLITE_WAL` | `true` | SQLite WAL journaling (set `false` on filesystems without support) |
 | `START_SCHEDULER` | `true` | Set to `false` to disable the background scheduler |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `postgres`, required, `subnet_whisperer` | docker compose `postgres` profile |
 
@@ -336,6 +345,7 @@ On **Credentials**, click **Add New Credential Set** and enter: username; authen
 
 - Secrets are encrypted in the database (see [Where Credentials Are Stored](#where-credentials-are-stored)). They are never shown again: when you edit a set, leave the secret fields blank to keep the stored values. If you paste a new key, also enter its passphrase (blank means the new key has none).
 - A scan can use **one** set, or **all** sets: each host is then tried with every set in priority order until one logs in. This is useful when different servers use different accounts.
+- **Allowed networks** (optional): with password authentication, the password is sent to whichever SSH server answers, and a host seen for the first time is trusted automatically (TOFU). A rogue or compromised machine in a scanned range could therefore collect every password that is tried against it, and the sudo password. Limit each set to the networks where its account actually exists: the set is then never tried against other hosts. Prefer SSH keys, which are never revealed to the server.
 - A set that is used by a schedule can't be deleted until the schedule is changed.
 
 ### 4. Create Command Templates
@@ -414,10 +424,12 @@ Subnet Whisperer stores SSH credentials and runs commands on remote hosts. Run i
 
 ### Authentication and Roles
 
-- All pages require login (Flask-Login, bcrypt password hashes, minimum length 8).
+- All pages require login (Flask-Login, bcrypt password hashes, 8 characters to 72 bytes).
+- Failed logins are throttled: after `LOGIN_MAX_FAILURES_PER_USER` failures for a username, or `LOGIN_MAX_FAILURES_PER_IP` from one address, within `LOGIN_LOCKOUT_MINUTES`, further attempts get HTTP 429 until the window passes. The counters are kept in memory (per process). Behind a reverse proxy set `TRUSTED_PROXY_COUNT`, otherwise all clients share the proxy's address.
 - The first admin's password comes from `ADMIN_PASSWORD` or is generated (see [First Login](#first-login)). A password change is forced at first login.
 - **Admins** can: manage users; view and manage credential sets (`/credentials` and the credential API); use saved credential sets in scans; create, edit, activate and delete schedules; create, edit and delete command templates; delete scans.
-- **Non-admins** can: run scans with manually entered credentials; view results and exports; list templates and use them in scans; change their own password.
+- **Non-admins** can: run scans with manually entered credentials; view results and exports **of their own scans only** (admin and scheduled scans may contain output gathered with saved credentials); list templates and use them in scans; change their own password. They cannot scan loopback, link-local, multicast or reserved addresses.
+- `ALLOWED_SCAN_NETWORKS` limits the targets of every scan, including admin and scheduled scans. Without it, any logged-in user can make the server open SSH connections to any address and port it can reach, which also reveals which ports are open there.
 - CSRF protection covers all forms and AJAX requests. Tokens last as long as the session.
 - Logout is a POST request with a CSRF token. Session cookies are `SameSite=Lax`, and `Secure` when `SESSION_COOKIE_SECURE=true`.
 - The session is signed with `SESSION_SECRET`, or with a secret generated once and stored in `instance/.secret_key`.
@@ -508,6 +520,10 @@ To run pipelines while keeping the filter enabled, put them in a script on the t
 - **PostgreSQL in compose** now needs `POSTGRES_PASSWORD`, and port 5432 is no longer published. If your existing `postgres_data` volume was initialised with `postgres`/`postgres`, set `POSTGRES_PASSWORD=postgres` (or change the password inside the database first).
 - **Python 3.11** is now required.
 - **Schedules** are interpreted in UTC. Check the start and end times of existing schedules.
+- **Scan visibility**: scans now record who started them. Non-admin users only see scans they started after this upgrade; older scans and scheduled scans are visible to admins only.
+- **Docker port**: compose now publishes on `127.0.0.1` by default. Set `HOST_BIND=0.0.0.0` to keep the old behaviour (preferably behind HTTPS).
+- **Passwords** longer than 72 bytes can no longer be set (bcrypt ignores the rest). Existing longer passwords keep working.
+- **Interrupted scans**: scans left in "running" by a restart are marked failed automatically (within 5 minutes of their last heartbeat) and can then be deleted.
 
 ## Testing
 

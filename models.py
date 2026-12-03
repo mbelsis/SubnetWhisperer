@@ -1,10 +1,22 @@
 from app import db
 from datetime import datetime, timedelta
+import logging
+from sqlalchemy import update, func
 import json
 from enum import Enum
 from flask_login import UserMixin
 import bcrypt
 import calendar
+
+# bcrypt only uses the first 72 bytes of a password; bcrypt >= 5 raises
+# ValueError for longer input instead of truncating it.
+BCRYPT_MAX_PASSWORD_BYTES = 72
+
+# A running scan refreshes ScanSession.heartbeat_at every 30 seconds; one whose
+# heartbeat is older than this was interrupted (app restart or crash).
+SCAN_STALE_AFTER = timedelta(minutes=5)
+
+logger = logging.getLogger(__name__)
 
 
 def _iso(dt):
@@ -33,10 +45,19 @@ class User(UserMixin, db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     def set_password(self, password):
-        self.password_hash = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+        encoded = password.encode('utf-8')
+        if len(encoded) > BCRYPT_MAX_PASSWORD_BYTES:
+            raise ValueError(f"Password must be at most {BCRYPT_MAX_PASSWORD_BYTES} bytes")
+        self.password_hash = bcrypt.hashpw(encoded, bcrypt.gensalt()).decode('utf-8')
 
     def check_password(self, password):
-        return bcrypt.checkpw(password.encode('utf-8'), self.password_hash.encode('utf-8'))
+        # Truncate like bcrypt < 5 did, so hashes created by older versions
+        # keep verifying and bcrypt >= 5 never raises on long input.
+        encoded = (password or '').encode('utf-8')[:BCRYPT_MAX_PASSWORD_BYTES]
+        try:
+            return bcrypt.checkpw(encoded, self.password_hash.encode('utf-8'))
+        except ValueError:
+            return False
 
     def session_token(self):
         """Short fingerprint of the password hash; changes whenever the password changes."""
@@ -82,6 +103,9 @@ class CredentialSet(db.Model):
     sudo_password_encrypted = db.Column(db.Text)  # For sudo commands
     description = db.Column(db.String(255))  # Optional description
     priority = db.Column(db.Integer, default=0)  # Priority order for trying credentials
+    # Optional networks (CIDR/ranges, like the scan input) this credential set may be
+    # sent to. Empty means any host. Limits which hosts ever receive these secrets.
+    allowed_networks = db.Column(db.Text)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
@@ -100,6 +124,7 @@ class CredentialSet(db.Model):
             'has_sudo_password': bool(self.sudo_password_encrypted),
             'description': self.description,
             'priority': self.priority,
+            'allowed_networks': self.allowed_networks or '',
             'created_at': _iso(self.created_at),
             'updated_at': _iso(self.updated_at)
         }
@@ -133,6 +158,11 @@ class ScanSession(db.Model):
     started_at = db.Column(db.DateTime, default=datetime.utcnow)
     completed_at = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    # User who started the scan; NULL for scheduled scans (admin-only) and old rows
+    created_by_id = db.Column(db.Integer, db.ForeignKey('users.id'))
+    # Updated periodically by the scan worker; a running scan without recent
+    # heartbeats was interrupted (restart/crash) and is marked failed.
+    heartbeat_at = db.Column(db.DateTime)
     
     # Relationships
     results = db.relationship('ScanResult', backref='session', lazy=True, cascade='all, delete-orphan')
@@ -326,3 +356,33 @@ class ScheduledScan(db.Model):
 
         self.next_run = next_run
         return next_run
+
+
+def fail_stale_scan_sessions(now=None):
+    """Mark scans that stopped sending heartbeats (app restart or crash) as failed.
+
+    A scan only runs inside the process that started it, so a 'running' scan
+    without a recent heartbeat can never finish. Must be called inside an app
+    context. Returns the number of sessions updated.
+    """
+    now = now or datetime.utcnow()
+    cutoff = now - SCAN_STALE_AFTER
+    last_seen = func.coalesce(ScanSession.heartbeat_at, ScanSession.started_at,
+                                 ScanSession.created_at)
+    result = db.session.execute(
+        update(ScanSession)
+        .where(ScanSession.status == 'running', last_seen < cutoff)
+        .values(status='failed', completed_at=now)
+        .execution_options(synchronize_session=False))
+    db.session.commit()
+    if result.rowcount:
+        logger.warning("Marked %s interrupted scan(s) as failed", result.rowcount)
+    return result.rowcount
+
+
+def is_scan_stale(scan_session, now=None):
+    """True if a 'running' scan has not sent a heartbeat recently."""
+    if scan_session.status != 'running':
+        return False
+    last_seen = scan_session.heartbeat_at or scan_session.started_at or scan_session.created_at
+    return last_seen is None or last_seen < (now or datetime.utcnow()) - SCAN_STALE_AFTER

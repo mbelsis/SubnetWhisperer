@@ -227,6 +227,11 @@ class CredentialSetForm(FlaskForm):
     priority = IntegerField('Priority', validators=[NumberRange(min=0, max=100)], 
                           default=0,
                           description='Priority for trying this credential (higher numbers = higher priority)')
+
+    allowed_networks = TextAreaField('Allowed Networks', validators=[Optional()],
+                                     description='Optional. Only send these credentials to hosts in these '
+                                                 'networks (CIDR, address or range; one per line or '
+                                                 'comma-separated). Leave blank to allow any host.')
     
     def validate_password(self, field):
         """Validate that password is provided when auth_type is password (only for new credentials)"""

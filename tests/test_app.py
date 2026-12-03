@@ -66,6 +66,8 @@ class AppRoutesTestCase(unittest.TestCase):
 
     def setUp(self):
         self.client = self.app.test_client()
+        self.app_module.login_throttle._failures.clear()
+        os.environ.pop("ALLOWED_SCAN_NETWORKS", None)
         with self.app.app_context():
             self.db.session.query(self.app_module.ScanResult).delete()
             self.db.session.query(self.app_module.ScanSession).delete()
@@ -329,6 +331,175 @@ class AppRoutesTestCase(unittest.TestCase):
         with self.assertRaisesRegex(paramiko.SSHException, "wrong passphrase"):
             ssh_utils.load_private_key(pem, "wrong")
 
+
+    # --- Fixes from the security review -------------------------------------
+
+    def _make_session(self, created_by_id=None, status="completed", **kwargs):
+        with self.app.app_context():
+            session = self.app_module.ScanSession(
+                username="t", auth_type="password", total_ips=1, status=status,
+                created_by_id=created_by_id, **kwargs)
+            self.db.session.add(session)
+            self.db.session.commit()
+            return session.id
+
+    def _user_id(self, username):
+        with self.app.app_context():
+            return self.app_module.User.query.filter_by(username=username).one().id
+
+    def test_non_admin_only_sees_own_scans(self):
+        admin_scan = self._make_session(created_by_id=self._user_id("admin"))
+        scheduled_scan = self._make_session(created_by_id=None)
+        own_scan = self._make_session(created_by_id=self._user_id("viewer"))
+        self.login("viewer", VIEWER_PASSWORD)
+        for scan_id in (admin_scan, scheduled_scan):
+            self.assertEqual(self.client.get(f"/scan_results/{scan_id}").status_code, 404)
+            self.assertEqual(self.client.get(f"/scan_status/{scan_id}").status_code, 404)
+            self.assertEqual(self.client.get(f"/scan_results/{scan_id}/export/json").status_code, 404)
+        self.assertEqual(self.client.get(f"/scan_results/{own_scan}").status_code, 200)
+        page = self.client.get("/results").data.decode()
+        self.assertIn(f'data-scan-id="{own_scan}"', page)
+        self.assertNotIn(f'data-scan-id="{admin_scan}"', page)
+
+    def test_admin_sees_all_scans_with_counts(self):
+        scan_id = self._make_session(created_by_id=self._user_id("viewer"))
+        with self.app.app_context():
+            self.db.session.add_all([
+                self.app_module.ScanResult(scan_session_id=scan_id, ip_address="10.0.0.1", status_code="success"),
+                self.app_module.ScanResult(scan_session_id=scan_id, ip_address="10.0.0.2", status_code="failed"),
+                self.app_module.ScanResult(scan_session_id=scan_id, ip_address="10.0.0.3", status_code="pending"),
+            ])
+            self.db.session.commit()
+        self.login()
+        response = self.client.get("/results")
+        self.assertEqual(response.status_code, 200)
+        page = response.data.decode()
+        self.assertIn(f'data-scan-id="{scan_id}"', page)
+        self.assertIn('<td class="text-success">1</td>', page)
+        self.assertIn('<td class="text-danger">1</td>', page)
+        self.assertIn('<td>3</td>', page)
+
+    def test_started_scan_records_owner(self):
+        import ssh_utils
+        original = ssh_utils.start_scan_session
+        ssh_utils.start_scan_session = lambda **kwargs: None
+        try:
+            self.login("viewer", VIEWER_PASSWORD)
+            response = self.client.post("/start_scan", json={
+                "subnets": "192.168.1.10", "username": "u", "password": "p"})
+        finally:
+            ssh_utils.start_scan_session = original
+        self.assertEqual(response.status_code, 200, response.get_json())
+        with self.app.app_context():
+            scan = self.db.session.get(self.app_module.ScanSession, response.get_json()["scan_id"])
+            self.assertEqual(scan.created_by_id, self._user_id("viewer"))
+
+    def test_login_is_throttled_after_repeated_failures(self):
+        for _ in range(5):
+            self.assertEqual(self.login("viewer", "wrong-password").status_code, 200)
+        # Even the right password is refused while locked out
+        self.assertEqual(self.login("viewer", VIEWER_PASSWORD).status_code, 429)
+        # Other accounts are not affected by the per-user limit
+        self.assertEqual(self.login().status_code, 302)
+
+    def test_long_passwords_do_not_crash(self):
+        long_password = "x" * 100
+        with self.app.app_context():
+            user = self.app_module.User.query.filter_by(username="viewer").one()
+            self.assertFalse(user.check_password(long_password))
+            with self.assertRaises(ValueError):
+                user.set_password(long_password)
+        self.assertEqual(self.login("viewer", long_password).status_code, 200)
+        self.login()
+        response = self.client.post("/change_password", data={
+            "current_password": ADMIN_PASSWORD, "new_password": long_password,
+            "confirm_password": long_password})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"at most 72 bytes", response.data)
+
+    def test_non_admin_cannot_scan_loopback(self):
+        self.login("viewer", VIEWER_PASSWORD)
+        response = self.client.post("/start_scan", json={
+            "subnets": "127.0.0.1", "username": "u", "password": "p"})
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("not allowed", response.get_json()["error"])
+
+    def test_allowed_scan_networks_applies_to_admins(self):
+        os.environ["ALLOWED_SCAN_NETWORKS"] = "10.0.0.0/24"
+        self.login()
+        response = self.client.post("/start_scan", json={
+            "subnets": "10.0.0.5, 10.0.1.5", "username": "u", "password": "p"})
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("10.0.1.5", response.get_json()["error"])
+        payload = self.client.post("/validate_subnets", json={"subnets": "10.0.1.5"}).get_json()
+        self.assertFalse(payload["valid"])
+
+    def test_credential_set_not_sent_outside_allowed_networks(self):
+        import ssh_utils
+        from subnet_utils import parse_network_list
+        cred = {"id": 1, "username": "u", "auth_type": "password", "password": "secret",
+                "allowed_networks": parse_network_list("10.0.0.0/24, 10.0.5.1-10.0.5.9")}
+        calls = []
+        original = ssh_utils._connect
+        ssh_utils._connect = lambda *a, **k: calls.append(a) or object()
+        try:
+            errors = []
+            client, used = ssh_utils._try_connect("192.168.1.1", 22, [cred], errors)
+            self.assertIsNone(client)
+            self.assertEqual(calls, [])
+            self.assertIn("outside its allowed networks", errors[0])
+            client, used = ssh_utils._try_connect("10.0.5.3", 22, [cred], [])
+            self.assertIs(used, cred)
+        finally:
+            ssh_utils._connect = original
+
+    def test_credential_set_allowed_networks_saved_and_validated(self):
+        self.login()
+        self.client.post("/add_credential", data={
+            "username": "svc", "auth_type": "password", "password": "pw",
+            "priority": 1, "allowed_networks": "not-a-network"})
+        with self.app.app_context():
+            self.assertEqual(self.app_module.CredentialSet.query.count(), 0)
+        self.client.post("/add_credential", data={
+            "username": "svc", "auth_type": "password", "password": "pw",
+            "priority": 1, "allowed_networks": "10.0.0.0/24"})
+        with self.app.app_context():
+            cred = self.app_module.CredentialSet.query.one()
+            self.assertEqual(cred.allowed_networks, "10.0.0.0/24")
+
+    def test_sudo_password_is_always_consumed_by_sudo(self):
+        import ssh_utils
+        self.assertEqual(ssh_utils._sudo_wrap("sudo ls /root"), "sudo -k -S -p '' ls /root")
+
+    def test_interrupted_scans_are_failed_and_deletable(self):
+        from datetime import datetime, timedelta
+        import ssh_utils
+        old = datetime.utcnow() - timedelta(hours=1)
+        stale = self._make_session(status="running", started_at=old, heartbeat_at=old)
+        live = self._make_session(status="running", heartbeat_at=datetime.utcnow())
+        self.login()
+        self.assertEqual(self.client.delete(f"/api/delete_scan/{live}").status_code, 409)
+        with self.app.app_context():
+            self.assertEqual(ssh_utils.fail_stale_scan_sessions(), 1)
+            self.assertEqual(self.db.session.get(self.app_module.ScanSession, stale).status, "failed")
+            self.assertEqual(self.db.session.get(self.app_module.ScanSession, live).status, "running")
+        self.assertEqual(self.client.delete(f"/api/delete_scan/{stale}").status_code, 200)
+
+    def test_sqlite_uses_wal_and_busy_timeout(self):
+        from sqlalchemy import text
+        with self.app.app_context():
+            with self.db.engine.connect() as conn:
+                self.assertEqual(conn.execute(text("PRAGMA journal_mode")).scalar().lower(), "wal")
+                self.assertEqual(conn.execute(text("PRAGMA busy_timeout")).scalar(), 30000)
+
+    def test_delete_user_keeps_their_scans(self):
+        scan_id = self._make_session(created_by_id=self._user_id("viewer"))
+        self.login()
+        self.client.post(f"/users/{self._user_id('viewer')}/delete")
+        with self.app.app_context():
+            scan = self.db.session.get(self.app_module.ScanSession, scan_id)
+            self.assertIsNotNone(scan)
+            self.assertIsNone(scan.created_by_id)
 
 if __name__ == "__main__":
     unittest.main()

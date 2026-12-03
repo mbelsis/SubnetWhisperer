@@ -1,16 +1,26 @@
 import os
+import time
 import logging
 import secrets
+import sqlite3
+import threading
+from collections import deque
 from functools import wraps
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session, abort
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
 from flask_wtf.csrf import CSRFProtect
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INSTANCE_DIR = os.path.join(BASE_DIR, 'instance')
 MIN_PASSWORD_LENGTH = 8
+# bcrypt only uses 72 bytes (must match models.BCRYPT_MAX_PASSWORD_BYTES)
+MAX_PASSWORD_BYTES = 72
 
 
 def _env_flag(name, default=False):
@@ -82,6 +92,34 @@ app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
     "pool_recycle": 300,
     "pool_pre_ping": True,
 }
+if app.config["SQLALCHEMY_DATABASE_URI"].startswith("sqlite"):
+    # Scan workers write from many threads; wait for locks instead of failing
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"]["connect_args"] = {"timeout": 30}
+
+
+@event.listens_for(Engine, "connect")
+def _configure_sqlite(dbapi_connection, connection_record):
+    """WAL lets readers work while a scan writes; busy_timeout waits for locks."""
+    if not isinstance(dbapi_connection, sqlite3.Connection):
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA busy_timeout=30000")
+        if _env_flag("SQLITE_WAL", default=True):
+            cursor.execute("PRAGMA journal_mode=WAL")
+    finally:
+        cursor.close()
+
+
+# Behind a reverse proxy, trust this many X-Forwarded-* hops so request.remote_addr
+# (login throttling, logs) and the request scheme are correct. Default: 0 (no proxy).
+try:
+    _proxy_hops = int(os.environ.get("TRUSTED_PROXY_COUNT") or 0)
+except ValueError:
+    _proxy_hops = 0
+if _proxy_hops > 0:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=_proxy_hops, x_proto=_proxy_hops,
+                            x_host=_proxy_hops, x_port=_proxy_hops)
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 # Session cookie hardening
@@ -107,6 +145,15 @@ login_manager.login_view = 'login'
 login_manager.login_message_category = 'warning'
 
 
+def _validate_new_password(password):
+    """Return an error message if the password does not meet the policy, else None."""
+    if not password or len(password) < MIN_PASSWORD_LENGTH:
+        return f'Password must be at least {MIN_PASSWORD_LENGTH} characters.'
+    if len(password.encode('utf-8')) > MAX_PASSWORD_BYTES:
+        return f'Password must be at most {MAX_PASSWORD_BYTES} bytes (about {MAX_PASSWORD_BYTES} plain characters).'
+    return None
+
+
 def _create_initial_admin():
     """Create the first admin account with a random (or ADMIN_PASSWORD) password."""
     from models import User
@@ -114,6 +161,10 @@ def _create_initial_admin():
     generated = not password
     if generated:
         password = secrets.token_urlsafe(12)
+    else:
+        error = _validate_new_password(password)
+        if error:
+            raise RuntimeError(f"ADMIN_PASSWORD is not acceptable: {error}")
     admin = User(username='admin', is_admin=True, must_change_password=True)
     admin.set_password(password)
     db.session.add(admin)
@@ -150,9 +201,19 @@ with app.app_context():
     if User.query.count() == 0:
         try:
             _create_initial_admin()
-        except Exception:
+        except IntegrityError:
             db.session.rollback()
             logger.info("Initial admin account already exists (created by another process)")
+
+    # Scans that were running when the app stopped can never finish
+    from models import fail_stale_scan_sessions
+    fail_stale_scan_sessions()
+
+if not app.config["SESSION_COOKIE_SECURE"]:
+    logger.warning(
+        "SESSION_COOKIE_SECURE is off. SSH passwords and keys entered in the web UI travel "
+        "unencrypted unless the app is behind an HTTPS reverse proxy; set "
+        "SESSION_COOKIE_SECURE=true once it is.")
 
 
 def _wants_json():
@@ -213,11 +274,77 @@ def _remove_initial_admin_password_file():
             logger.error("Could not remove %s: %s", INITIAL_ADMIN_PASSWORD_FILE, e)
 
 
-def _validate_new_password(password):
-    """Return an error message if the password does not meet the policy, else None."""
-    if not password or len(password) < MIN_PASSWORD_LENGTH:
-        return f'Password must be at least {MIN_PASSWORD_LENGTH} characters.'
-    return None
+class LoginThrottle:
+    """In-memory limit on failed logins per username and per client address.
+
+    State is per process; the supported deployment runs a single process.
+    """
+
+    def __init__(self, window_seconds=900, per_user=5, per_ip=20):
+        self.window = window_seconds
+        self.limits = {'user': per_user, 'ip': per_ip}
+        self._failures = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, key, now):
+        q = self._failures.get(key)
+        if q is None:
+            return 0
+        while q and q[0] <= now - self.window:
+            q.popleft()
+        if not q:
+            del self._failures[key]
+            return 0
+        return len(q)
+
+    def _keys(self, username, ip):
+        return [(('user', username.lower()), 'user'), (('ip', ip or ''), 'ip')]
+
+    def is_blocked(self, username, ip):
+        now = time.monotonic()
+        with self._lock:
+            return any(self._recent(key, now) >= self.limits[kind]
+                       for key, kind in self._keys(username, ip))
+
+    def record_failure(self, username, ip):
+        now = time.monotonic()
+        with self._lock:
+            if len(self._failures) > 10000:  # bound memory under a spray of usernames
+                for key in list(self._failures):
+                    self._recent(key, now)
+            for key, _ in self._keys(username, ip):
+                self._failures.setdefault(key, deque()).append(now)
+
+    def reset_user(self, username):
+        with self._lock:
+            self._failures.pop(('user', username.lower()), None)
+
+
+def _env_positive_int(name, default):
+    try:
+        value = int(os.environ.get(name) or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+login_throttle = LoginThrottle(
+    window_seconds=_env_positive_int('LOGIN_LOCKOUT_MINUTES', 15) * 60,
+    per_user=_env_positive_int('LOGIN_MAX_FAILURES_PER_USER', 5),
+    per_ip=_env_positive_int('LOGIN_MAX_FAILURES_PER_IP', 20),
+)
+
+# Checked when the username does not exist, so a response takes as long as for
+# a real user and does not reveal which usernames exist.
+_DUMMY_PASSWORD_HASH = None
+
+
+def _dummy_password_check(password):
+    global _DUMMY_PASSWORD_HASH
+    import bcrypt
+    if _DUMMY_PASSWORD_HASH is None:
+        _DUMMY_PASSWORD_HASH = bcrypt.hashpw(secrets.token_bytes(16), bcrypt.gensalt())
+    bcrypt.checkpw((password or '').encode('utf-8')[:MAX_PASSWORD_BYTES], _DUMMY_PASSWORD_HASH)
 
 
 def _json_error(message, status=400):
@@ -245,8 +372,16 @@ def login():
     if request.method == 'POST':
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
+        client_ip = request.remote_addr
+        if login_throttle.is_blocked(username, client_ip):
+            logger.warning("Login throttled for username %r from %s", username, client_ip)
+            flash('Too many failed login attempts. Try again later.', 'danger')
+            return render_template('login.html'), 429
         user = User.query.filter_by(username=username).first()
+        if user is None:
+            _dummy_password_check(password)
         if user and user.check_password(password):
+            login_throttle.reset_user(username)
             login_user(user)
             if user.must_change_password:
                 return redirect(url_for('change_password'))
@@ -255,7 +390,8 @@ def login():
             if not _is_safe_redirect(next_page):
                 next_page = None
             return redirect(next_page or url_for('index'))
-        logger.warning("Failed login attempt for username %r from %s", username, request.remote_addr)
+        login_throttle.record_failure(username, client_ip)
+        logger.warning("Failed login attempt for username %r from %s", username, client_ip)
         flash('Invalid username or password.', 'danger')
     return render_template('login.html')
 
@@ -303,7 +439,7 @@ def create_user():
 @app.route('/users/<int:user_id>/delete', methods=['POST'])
 @admin_required
 def delete_user(user_id):
-    from models import User
+    from models import User, ScanSession
     user = User.query.get_or_404(user_id)
     if user.id == current_user.id:
         flash('You cannot delete your own account.', 'danger')
@@ -312,6 +448,9 @@ def delete_user(user_id):
         flash('You cannot delete the last admin account.', 'danger')
         return redirect(url_for('user_management'))
     username = user.username
+    # Keep the user's scans (visible to admins) but drop the reference
+    ScanSession.query.filter_by(created_by_id=user.id).update(
+        {ScanSession.created_by_id: None}, synchronize_session=False)
     db.session.delete(user)
     db.session.commit()
     flash(f'User "{username}" deleted.', 'success')
@@ -415,6 +554,43 @@ def _split_commands(text):
     if not text or not isinstance(text, str):
         return []
     return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _visible_scans_query():
+    """ScanSession query limited to what the current user may see.
+
+    Admins see every scan. Other users only see scans they started themselves:
+    admin and scheduled scans can contain output gathered with saved credentials.
+    """
+    from models import ScanSession
+    query = ScanSession.query
+    if not current_user.is_admin:
+        query = query.filter(ScanSession.created_by_id == current_user.id)
+    return query
+
+
+def _get_visible_scan_or_404(scan_id):
+    from models import ScanSession
+    scan_session = _visible_scans_query().filter(ScanSession.id == scan_id).first()
+    if scan_session is None:
+        abort(404)
+    return scan_session
+
+
+def _target_restriction_error(ip_addresses, block_special):
+    """Return an error message if any address may not be scanned, else None."""
+    from subnet_utils import disallowed_targets
+    try:
+        rejected = disallowed_targets(ip_addresses, block_special=block_special)
+    except ValueError as e:
+        logger.error(str(e))
+        return "Scan target restrictions are misconfigured; ask an administrator"
+    if not rejected:
+        return None
+    sample = ', '.join(rejected[:5]) + (f" and {len(rejected) - 5} more" if len(rejected) > 5 else "")
+    return (f"{len(rejected)} address(es) are not allowed to be scanned: {sample}. "
+            "Scans are limited to ALLOWED_SCAN_NETWORKS (when set); non-admin users "
+            "also cannot scan loopback, link-local, multicast or reserved addresses.")
 
 
 @app.route('/start_scan', methods=['POST'])
@@ -523,6 +699,10 @@ def start_scan():
         detail = f": {'; '.join(errors[:5])}" if errors else ""
         return _json_error(f"No valid IP addresses found{detail}")
 
+    restriction = _target_restriction_error(ip_addresses, block_special=not current_user.is_admin)
+    if restriction:
+        return _json_error(restriction, 403)
+
     # Get commands
     commands = []
     if template_id not in (None, ''):
@@ -541,7 +721,8 @@ def start_scan():
         auth_type=auth_type,
         collect_server_info=collect_server_info,
         collect_detailed_info=collect_detailed_info,
-        total_ips=len(ip_addresses)
+        total_ips=len(ip_addresses),
+        created_by_id=current_user.id
     )
     db.session.add(scan_session)
     db.session.commit()
@@ -595,6 +776,10 @@ def validate_subnets():
         ip_addresses = parse_subnet_input(subnets, errors=errors) if isinstance(subnets, str) else []
     except ValueError as e:
         return jsonify({"valid": False, "count": 0, "sample": [], "errors": [str(e)], "limit": MAX_SCAN_IPS})
+    restriction = _target_restriction_error(ip_addresses, block_special=not current_user.is_admin) \
+        if ip_addresses else None
+    if restriction:
+        errors.insert(0, restriction)
     return jsonify({
         "valid": bool(ip_addresses) and not errors,
         "count": len(ip_addresses),
@@ -631,9 +816,13 @@ def parse_csv():
 @app.route('/scan_status/<int:scan_id>')
 @login_required
 def scan_status(scan_id):
-    from models import ScanSession, ScanResult
+    from models import ScanResult
+    from models import is_scan_stale, fail_stale_scan_sessions
 
-    scan_session = ScanSession.query.get_or_404(scan_id)
+    scan_session = _get_visible_scan_or_404(scan_id)
+    if is_scan_stale(scan_session):
+        fail_stale_scan_sessions()
+        db.session.refresh(scan_session)
     total_ips = scan_session.total_ips or 0
     completed_ips = ScanResult.query.filter(
         ScanResult.scan_session_id == scan_id,
@@ -651,19 +840,36 @@ def scan_status(scan_id):
 @app.route('/results')
 @login_required
 def results():
-    from models import ScanSession
+    from sqlalchemy import func
+    from models import ScanSession, ScanResult
+    from models import fail_stale_scan_sessions
 
-    scan_sessions = ScanSession.query.order_by(ScanSession.created_at.desc()).all()
+    fail_stale_scan_sessions()
+    scan_sessions = _visible_scans_query().order_by(ScanSession.created_at.desc()).all()
     current_scan_id = session.get('current_scan_id')
 
-    return render_template('results.html', scan_sessions=scan_sessions, current_scan_id=current_scan_id)
+    # Count results per session and status in one query instead of loading
+    # every result row (with its output) for every session.
+    counts = {s.id: {'success': 0, 'failed': 0, 'total': 0} for s in scan_sessions}
+    if counts:
+        rows = (db.session.query(ScanResult.scan_session_id, ScanResult.status_code, func.count())
+                .filter(ScanResult.scan_session_id.in_(list(counts)))
+                .group_by(ScanResult.scan_session_id, ScanResult.status_code).all())
+        for session_id, status_code, n in rows:
+            entry = counts[session_id]
+            entry['total'] += n
+            if status_code in ('success', 'failed'):
+                entry[status_code] += n
+
+    return render_template('results.html', scan_sessions=scan_sessions, current_scan_id=current_scan_id,
+                           counts=counts)
 
 @app.route('/scan_results/<int:scan_id>')
 @login_required
 def scan_results(scan_id):
-    from models import ScanResult, ScanSession
+    from models import ScanResult
 
-    scan_session = ScanSession.query.get_or_404(scan_id)
+    scan_session = _get_visible_scan_or_404(scan_id)
     results = ScanResult.query.filter_by(scan_session_id=scan_id).all()
 
     # Calculate summary statistics
@@ -687,11 +893,12 @@ def scan_results(scan_id):
 @admin_required
 def delete_scan(scan_id):
     from models import ScanSession, scheduled_scan_sessions, scan_session_credentials
+    from models import is_scan_stale
 
     scan_session = db.session.get(ScanSession, scan_id)
     if scan_session is None:
         return _json_error("Scan not found", 404)
-    if scan_session.status == 'running':
+    if scan_session.status == 'running' and not is_scan_stale(scan_session):
         return _json_error("Cannot delete a scan that is still running", 409)
     db.session.execute(scheduled_scan_sessions.delete().where(
         scheduled_scan_sessions.c.scan_session_id == scan_id))
@@ -786,13 +993,13 @@ def export_results(scan_id, format):
     import json
     from io import StringIO
     from flask import make_response
-    from models import ScanResult, ScanSession
+    from models import ScanResult
 
     format = format.lower()
     if format not in ('csv', 'json', 'pdf'):
         return _json_error('Unsupported export format')
 
-    scan_session = ScanSession.query.get_or_404(scan_id)
+    scan_session = _get_visible_scan_or_404(scan_id)
     results = ScanResult.query.filter_by(scan_session_id=scan_id).all()
 
     try:
@@ -1041,10 +1248,14 @@ def _apply_schedule_form(scheduled_scan, form, is_new):
     # Validate the subnet list now rather than failing at run time
     from subnet_utils import parse_subnet_input
     try:
-        if not parse_subnet_input(form.subnets.data or ''):
+        schedule_ips = parse_subnet_input(form.subnets.data or '')
+        if not schedule_ips:
             return 'No valid IP addresses found in the subnets field.'
     except ValueError as e:
         return str(e)
+    restriction = _target_restriction_error(schedule_ips, block_special=False)
+    if restriction:
+        return restriction
 
     if form.end_date.data and form.end_date.data <= datetime.utcnow() and form.is_active.data:
         return 'End date is in the past; the schedule would never run.'
@@ -1189,6 +1400,15 @@ def _save_credential_set(credential_set, form, is_new):
     credential_set.auth_type = auth_type
     credential_set.description = form.description.data
     credential_set.priority = form.priority.data
+
+    from subnet_utils import parse_network_list
+    network_errors = []
+    allowed_networks = (form.allowed_networks.data or '').strip()
+    if allowed_networks:
+        parse_network_list(allowed_networks, errors=network_errors)
+        if network_errors:
+            return 'Allowed networks: ' + '; '.join(network_errors[:5])
+    credential_set.allowed_networks = allowed_networks or None
 
     if auth_type == 'password':
         if form.password.data:
@@ -1358,6 +1578,12 @@ def settings():
         ('Output kept per command stream (SSH_MAX_OUTPUT_BYTES)', f'{ssh_utils.MAX_OUTPUT_BYTES:,} bytes'),
         ('Maximum IPs per scan (MAX_SCAN_IPS)', f'{subnet_utils.MAX_SCAN_IPS:,}'),
         ('Maximum concurrency (MAX_CONCURRENCY)', str(ssh_utils.MAX_CONCURRENCY)),
+        ('Allowed scan networks (ALLOWED_SCAN_NETWORKS)',
+         os.environ.get('ALLOWED_SCAN_NETWORKS', '').strip() or 'Any (no restriction)'),
+        ('Login lockout', f"{login_throttle.limits['user']} failures per user / "
+                          f"{login_throttle.limits['ip']} per address in "
+                          f"{login_throttle.window // 60} minutes"),
+        ('Trusted reverse proxies (TRUSTED_PROXY_COUNT)', str(_proxy_hops)),
         ('Scheduler (START_SCHEDULER)', 'Running' if scheduler_service.running else 'Stopped'),
         ('Database', db.engine.dialect.name),
         ('Encryption key source', key_source),

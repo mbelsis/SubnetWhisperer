@@ -171,3 +171,82 @@ def parse_csv_file(csv_content, max_ips=None, errors=None):
             and re.fullmatch(r'[0-9A-Fa-f:.\-/]+', header) and re.search(r'\d', header):
         values.insert(0, header)
     return parse_subnet_input('\n'.join(values), max_ips=max_ips, errors=errors)
+
+
+# ---------------------------------------------------------------------------
+# Scan target restrictions
+# ---------------------------------------------------------------------------
+
+def parse_network_list(text, errors=None):
+    """Parse CIDRs, single addresses and ranges into a list of ip_network objects.
+
+    Ranges are converted to the smallest covering set of CIDR blocks, so large
+    ranges do not have to be expanded.
+    """
+    networks = []
+    if not text:
+        return networks
+    normalized = re.sub(r'[ \t]*-[ \t]*', '-', str(text))
+    for token in re.split(r'[\s,;]+', normalized):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            if '/' in token:
+                networks.append(ipaddress.ip_network(token, strict=False))
+            elif '-' in token:
+                parsed = _parse_range(token, errors)
+                if parsed is not None:
+                    networks.extend(ipaddress.summarize_address_range(*parsed))
+            else:
+                networks.append(ipaddress.ip_network(token))
+        except ValueError:
+            _add_error(errors, f"{token}: invalid network")
+    return networks
+
+
+def ip_in_networks(ip, networks):
+    """True if ip (str or address) is inside any of networks (empty list = False)."""
+    addr = ipaddress.ip_address(ip) if isinstance(ip, str) else ip
+    return any(addr.version == n.version and addr in n for n in networks)
+
+
+def allowed_scan_networks():
+    """Networks from ALLOWED_SCAN_NETWORKS, or [] when unrestricted.
+
+    Read on every call so a changed environment is picked up by tests.
+    """
+    value = os.environ.get('ALLOWED_SCAN_NETWORKS', '')
+    errors = []
+    networks = parse_network_list(value, errors=errors)
+    if value.strip() and not networks:
+        # A set but unparsable allowlist must not silently allow everything
+        raise ValueError(f"ALLOWED_SCAN_NETWORKS is invalid: {'; '.join(errors) or value}")
+    return networks
+
+
+def _is_special_address(addr):
+    """Loopback, link-local, multicast, unspecified or reserved addresses."""
+    if addr.version == 6 and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return (addr.is_loopback or addr.is_link_local or addr.is_multicast
+            or addr.is_unspecified or addr.is_reserved)
+
+
+def disallowed_targets(ip_addresses, block_special=False):
+    """Return the addresses a scan may not target.
+
+    - When ALLOWED_SCAN_NETWORKS is set, every address must be inside it.
+    - With block_special (used for non-admin users), loopback, link-local,
+      multicast, unspecified and reserved addresses are refused, so the
+      server cannot be used to probe itself.
+    """
+    allowed = allowed_scan_networks()
+    rejected = []
+    for ip in ip_addresses:
+        addr = ipaddress.ip_address(ip)
+        if allowed and not ip_in_networks(addr, allowed):
+            rejected.append(str(ip))
+        elif block_special and _is_special_address(addr):
+            rejected.append(str(ip))
+    return rejected

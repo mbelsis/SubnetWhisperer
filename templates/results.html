@@ -65,9 +65,9 @@
                                     <span class="badge bg-danger">Failed</span>
                                     {% endif %}
                                 </td>
-                                <td class="text-success">{{ session.to_dict().success_count }}</td>
-                                <td class="text-danger">{{ session.to_dict().failed_count }}</td>
-                                <td>{{ session.to_dict().total_count }}</td>
+                                <td class="text-success">{{ counts[session.id].success }}</td>
+                                <td class="text-danger">{{ counts[session.id].failed }}</td>
+                                <td>{{ counts[session.id].total }}</td>
                                 <td>
                                     <button type="button" class="btn btn-sm btn-primary view-results" data-scan-id="{{ session.id }}">
                                         <i class="fas fa-eye"></i>

@@ -11,14 +11,17 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 import paramiko
+from sqlalchemy import update as sa_update
 from paramiko.hostkeys import HostKeys, HostKeyEntry
 
 from app import app, db
-from models import ScanResult, ScanSession, CredentialSet
+from models import (ScanResult, ScanSession, CredentialSet,  # noqa: F401 (re-exported)
+                    fail_stale_scan_sessions, is_scan_stale, SCAN_STALE_AFTER)
 from encryption_utils import decrypt_data, DecryptionError
 from security_utils import (
     validate_commands_list, mask_sensitive_data, mask_command_output, redact_literal
 )
+from subnet_utils import parse_network_list, ip_in_networks
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,15 @@ SSH_BANNER_TIMEOUT = 15
 SSH_AUTH_TIMEOUT = 15
 # Maximum bytes kept per stream (stdout / stderr) of a command
 MAX_OUTPUT_BYTES = _env_int('SSH_MAX_OUTPUT_BYTES', 1024 * 1024)
+# A running scan refreshes its heartbeat this often (seconds) ...
+SCAN_HEARTBEAT_INTERVAL = 30
+# (A scan is considered interrupted when its heartbeat is older than
+# models.SCAN_STALE_AFTER; see models.fail_stale_scan_sessions.)
+
+# Prefix for sudo with the password on stdin. -k ignores cached credentials,
+# so sudo always reads (consumes) the password line and it can never end up
+# on the command's own stdin.
+SUDO_STDIN_PREFIX = "sudo -k -S -p ''"
 
 _KNOWN_HOSTS_LOCK = threading.Lock()
 
@@ -279,7 +291,7 @@ def run_command(client, command, timeout=None, stdin_data=None, max_bytes=None):
 
 def _sudo_wrap(command):
     """Rewrite a leading 'sudo ' to read the password from stdin without a prompt."""
-    return "sudo -S -p '' " + command[len('sudo '):].lstrip()
+    return f"{SUDO_STDIN_PREFIX} " + command[len('sudo '):].lstrip()
 
 
 def check_sudo(client, sudo_password=None):
@@ -287,14 +299,14 @@ def check_sudo(client, sudo_password=None):
     Determine sudo access.
 
     Returns (has_sudo, needs_password). Passwordless sudo is detected with
-    'sudo -n true'; otherwise the password is tried with "sudo -S -p '' true".
+    'sudo -n true'; otherwise the password is tried with "sudo -k -S -p '' true".
     """
     res = run_command(client, "sudo -n true", timeout=SSH_INFO_COMMAND_TIMEOUT)
     if res['exit_status'] == 0:
         return True, False
     if not sudo_password:
         return False, False
-    res = run_command(client, "sudo -S -p '' true", timeout=SSH_INFO_COMMAND_TIMEOUT,
+    res = run_command(client, f"{SUDO_STDIN_PREFIX} true", timeout=SSH_INFO_COMMAND_TIMEOUT,
                       stdin_data=sudo_password + "\n")
     return res['exit_status'] == 0, True
 
@@ -323,7 +335,7 @@ def collect_server_info(ssh_client, detailed=False, has_sudo=False, sudo_passwor
             return run(cmd)
         wrapped = shlex.quote(cmd)
         if sudo_password:
-            res = run_command(ssh_client, f"sudo -S -p '' sh -c {wrapped}",
+            res = run_command(ssh_client, f"{SUDO_STDIN_PREFIX} sh -c {wrapped}",
                               timeout=SSH_INFO_COMMAND_TIMEOUT, stdin_data=sudo_password + "\n")
         else:
             res = run_command(ssh_client, f"sudo -n sh -c {wrapped}", timeout=SSH_INFO_COMMAND_TIMEOUT)
@@ -422,6 +434,7 @@ def _credential_to_dict(cred):
         'private_key_passphrase': _decrypt_field(
             getattr(cred, 'private_key_passphrase_encrypted', None), 'key passphrase', errors),
         'sudo_password': _decrypt_field(cred.sudo_password_encrypted, 'sudo password', errors),
+        'allowed_networks': parse_network_list(getattr(cred, 'allowed_networks', None)),
     }
     data['error'] = "; ".join(errors) if errors else None
     return data
@@ -462,6 +475,12 @@ def _try_connect(ip, port, attempts, auth_errors):
         user = cred.get('username') or ''
         label = f"user {user}" + (f" (credential set {cred['id']})" if cred.get('id') else "")
         auth_type = cred.get('auth_type') or 'password'
+
+        # Never send a credential set's secrets to hosts outside its allowed networks
+        networks = cred.get('allowed_networks')
+        if networks and not ip_in_networks(ip, networks):
+            auth_errors.append(f"Skipped {label}: {ip} is outside its allowed networks")
+            continue
 
         if cred.get('error') and not (cred.get('password') if auth_type == 'password' else cred.get('private_key')):
             auth_errors.append(f"Skipped {label}: {cred['error']}")
@@ -688,9 +707,22 @@ def start_scan_session(scan_session_id, ip_addresses, username, password=None, p
     cred_ids = [int(i) for i in credential_set_ids] if credential_set_ids else None
     do_collect = bool(collect_server_info)
 
+    def heartbeat():
+        try:
+            with app.app_context():
+                db.session.execute(
+                    sa_update(ScanSession)
+                    .where(ScanSession.id == scan_session_id, ScanSession.status == 'running')
+                    .values(heartbeat_at=datetime.utcnow()))
+                db.session.commit()
+        except Exception as e:
+            logger.warning("Could not update heartbeat of scan %s: %s", scan_session_id, e)
+
     def scan_worker():
         any_success = False
         crashed = False
+        last_beat = time.monotonic()
+        heartbeat()
         try:
             with ThreadPoolExecutor(max_workers=concurrency) as executor:
                 ip_iter = iter(ips)
@@ -710,7 +742,11 @@ def start_scan_session(scan_session_id, ip_addresses, username, password=None, p
 
                 submit_more()
                 while pending:
-                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    done, _ = wait(pending, timeout=SCAN_HEARTBEAT_INTERVAL,
+                                   return_when=FIRST_COMPLETED)
+                    if time.monotonic() - last_beat >= SCAN_HEARTBEAT_INTERVAL:
+                        heartbeat()
+                        last_beat = time.monotonic()
                     for future in done:
                         pending.discard(future)
                         try:
@@ -738,3 +774,4 @@ def start_scan_session(scan_session_id, ip_addresses, username, password=None, p
     scan_thread = threading.Thread(target=scan_worker, name=f"scan-{scan_session_id}", daemon=True)
     scan_thread.start()
     return scan_thread
+
