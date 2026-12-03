@@ -431,17 +431,27 @@ The scheduler runs in the background inside the web process and checks for due s
 
 AI agents (Claude Code, Claude Desktop or any MCP client) can check and fix your servers through Subnet Whisperer's **MCP server**, without ever seeing an SSH password, key or sudo password. Think of it as a PAM broker for agents:
 
-- **Actions** are the only commands an agent can run. An admin writes them as command templates with typed parameters; the agent picks one and fills in the values. 55 starter actions are included, created disabled:
+- **Actions** are the only commands an agent can run. An admin writes them as command templates with typed parameters; the agent picks one and fills in the values. 90 starter actions are included, created disabled:
   - server health, disk, memory, services and logs;
   - Docker container health, logs and restarting failed containers;
   - safe Docker Compose read, edit and apply;
   - a **security audit**: users and empty passwords, password policy, auditd, logging and log forwarding, insecure services (telnet, ftp, ...), SSH settings, firewall, updates, SUID files, SELinux/AppArmor, kernel settings, failed logins and cron;
+  - **fleet operations** for admins of large networks, each change backed up, verified and undone by the action itself if the check fails:
+    - **NGINX**: list sites and ports, add a server block on another port, enable or disable a site, with `nginx -t` and a reload;
+    - **agents**: status and version of 28 common agents (Wazuh, Zabbix, Nagios NRPE, Elastic Beats and Agent, Splunk, Datadog, Defender, CrowdStrike, SentinelOne, ...); update an agent only where it is older than a given version, then restart it and check it is connected; point agents to a new manager;
+    - **Microsoft Defender for Endpoint** health: real-time protection, cloud, network protection, signature age, PUA protection, weekly scan;
+    - **DNS, time servers, timezone, syslog/SIEM target, internal CA certificates and `/etc/hosts`** on all servers at once;
+    - **package mirror and proxy**, **kernel settings** (sysctl), **log rotation** and **login banners**;
+    - **service TLS certificates**: list them with days left, and renew one (same key) with a configuration test, reload and a check of what the port serves.
+
+    For example: *"move all Linux servers to the new DNS servers 10.1.1.10 and 10.1.1.11"*. Then `analyze_batches` shows which servers still have the old setting.
   - **incident investigation** (read-only) to find break-ins across many servers: suspicious processes and network sockets, backdoor users and SSH keys, persistence, kernel modules, web shells, modified packages and binary hashes, log, audit and firewall tampering, logins. The `analyze_batches` tool correlates the results: the same user or address logging in to many servers within minutes, brute forces that worked, binaries whose hash differs from the other servers, things found on only a few servers. The agent reports, people decide.
 - **Hosts and host groups** define where agents may work. **Tokens** identify each agent. **Grants** say which actions an agent may run on which groups, including write actions.
 - A **deny policy** lists commands and paths no agent may ever use, globally, per group or per host, for example `reboot`, `docker system prune`, `/etc/shadow` or `/root/`.
   - Paths are checked again on the server after following symlinks.
   - A read action can be given explicit **policy exemptions** for the protected paths it needs (for example `authorized_keys` for the investigation actions).
   - Compose edits that would add host access, such as privileged mode or host mounts, are refused.
+  - NGINX edits that reach outside the web server, such as a log file in `/etc/cron.d/` or a proxy to the Docker socket, are refused.
 - **Bulk runs**: one call can run an action on a whole group of servers in parallel. There is no per-run approval: control comes from the rules above.
 - **Agent Skill**: [`agent_skill/subnet-whisperer/SKILL.md`](agent_skill/subnet-whisperer/SKILL.md) teaches agents the workflow, the safety rules and playbooks. Download it from **Admin › Agent Setup** or let agents read it from the MCP server.
 - Every call and every refusal is logged (**Agent Activity**, the audit log, `logs/mcp_server.log`). A **kill switch** stops all agents at once.

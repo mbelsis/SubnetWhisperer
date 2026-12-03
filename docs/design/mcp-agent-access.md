@@ -601,6 +601,29 @@ Differences from the proposal above:
   refused.
 - The investigation scripts drop sudo's log lines of their own commands before
   searching the logs, since sudo logs the whole script text.
+- **Operations actions** (`ops_actions.py`, 35 starter actions, 90 in total):
+  NGINX sites and safe edits, status/update/re-pointing of 28 common
+  monitoring and security agents, Microsoft Defender for Endpoint health, and
+  fleet configuration (DNS, time servers, timezone, syslog target, CA trust,
+  `/etc/hosts`, package mirror and proxy, sysctl, logrotate, login banners),
+  and service TLS certificate renewal for the same key. Write actions back up, validate, apply, verify and undo their
+  own change when the verification fails, so a bulk run leaves failed hosts as
+  they were. Package updates use only the repositories already configured on
+  the server; console-managed sensors are not updated. `sysctl_set` accepts
+  only an allowlist of keys (no `kernel.core_pattern`, `kernel.modprobe`,
+  ...); `logrotate_set` writes settings only, never scripts; banner text with
+  terminal escapes is refused; certificate renewal never handles private keys.
+- `nginx_guard.py` (pure) refuses nginx content that adds directives reaching
+  outside the web server (modules, embedded code, logs or temp files outside
+  their folders, serving system folders, proxying to container sockets),
+  like the compose guard. The `text` parameter check `certificate` accepts
+  exactly one PEM certificate. `pattern` parameters can allow an empty value.
+- `analyze_batches` returns an `inventory`: per setting (DNS servers, time
+  servers, timezone, syslog target, agent versions), which hosts have which
+  value, with a later batch winning for the same host; plus agents missing on
+  a minority of hosts and agent/Defender flags.
+- Command templates may now be up to 8000 characters (the agent scripts are
+  about 7000).
 
 ### Phase 3: optional extras
 

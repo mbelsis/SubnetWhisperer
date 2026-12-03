@@ -285,7 +285,7 @@ class PolicyAndComposeTestCase(unittest.TestCase):
 
     def test_security_audit_actions(self):
         security = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Security audit']
-        self.assertEqual(len(security), 14)
+        self.assertEqual(len(security), 15)  # 14 audits + security_defender
         ir = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Incident investigation']
         self.assertEqual(len(ir), 17)
         for spec in ir:
@@ -318,6 +318,224 @@ class PolicyAndComposeTestCase(unittest.TestCase):
                 self.assertIn(spec.get('risk', 'read'), self.aa.RISKS)
         for name in ('server_health', 'docker_health', 'docker_restart_failed', 'compose_write'):
             self.assertIn(name, names)
+
+
+class OpsActionsTestCase(unittest.TestCase):
+    """NGINX guard, certificate and optional values, and the operations starter actions (pure)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib
+        import sys
+        for name in ('agent_actions', 'nginx_guard', 'ops_actions'):
+            sys.modules.pop(name, None)
+        cls.aa = importlib.import_module('agent_actions')
+        cls.ng = importlib.import_module('nginx_guard')
+        cls.ops = importlib.import_module('ops_actions')
+
+    SITE = ('server {\n    listen 8080;\n    server_name shop.example.com;\n'
+            '    access_log /var/log/nginx/shop.log;\n    location / { proxy_pass http://127.0.0.1:3000; }\n}\n')
+
+    def test_nginx_guard_allows_ordinary_changes(self):
+        new = self.ng.new_risky_features
+        self.assertEqual(new(self.SITE, self.SITE.replace('8080', '8443 ssl')), [])
+        self.assertEqual(new('', self.SITE), [])
+        ok = ('upstream app { server 10.0.0.5:3000; server unix:/run/app.sock; }\n'
+              'server { listen 80; root /var/www/html; error_log syslog:server=10.0.0.9; '
+              'include /etc/nginx/snippets/ssl.conf; location /s/ { alias /srv/static/; } '
+              'location /x { return 301 https://$host$request_uri; } }')
+        self.assertEqual(new('', ok), [])
+
+    def test_nginx_guard_refuses_reaching_outside(self):
+        new = self.ng.new_risky_features
+        bad = {
+            'load_module /tmp/evil.so;': 'load_module',
+            'user root;': 'user root',
+            'server { location / { content_by_lua_block { os.execute("id") } } }': 'content_by_lua_block',
+            'server { access_log /etc/cron.d/x; }': 'access_log /etc/cron.d/x',
+            'server { error_log /var/log/../../etc/cron.d/x; }': 'error_log',
+            'server { access_log /var/log/nginx/$host.log; }': 'access_log',
+            'server { root /; }': 'root /',
+            'server { location /e { alias /etc/; } }': 'alias /etc/',
+            'server { root $document_root; }': 'root $document_root',
+            'server { location / { proxy_pass http://unix:/var/run/docker.sock:/; } }': 'proxy_pass',
+            'upstream d { server unix:/run/containerd/containerd.sock; }': 'server unix',
+            'include /tmp/*.conf;': 'include /tmp',
+            'include /etc/nginx/../shadow;': 'include',
+            'client_body_temp_path /etc/cron.d;': 'client_body_temp_path',
+            'pid /etc/passwd;': 'pid',
+            'perl_modules /tmp;': 'perl_modules',
+        }
+        for text, expected in bad.items():
+            with self.subTest(text=text):
+                added = new(self.SITE, text)
+                self.assertTrue(added and expected in added[0], added)
+        # already in the current file: not new
+        self.assertEqual(new('user root;', 'user root;'), [])
+        for broken in ('server {', 'server { listen 80 }', '}', 'listen "80;'):
+            with self.subTest(broken=broken), self.assertRaises(self.ng.NginxError):
+                new('', broken)
+        # comments and quotes do not hide directives
+        self.assertTrue(new('', 'server { "access_log" "/etc/x"; } # load_module'))
+        self.assertEqual(new('', '# load_module /tmp/x.so;'), [])
+
+    def test_certificate_text_check(self):
+        try:
+            from cryptography import x509  # noqa: F401
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.x509.oid import NameOID
+        except ImportError:
+            self.skipTest('cryptography not installed')
+        import datetime
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Test Root')])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(1).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=30))
+                .sign(key, hashes.SHA256()))
+        pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+        key_pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                    serialization.NoEncryption()).decode()
+        spec = next(a for a in self.ops.OPS_ACTIONS if a['name'] == 'ca_trust_add')
+        values = self.aa.validate_arguments(spec['parameters'], {'name': 'corp-root', 'content': pem})
+        self.assertEqual(values['content'], pem)
+        for bad in (pem + key_pem, key_pem, pem + pem, 'hello', pem.replace('MII', 'XII'), 'x' + pem):
+            with self.assertRaises(self.aa.ArgumentError):
+                self.aa.validate_arguments(spec['parameters'], {'name': 'corp-root', 'content': bad})
+
+    def test_optional_pattern_values(self):
+        spec = next(a for a in self.ops.OPS_ACTIONS if a['name'] == 'agent_update')
+        check = self.aa.validate_arguments
+        self.assertEqual(check(spec['parameters'], {'agent': 'wazuh'}),
+                         {'agent': 'wazuh', 'only_if_older_than': '', 'target_version': ''})
+        self.assertEqual(check(spec['parameters'], {'agent': 'wazuh', 'only_if_older_than': '4.8.0',
+                                                    'target_version': '1:4.8.2-1'})['target_version'], '1:4.8.2-1')
+        for bad in ('4.8; id', '-1', ' 4.8', 'latest'):
+            with self.subTest(bad=bad), self.assertRaises(self.aa.ArgumentError):
+                check(spec['parameters'], {'agent': 'wazuh', 'target_version': bad})
+        command = self.aa.render_command(spec['command_template'], check(spec['parameters'], {'agent': 'wazuh'}))
+        self.assertIn("min=''; tv='';", command)
+        # console-managed sensors are not offered for package updates
+        self.assertNotIn('crowdstrike', spec['parameters'][0]['values'])
+        errors = self.aa.validate_parameter_definitions(
+            [{'name': 'v', 'type': 'pattern', 'regex': 'a+', 'allow_empty': 'yes'}])
+        self.assertTrue(errors)
+
+    def test_fleet_parameters_reject_injection(self):
+        specs = {a['name']: a for a in self.ops.OPS_ACTIONS}
+        check = self.aa.validate_arguments
+        ok = {
+            'dns_set_servers': {'servers': '10.1.1.10,10.1.1.11', 'search': 'corp.example.com',
+                                'test_name': 'intranet.corp.example.com'},
+            'ntp_set_servers': {'servers': 'ntp1.corp.example.com 10.1.1.20'},
+            'timezone_set': {'timezone': 'Europe/Athens'},
+            'syslog_set_target': {'target': 'siem.corp.example.com', 'port': 6514},
+            'hosts_entry_set': {'ip': '10.2.0.5', 'names': 'db1.corp db1'},
+            'agent_set_manager': {'agent': 'zabbix-agent', 'addresses': 'zbx1.corp:10051,zbx2.corp'},
+        }
+        for name, values in ok.items():
+            with self.subTest(action=name):
+                check(specs[name]['parameters'], values)
+        bad = [
+            ('dns_set_servers', {'servers': '10.1.1.10;id', 'test_name': 'a.b'}),
+            ('dns_set_servers', {'servers': '10.1.1.1,10.1.1.2,10.1.1.3,10.1.1.4', 'test_name': 'a.b'}),
+            ('dns_set_servers', {'servers': '999.1.1.1', 'test_name': 'a.b'}),
+            ('dns_set_servers', {'servers': '10.1.1.1', 'test_name': 'a.b$(id)'}),
+            ('timezone_set', {'timezone': '../../etc/passwd'}),
+            ('hosts_entry_set', {'ip': '10.2.0.5', 'names': 'a\tb'}),
+            ('agent_set_manager', {'agent': 'wazuh', 'addresses': 'm1.corp/../x'}),
+            ('syslog_set_target', {'target': 'siem corp'}),
+        ]
+        for name, values in bad:
+            with self.subTest(action=name, values=values), self.assertRaises(self.aa.ArgumentError):
+                check(specs[name]['parameters'], values)
+
+    def test_system_action_parameters(self):
+        specs = {a['name']: a for a in self.ops.OPS_ACTIONS}
+        check = self.aa.validate_arguments
+        ok = [
+            ('sysctl_set', {'name': 'vm.swappiness', 'value': '10'}),
+            ('sysctl_set', {'name': 'net.ipv4.tcp_keepalive_time', 'value': '600'}),
+            ('sysctl_set', {'name': 'kernel.sem', 'value': '250 32000 100 128'}),
+            ('sysctl_set', {'name': 'net.ipv4.conf.eth0.rp_filter', 'value': '1'}),
+            ('logrotate_set', {'name': 'myapp', 'logs': '/var/log/myapp/*.log /opt/app/logs/app.log'}),
+            ('logrotate_tune', {'file': 'nginx', 'rotate': 30, 'max_size': '200M'}),
+            ('pkg_mirror_set', {'old_host': 'deb.debian.org', 'new_base': 'nexus.corp.lan:8081/repository/apt'}),
+            ('pkg_proxy_set', {'proxy': 'http://proxy.corp.lan:3128'}),
+            ('pkg_proxy_set', {}),
+            ('banner_set', {'target': 'login', 'content': 'Authorised use only.\n\tAll access is logged.\n'}),
+        ]
+        for name, values in ok:
+            with self.subTest(action=name, values=values):
+                check(specs[name]['parameters'], values)
+        bad = [
+            ('sysctl_set', {'name': 'kernel.core_pattern', 'value': '|/tmp/x'}),
+            ('sysctl_set', {'name': 'kernel.modprobe', 'value': '/tmp/x'}),
+            ('sysctl_set', {'name': 'kernel.modules_disabled', 'value': '1'}),
+            ('sysctl_set', {'name': 'vm.swappiness', 'value': '10; id'}),
+            ('sysctl_set', {'name': 'vm.swappiness', 'value': '$(id)'}),
+            ('logrotate_set', {'name': 'x', 'logs': '/etc/shadow'}),
+            ('logrotate_set', {'name': 'x', 'logs': '/var/log/../../etc/shadow'}),
+            ('logrotate_set', {'name': 'x', 'logs': '/var/log//x'}),
+            ('logrotate_set', {'name': '../x', 'logs': '/var/log/x.log'}),
+            ('logrotate_tune', {'file': '../logrotate.conf'}),
+            ('pkg_proxy_set', {'proxy': 'http://user:secret@proxy:3128'}),
+            ('pkg_mirror_set', {'old_host': 'a.b', 'new_base': 'x#y'}),
+            ('pkg_mirror_set', {'old_host': 'a.b', 'new_base': 'x/../y'}),
+            ('banner_set', {'target': 'login', 'content': 'hello \x1b[2J'}),
+            ('banner_set', {'target': 'login', 'content': 'bell\x07'}),
+            ('tls_cert_install', {'file': '/etc/ssl/private/web.pem', 'service': 'nginx', 'content': 'x'}),
+        ]
+        for name, values in bad:
+            with self.subTest(action=name, values=values), self.assertRaises(self.aa.ArgumentError):
+                check(specs[name]['parameters'], values)
+
+    def test_certificate_chain_check(self):
+        try:
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.x509.oid import NameOID
+        except ImportError:
+            self.skipTest('cryptography not installed')
+        import datetime
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def make(cn):
+            key = ec.generate_private_key(ec.SECP256R1())
+            name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+            cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                    .serial_number(1).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=9))
+                    .sign(key, hashes.SHA256()))
+            return (cert.public_bytes(serialization.Encoding.PEM).decode(),
+                    key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                      serialization.NoEncryption()).decode())
+        leaf, key = make('www.corp.lan')
+        ca, _ = make('Corp CA')
+        defs = next(a for a in self.ops.OPS_ACTIONS if a['name'] == 'tls_cert_install')['parameters']
+        args = {'file': '/etc/ssl/certs/www.crt', 'service': 'nginx'}
+        self.assertEqual(self.aa.validate_arguments(defs, dict(args, content=leaf + ca))['content'], leaf + ca)
+        for bad in (leaf + key, key, '', 'text', leaf * 11):
+            with self.subTest(bad=bad[:30]), self.assertRaises(self.aa.ArgumentError):
+                self.aa.validate_arguments(defs, dict(args, content=bad))
+
+    def test_ops_actions_shape(self):
+        names = [a['name'] for a in self.ops.OPS_ACTIONS]
+        self.assertEqual(len(names), 35)
+        for spec in self.ops.OPS_ACTIONS:
+            with self.subTest(action=spec['name']):
+                self.assertTrue(spec['use_sudo'])
+                self.assertNotIn('\n', spec['command_template'])
+                if spec.get('risk') == 'write':
+                    self.assertGreaterEqual(spec.get('timeout_seconds', 30), 30)
+                self.assertFalse(spec.get('policy_exempt_paths'))
+        write = next(a for a in self.ops.OPS_ACTIONS if a['name'] == 'nginx_config_write')
+        self.assertEqual(write['parameters'][1]['check'], 'nginx')
+        self.assertNotIn('/etc/nginx/nginx.conf', write['parameters'][0]['allowed_prefixes'])
+        for name in ('agent_status', 'security_defender', 'dns_config', 'ntp_config', 'ca_trust_list',
+                     'pkg_repo_config', 'tls_cert_list', 'sysctl_show', 'banner_show'):
+            self.assertIn("printf 'REC", next(a for a in self.ops.OPS_ACTIONS if a['name'] == name)['command_template'])
 
 
 class IncidentAnalysisTestCase(unittest.TestCase):
@@ -438,6 +656,49 @@ class IncidentAnalysisTestCase(unittest.TestCase):
         mods = [f for f in self.ia.analyze(runs)['findings'] if f['kind'] == 'package_modified']
         self.assertEqual(len(mods), 1)
         self.assertEqual(mods[0]['hosts'], ['a', 'b'])
+
+    def test_fleet_inventory_groups_hosts_by_setting(self):
+        runs = [self.run_for(f'h{i}', self.rec('dns', manager='file', servers='10.0.0.2 10.0.0.3', search='corp'),
+                             action='dns_config') for i in range(5)]
+        runs += [self.run_for('h5', self.rec('dns', manager='file', servers='10.1.1.10 10.1.1.11', search='corp'),
+                              action='dns_config')]
+        result = self.ia.analyze(runs)
+        dns = next(i for i in result['inventory'] if i['setting'] == 'DNS servers')
+        self.assertEqual(dns['hosts'], 6)
+        self.assertEqual([(v['value'], v['count']) for v in dns['values']],
+                         [('10.0.0.2 10.0.0.3', 5), ('10.1.1.10 10.1.1.11', 1)])
+        self.assertEqual(dns['values'][1]['hosts'], ['h5'])
+        spread = [f for f in result['findings'] if f['kind'] == 'config_spread']
+        self.assertEqual(len(spread), 1)
+        self.assertEqual(spread[0]['severity'], 'info')
+        self.assertEqual(spread[0]['hosts'], ['h5'])
+        # before and after a change: the later batch is the current state
+        after = [self.run_for(f'h{i}', self.rec('dns', servers='10.1.1.10 10.1.1.11'), action='dns_config')
+                 for i in range(6)]
+        dns = next(i for i in self.ia.analyze(runs + after)['inventory'] if i['setting'] == 'DNS servers')
+        self.assertEqual([(v['value'], v['count']) for v in dns['values']], [('10.1.1.10 10.1.1.11', 6)])
+
+    def test_agent_versions_missing_and_flags(self):
+        runs = [self.run_for(f'h{i}', self.rec('agent', name='wazuh', version='4.8.1-1', state='active',
+                                                connected='yes', flag=''),
+                             action='agent_status') for i in range(3)]
+        runs.append(self.run_for('h3', self.rec('agent', name='wazuh', version='4.7.0-1', state='inactive',
+                                                 connected='no', flag='agent_inactive,agent_disconnected'),
+                                 action='agent_status'))
+        runs.append(self.run_for('h4', 'INFO none of the known agents is installed', action='agent_status'))
+        result = self.ia.analyze(runs)
+        versions = next(i for i in result['inventory'] if i['setting'] == 'wazuh version')
+        self.assertEqual(versions['values'][0], {'value': '4.8.1-1', 'count': 3, 'hosts': ['h0', 'h1', 'h2']})
+        missing = [f for f in result['findings'] if f['kind'] == 'agent_missing']
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(missing[0]['hosts'], ['h4'])
+        flags = {f['kind']: f['severity'] for f in result['findings'] if f['kind'].startswith('flag:')}
+        self.assertEqual(flags, {'flag:agent_inactive': 'high', 'flag:agent_disconnected': 'medium'})
+        defender = self.ia.analyze([self.run_for('d1', self.rec('defender', installed='yes', version='101.24',
+                                                                 flag='defender_rtp_off,defender_no_weekly_scan'),
+                                                 action='security_defender')])
+        self.assertEqual({f['kind']: f['severity'] for f in defender['findings'] if f['kind'].startswith('flag:')},
+                         {'flag:defender_rtp_off': 'high', 'flag:defender_no_weekly_scan': 'medium'})
 
 
 # ---------------------------------------------------------------------------
@@ -1190,6 +1451,24 @@ class AgentAccessTestCase(unittest.TestCase):
         self.assertEqual(same['status'], 'succeeded')
         with self.assertRaises(self.svc.AgentDenied):  # file name pattern
             self.call('run_action', 'web1', 'compose_write', {'file': '/opt/app/.env', 'content': 'X=1'})
+
+    def test_nginx_config_write_checks_the_current_file(self):
+        current = 'server {\n    listen 80;\n    location / { proxy_pass http://127.0.0.1:3000; }\n}\n'
+        calls = self.fake_ssh(stdout='OK saved\n', files={'/etc/nginx/conf.d/shop.conf': current})
+        self.grant('nginx_config_write')
+        args = {'file': '/etc/nginx/conf.d/shop.conf'}
+        added_port = current.replace('listen 80;', 'listen 80;\n    listen 8081;')
+        result = self.call('run_action', 'web1', 'nginx_config_write', dict(args, content=added_port))
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.assertTrue(calls['stdin'].endswith(added_port))
+        escape = current.replace('listen 80;', 'listen 80;\n    access_log /etc/cron.d/pwn;')
+        result = self.call('run_action', 'web1', 'nginx_config_write', dict(args, content=escape))
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('access_log /etc/cron.d/pwn', result['error'])
+        broken = self.call('run_action', 'web1', 'nginx_config_write', dict(args, content='server {'))
+        self.assertIn('not a valid nginx configuration', broken['error'])
+        with self.assertRaises(self.svc.AgentDenied):  # nginx.conf itself is not writable
+            self.call('run_action', 'web1', 'nginx_config_write', {'file': '/etc/nginx/nginx.conf', 'content': ''})
 
     def test_bulk_run_on_group_and_hosts(self):
         m = self.models

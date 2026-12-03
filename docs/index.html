@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Subnet Whisperer: Open Source SSH Subnet Scanner, Server Audit and MCP Agent Access</title>
 <meta name="description" content="Subnet Whisperer is a free, open source web app that scans subnets over SSH, runs commands on many Linux servers in parallel, profiles and audits them, keeps credentials encrypted, and lets AI agents operate servers safely through MCP.">
-<meta name="keywords" content="subnet scanner, SSH scanner, run commands on multiple servers, Linux server audit, security audit, incident response, break-in detection, MCP server, Model Context Protocol, AI agents, Claude, DevOps, open source, self-hosted">
+<meta name="keywords" content="subnet scanner, SSH scanner, run commands on multiple servers, Linux server audit, security audit, incident response, break-in detection, change DNS servers on all Linux servers, update Wazuh agents, Microsoft Defender for Endpoint Linux health, NGINX configuration, fleet management, MCP server, Model Context Protocol, AI agents, Claude, DevOps, open source, self-hosted">
 <meta name="author" content="Meletis Belsis">
 <meta name="robots" content="index, follow, max-image-preview:large">
 <meta name="google-site-verification" content="sL1RMcd4UrejcrX6hLwi9cpLrPED_gfEwm2tQHsUc88" />
@@ -52,7 +52,13 @@
     "Scheduled scans",
     "Credentials encrypted with Fernet, user passwords hashed with bcrypt",
     "MCP server for AI agents with grants, a deny policy and audit logging",
-    "Security audit and incident investigation actions"
+    "Security audit and incident investigation actions",
+    "Fleet-wide DNS, NTP, timezone, syslog target, CA trust and /etc/hosts changes with automatic rollback",
+    "Fleet-wide package mirror and proxy, sysctl, logrotate and login banner changes with automatic rollback",
+    "TLS certificate expiry inventory and same-key certificate renewal with reload and served-certificate check",
+    "Status and conditional updates of monitoring and security agents (Wazuh, Zabbix, Nagios, Elastic, Splunk, Defender)",
+    "Microsoft Defender for Endpoint health checks on Linux",
+    "Safe NGINX configuration changes with nginx -t and rollback"
   ]
 }
 </script>
@@ -80,6 +86,11 @@
       "@type": "Question",
       "name": "Which AI agents work with the MCP server?",
       "acceptedAnswer": { "@type": "Answer", "text": "Any client that supports the Model Context Protocol over Streamable HTTP, for example Claude Code and Claude Desktop. An Agent Skill that teaches agents the workflow and safety rules is included." }
+    },
+    {
+      "@type": "Question",
+      "name": "Can an AI agent change settings like DNS on all my Linux servers?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Yes, if an administrator enables and grants the write actions. For example dns_set_servers sets the new DNS servers the way each host manages them (systemd-resolved, NetworkManager or resolv.conf), tests that a name resolves, and restores the previous settings if it does not. The agent tries one or two hosts first, then the rest, and reports the exceptions. The same pattern covers time servers, timezone, syslog target, CA certificates, /etc/hosts, agent updates and NGINX changes." }
     },
     {
       "@type": "Question",
@@ -291,10 +302,11 @@ pre .s { color: #f0b84a; }
 .term-bar i { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
 .term-bar i:nth-child(1) { background: #ff5f57; } .term-bar i:nth-child(2) { background: #febc2e; } .term-bar i:nth-child(3) { background: #28c840; }
 .term-bar span { margin-left: 8px; color: #7f8aa3; font-size: .8rem; }
-.term-body { padding: 16px 18px; height: 500px; overflow: hidden; position: relative; }
-@media (max-width: 520px) { .term { font-size: .74rem; } .term-body { height: 600px; padding: 12px; } }
+.term-body { padding: 16px 18px; height: 480px; overflow-y: auto; scrollbar-width: none; position: relative; scroll-behavior: smooth; }
+.term-body::-webkit-scrollbar { display: none; }
+@media (max-width: 520px) { .term { font-size: .74rem; } .term-body { height: 560px; padding: 12px; } }
 .scene { display: none; }
-.scene.active { display: block; }
+.scene.active { display: block; padding-bottom: 28px; }
 .ln { white-space: pre-wrap; word-break: break-word; margin: 0 0 6px; color: #dfe6f3; }
 .ln.user { color: #fff; border: 1px solid #39425a; border-radius: 6px; padding: 6px 10px; margin-bottom: 12px; }
 .ln.user::before { content: "> "; color: var(--muted); }
@@ -545,6 +557,7 @@ footer a { color: var(--muted); }
             <button type="button" data-show="0" aria-pressed="true">Disk check</button>
             <button type="button" data-show="1" aria-pressed="false">Break-in hunt</button>
             <button type="button" data-show="2" aria-pressed="false">Fix Docker</button>
+            <button type="button" data-show="3" aria-pressed="false">Fleet DNS change</button>
           </div>
         </div>
         <div class="term" role="img" aria-label="Animated example: a user asks Claude Code to check servers, Claude calls Subnet Whisperer MCP tools and summarises the results">
@@ -577,14 +590,34 @@ The other 10 are below 60%. On web-04, /var/log is the likely cause; I can run <
             <div class="scene" data-scene="2">
               <div class="ln user" data-type>The shop containers keep crashing on docker-02, fix it</div>
               <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "docker_health")</div>
-              <div class="ln out">⎿  shop-api  <span class="hi">restarting</span>  restarts=14  exit_code=1</div>
+              <div class="ln out">⎿  /shop-api state=<span class="hi">restarting</span> health=none restarts=14 exit_code=1</div>
               <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "docker_log_errors", container: "shop-api")</div>
-              <div class="ln out">⎿  Error: connect ECONNREFUSED db:5433</div>
+              <div class="ln out">⎿  Error: connect ECONNREFUSED 172.18.0.3:5433</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "compose_read", file: "/opt/shop/compose.yaml")</div>
+              <div class="ln out">⎿  DB_PORT: "5433" … postgres listens on the default 5432</div>
               <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "compose_write", file: "/opt/shop/compose.yaml", content: …)</div>
-              <div class="ln out">⎿  validated · backup compose.yaml.bak-20261203-1012 · saved</div>
+              <div class="ln out">⎿  saved /opt/shop/compose.yaml (previous version: /opt/shop/compose.yaml.bak-20261203101233)</div>
               <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "compose_apply", file: "/opt/shop/compose.yaml")</div>
-              <div class="ln out">⎿  <span class="ok">shop-api  running (healthy)</span></div>
-              <div class="ln claude">● Fixed. shop-api pointed to db:5433 but the database listens on 5432. I corrected DB_PORT in compose.yaml (backup kept next to it) and recreated the service; it has been healthy for 2 minutes.</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "docker_health")</div>
+              <div class="ln out">⎿  /shop-api state=running health=<span class="ok">healthy</span> restarts=0 exit_code=0</div>
+              <div class="ln claude">● Fixed. shop-api pointed to port 5433 but the database listens on 5432. I corrected DB_PORT in compose.yaml (backup kept next to it), recreated the service, and it is now healthy.</div>
+            </div>
+            <div class="scene" data-scene="3">
+              <div class="ln user" data-type>We moved to the new DNS servers 10.1.1.10 and 10.1.1.11. Update all Linux servers and tell me if any fail</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action_on_hosts</b> (MCP)(action: "dns_config", group: "linux")</div>
+              <div class="ln out">⎿  batch 3f9a61c2d84e07b5 · 40 hosts · succeeded: 40</div>
+              <div class="ln tool">● <b>subnet-whisperer - analyze_batches</b> (MCP)(batch_ids: ["3f9a61c2d84e07b5"])</div>
+              <div class="ln out">⎿  inventory · DNS servers: 10.0.0.2 10.0.0.3 → 38 hosts · 10.1.1.10 10.1.1.11 → 2 hosts</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action_on_hosts</b> (MCP)(action: "dns_set_servers", hosts: ["app-01", "app-02"], servers: "10.1.1.10,10.1.1.11", test_name: "intranet.corp.lan")</div>
+              <div class="ln out">⎿  succeeded: 2 · <span class="ok">OK</span> 10.1.1.10 answers for intranet.corp.lan · <span class="ok">OK</span> DNS servers now: 10.1.1.10 10.1.1.11</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action_on_hosts</b> (MCP)(action: "dns_set_servers", hosts: [36 hosts], servers: "10.1.1.10,10.1.1.11", …)</div>
+              <div class="ln out">⎿  batch 8d02be47a1f9c356 · 36 hosts · succeeded: 35 · <span class="hi">failed: 1</span></div>
+              <div class="ln tool">● <b>subnet-whisperer - get_run</b> (MCP)(run_id: 4187)</div>
+              <div class="ln out">⎿  db-03: <span class="hi">FAIL</span> intranet.corp.lan does not resolve with the new DNS servers; change undone</div>
+              <div class="ln claude">● Done: <span class="ok">39 of 40</span> Linux servers now use 10.1.1.10 and 10.1.1.11. I tried app-01 and app-02 first, then the other 36.
+  • <span class="hi">db-03</span>: the new servers do not answer from there, so the action restored its previous DNS servers. Check whether its VLAN can reach 10.1.1.10.
+  • <span class="md">3 hosts</span> also list the old servers in /etc/netplan/50-cloud-init.yaml and would get them back at the next netplan apply. Update those files too.
+Every change kept a backup in /var/backups/subnet-whisperer/.</div>
             </div>
             <div class="spin" aria-hidden="true">✻ Working…</div>
           </div>
@@ -614,7 +647,22 @@ The other 10 are below 60%. On web-04, /var/log is the likely cause; I can run <
         <article class="card green">
           <div class="icon green"><svg aria-hidden="true"><use href="#i-chart"/></svg></div>
           <h3>Correlation across hosts</h3>
-          <p>The <code>analyze_batches</code> tool spots the same user or address logging in to many servers within minutes, brute forces that worked, binaries whose hash differs from their peers, and things found on only a few hosts.</p>
+          <p>The <code>analyze_batches</code> tool spots the same user or address logging in to many servers within minutes, brute forces that worked, binaries whose hash differs from their peers, and things found on only a few hosts. For fleet checks it shows which servers have which setting, such as the ones still on the old DNS servers or an old agent version.</p>
+        </article>
+        <article class="card purple">
+          <div class="icon purple"><svg aria-hidden="true"><use href="#i-network"/></svg></div>
+          <h3>Fleet configuration</h3>
+          <p>Change DNS servers, time servers, timezone, the syslog/SIEM target, internal CA certificates, <code>/etc/hosts</code>, the package mirror and proxy, kernel settings, log rotation and login banners on every server, and renew service TLS certificates. Each change is backed up, verified, and undone by the action itself if the check fails.</p>
+        </article>
+        <article class="card green">
+          <div class="icon green"><svg aria-hidden="true"><use href="#i-robot"/></svg></div>
+          <h3>Agents and Defender</h3>
+          <p>Version, service and connection status of 28 common agents (Wazuh, Zabbix, Nagios NRPE, Elastic, Splunk, Datadog, CrowdStrike, ...). Update an agent only where it is older than a version, then restart it and confirm it is connected. Microsoft Defender for Endpoint health in one call.</p>
+        </article>
+        <article class="card cyan">
+          <div class="icon cyan"><svg aria-hidden="true"><use href="#i-terminal"/></svg></div>
+          <h3>NGINX</h3>
+          <p>See every site, port and proxy target, add a server block on a new port, enable or disable sites. Tested with <code>nginx -t</code>, reloaded without downtime, rolled back on failure, and refused if an edit would reach outside the web server.</p>
         </article>
         <article class="card cyan">
           <div class="icon cyan"><svg aria-hidden="true"><use href="#i-network"/></svg></div>
@@ -674,7 +722,7 @@ The other 10 are below 60%. On web-04, /var/log is the likely cause; I can run <
         </article>
         <article class="card purple">
           <h3>Fleet operations</h3>
-          <p>Run the same check or fix on hundreds of servers at once, by hand or on a schedule, and let an agent handle routine Docker and service problems.</p>
+          <p>Run the same check or fix on hundreds of servers at once, by hand or on a schedule. Ask an agent to move every server to new DNS servers, update the monitoring agents, or add a proxy port in NGINX, and get back a list of exceptions instead of 400 SSH sessions.</p>
         </article>
         <article class="card green">
           <h3>Security and incident response</h3>
@@ -730,6 +778,10 @@ The other 10 are below 60%. On web-04, /var/log is the likely cause; I can run <
         <p>Only through write actions you enable and grant on specific host groups. The deny policy blocks dangerous commands and protected paths everywhere, and the security audit and incident investigation actions are read-only.</p>
       </details>
       <details>
+        <summary>Can an agent change DNS or other settings on all my servers?</summary>
+        <p>Yes, with the write actions you enable and grant. <code>dns_set_servers</code> sets the new DNS servers the way each host manages them (systemd-resolved, NetworkManager or <code>/etc/resolv.conf</code>), checks that a name resolves, and restores the previous settings if it does not. The agent tries one or two hosts first, then the rest, and reports the exceptions. The same pattern covers time servers, timezone, syslog target, CA certificates, <code>/etc/hosts</code>, agent updates and NGINX changes.</p>
+      </details>
+      <details>
         <summary>How do I install it?</summary>
         <p>Clone the repository and run <code>./docker-start.sh</code> to start it with Docker, or <code>./setup.sh</code> for a local Python 3.11+ install. Log in as <code>admin</code> with the first-run password and choose a new one.</p>
       </details>
@@ -765,6 +817,8 @@ The other 10 are below 60%. On web-04, /var/log is the likely cause; I can run <
   }
   async function play(i, id) {
     current = i; select(i);
+    var body = term.querySelector('.term-body');
+    body.scrollTop = 0;
     var lines = scenes[i].querySelectorAll('.ln');
     lines.forEach(function (l) { l.classList.remove('shown'); });
     var user = lines[0];
@@ -784,8 +838,9 @@ The other 10 are below 60%. On web-04, /var/log is the likely cause; I can run <
     for (var n = 1; n < lines.length; n++) {
       var isTool = lines[n].classList.contains('tool');
       var isFinal = lines[n].classList.contains('claude');
-      if (isTool || isFinal) { spin.classList.add('on'); await wait(isFinal ? 1300 : 900, id); spin.classList.remove('on'); }
+      if (isTool || isFinal) { spin.classList.add('on'); body.scrollTop = body.scrollHeight; await wait(isFinal ? 1300 : 900, id); spin.classList.remove('on'); }
       lines[n].classList.add('shown');
+      body.scrollTop = body.scrollHeight;
       await wait(isTool ? 250 : 500, id);
     }
     await wait(6500, id);

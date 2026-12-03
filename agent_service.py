@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 
 import audit
 import compose_guard
+import nginx_guard
 import ir_analysis
 import ssh_utils
 from agent_actions import (ArgumentError, DEFAULT_POLICY, MAX_TEXT_BYTES, PHASE1_STARTER_NAMES,
@@ -679,18 +680,27 @@ def run_on_host(agent, source_ip, host, plan, rules, batch_id=None, audit_each=T
                     raise _Refused(f"{value} resolves to {real}, which is denied by policy ({pattern})")
             resolved[d['name']] = real or value
 
-        if plan['text_check'] == 'compose':
+        if plan['text_check'] in ('compose', 'nginx'):
             path_def = next(d for d in plan['definitions'] if d['type'] == 'path')
             current = remote(f"cat -- {shlex.quote(resolved[path_def['name']])}",
                              max_bytes=MAX_TEXT_BYTES)
             current_text = current['stdout'] if current['exit_status'] == 0 else ''
-            try:
-                added = compose_guard.new_risky_features(current_text, plan['text'])
-            except compose_guard.ComposeError as e:
-                raise _Refused(f"the new content is not a valid compose file: {e}") from None
-            if added:
-                raise _Refused("the new compose file adds host access that the current file does not "
-                               "have: " + '; '.join(added))
+            if plan['text_check'] == 'compose':
+                try:
+                    added = compose_guard.new_risky_features(current_text, plan['text'])
+                except compose_guard.ComposeError as e:
+                    raise _Refused(f"the new content is not a valid compose file: {e}") from None
+                if added:
+                    raise _Refused("the new compose file adds host access that the current file does "
+                                   "not have: " + '; '.join(added))
+            else:
+                try:
+                    added = nginx_guard.new_risky_features(current_text, plan['text'])
+                except nginx_guard.NginxError as e:
+                    raise _Refused(f"the new content is not a valid nginx configuration: {e}") from None
+                if added:
+                    raise _Refused("the new nginx configuration adds settings that reach outside the "
+                                   "web server, which the current file does not have: " + '; '.join(added))
 
         stdin = (sudo_password + "\n" if sudo_password is not None else '') + (plan['text'] or '')
         res = ssh_utils.run_command(client, command, timeout=plan['timeout'], stdin_data=stdin or None,

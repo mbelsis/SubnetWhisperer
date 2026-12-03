@@ -61,7 +61,36 @@ FLAG_SEVERITY = {
     'socket_mount': 'medium', 'journal_corrupt': 'high', 'log_missing': 'medium',
     'sudo_member': 'low', 'tainted': 'medium',
     'suspicious_command': 'medium', 'hidden_module': 'high', 'host_namespace': 'medium',
+    # agent_status, security_defender, ca_trust_list (ops_actions.py)
+    'agent_inactive': 'high', 'agent_disconnected': 'medium',
+    'defender_unhealthy': 'high', 'defender_not_onboarded': 'high', 'defender_rtp_off': 'high',
+    'defender_netprot_off': 'medium', 'defender_netprot_audit': 'low', 'defender_cloud_off': 'medium',
+    'defender_passive': 'medium', 'defender_definitions_old': 'medium', 'defender_pua_off': 'medium',
+    'defender_pua_audit': 'low', 'defender_no_weekly_scan': 'medium',
+    'expired': 'medium', 'expires_soon': 'low',
 }
+
+# Settings compared across hosts for the fleet inventory: (kind, field) -> label.
+# For the kinds in _NAMED_KINDS the value is grouped per name (agent, setting, file).
+INVENTORY_KEYS = {
+    ('dns', 'servers'): 'DNS servers',
+    ('dns', 'search'): 'DNS search domains',
+    ('dns', 'manager'): 'DNS managed by',
+    ('ntp', 'servers'): 'time servers',
+    ('ntp', 'synced'): 'time synchronised',
+    ('ntp', 'timezone'): 'timezone',
+    ('syslog', 'target'): 'syslog forwarding target',
+    ('defender', 'version'): 'Defender version',
+    ('agent', 'version'): 'version',
+    ('agent_update', 'result'): 'update result',
+    ('pkgrepo', 'proxy'): 'package proxy',
+    ('pkgrepo', 'mirrors'): 'package repository hosts',
+    ('sysctl', 'value'): 'value',
+    ('banner', 'sha256'): 'content (sha256)',
+    ('tls', 'sha256'): 'certificate (sha256)',
+}
+# Kinds whose records describe one named item each: the inventory groups them per name
+_NAMED_KINDS = ('agent', 'agent_update', 'sysctl', 'banner', 'tls')
 
 
 def parse_records(text):
@@ -330,6 +359,48 @@ def _rarity_findings(per_host, hosts_reporting, rare_fraction):
     return findings
 
 
+def _inventory(per_host, action_hosts, kind_actions):
+    """Which hosts have which value of each compared setting, most common first."""
+    latest = {}  # (setting, host) -> value; runs are in order, so a later batch wins (before/after a change)
+    agent_hosts = defaultdict(set)
+    for host, records in per_host.items():
+        for kind, fields in records:
+            if kind == 'agent' and fields.get('name'):
+                agent_hosts[fields['name']].add(host)
+            for (ikind, field), label in INVENTORY_KEYS.items():
+                if kind != ikind or field not in fields:
+                    continue
+                what = f"{fields.get('name', '?')} {label}" if kind in _NAMED_KINDS else label
+                latest[(what, host)] = fields[field] or '(none)'
+    groups = defaultdict(lambda: defaultdict(set))
+    for (what, host), value in latest.items():
+        groups[what][value].add(host)
+    inventory, findings = [], []
+    for what in sorted(groups):
+        values = sorted(groups[what].items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        total = len(set().union(*(h for _, h in values)))
+        inventory.append({'setting': what, 'hosts': total,
+                          'values': [{'value': v, 'count': len(h), 'hosts': sorted(h)} for v, h in values]})
+        if len(values) > 1:
+            least = values[-1]
+            findings.append(_finding(
+                'info', 'config_spread',
+                f"{what}: {len(values)} different values on {total} hosts; most common "
+                f"{values[0][0]} ({len(values[0][1])} hosts), least common {least[0]} ({len(least[1])} hosts)",
+                sorted(least[1]), [f"{v}: {len(h)} hosts" for v, h in values], setting=what))
+    # An agent that most hosts have, missing on a few of the hosts that listed all agents
+    listed = set().union(*(action_hosts[a] for a in kind_actions.get('agent', ())))
+    if len(listed) >= 3:
+        for name, hosts in sorted(agent_hosts.items()):
+            missing = listed - hosts
+            if missing and len(hosts) >= len(listed) / 2:
+                findings.append(_finding(
+                    'medium', 'agent_missing',
+                    f"agent {name} is installed on {len(hosts)} of {len(listed)} hosts, missing on "
+                    f"{len(missing)}", sorted(missing), agent=name))
+    return inventory, findings
+
+
 def analyze(runs, window_minutes=20, min_hosts=3, rare_fraction=0.2, own_users=None, now=None):
     """Findings from investigation runs.
 
@@ -380,7 +451,8 @@ def analyze(runs, window_minutes=20, min_hosts=3, rare_fraction=0.2, own_users=N
             for flag in filter(None, fields.get('flag', '').split(',')):
                 severity = FLAG_SEVERITY.get(flag, 'low')
                 detail = ' '.join(f'{k}={v}' for k, v in fields.items() if k != 'flag' and v)[:300]
-                findings.append(_finding(severity, f'flag:{flag}', f"{kind} {flag.replace('_', ' ')}: {detail}",
+                label = flag[len(kind) + 1:] if flag.startswith(kind + '_') else flag
+                findings.append(_finding(severity, f'flag:{flag}', f"{kind} {label.replace('_', ' ')}: {detail}",
                                          [host], [f"{host}: {detail}"], flag=flag))
 
     findings += _login_findings(logins, window, min_hosts, own_users)
@@ -389,6 +461,8 @@ def analyze(runs, window_minutes=20, min_hosts=3, rare_fraction=0.2, own_users=N
     findings += _hash_findings(hashes)
     hosts_reporting = {kind: set().union(*(action_hosts[a] for a in actions)) for kind, actions in kind_actions.items()}
     findings += _rarity_findings(per_host, hosts_reporting, rare_fraction)
+    inventory, fleet_findings = _inventory(per_host, action_hosts, kind_actions)
+    findings += fleet_findings
 
     # The same flag/package finding on several hosts: merge into one finding listing the hosts
     merged = {}
@@ -419,5 +493,6 @@ def analyze(runs, window_minutes=20, min_hosts=3, rare_fraction=0.2, own_users=N
         'summary': dict(summary),
         'findings': findings[:MAX_FINDINGS],
         'findings_truncated': len(findings) > MAX_FINDINGS,
+        'inventory': inventory[:100],
         'hashes_to_check': sorted(distinct_hashes.values(), key=lambda e: (e['path'], -e['hosts']))[:300],
     }

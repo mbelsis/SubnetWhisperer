@@ -23,8 +23,11 @@ from security_utils import _split_simple_commands, _strip_prefixes, _tokenize, s
 
 PARAM_TYPES = ('enum', 'int', 'path', 'pattern', 'text')
 RISKS = ('read', 'write')
-# Longest command template an admin can save (the security_audit starter is about 3300)
-MAX_TEMPLATE_LENGTH = 4000
+# Longest command template an admin can save (the longest starter, agent_set_manager, is about 7000)
+MAX_TEMPLATE_LENGTH = 8000
+TEXT_CHECKS = ('compose', 'nginx', 'certificate', 'certificate_chain', 'banner')
+# Text checks done on the server against the file being replaced (need one path parameter)
+_FILE_TEXT_CHECKS = ('compose', 'nginx')
 MAX_TEXT_BYTES = 1024 * 1024
 NAME_RE = re.compile(r'^[a-z][a-z0-9_]{0,31}$')
 ACTION_NAME_RE = re.compile(r'^[a-z][a-z0-9_]{1,63}$')
@@ -49,9 +52,14 @@ _ALLOWED_KEYS = {
     'enum': {'name', 'type', 'description', 'values', 'default'},
     'int': {'name', 'type', 'description', 'min', 'max', 'default'},
     'path': {'name', 'type', 'description', 'allowed_prefixes', 'name_pattern', 'default'},
-    'pattern': {'name', 'type', 'description', 'regex', 'max_length', 'default'},
+    # allow_empty: the empty string is a valid value (an optional setting)
+    'pattern': {'name', 'type', 'description', 'regex', 'max_length', 'default', 'allow_empty'},
     # Free text, e.g. a file's new content. Only ever sent on stdin, never on the command line.
     # check "compose": refuse new content that adds host access (see compose_guard.py)
+    # check "nginx": refuse new nginx directives that reach outside the web server (nginx_guard.py)
+    # check "certificate": exactly one PEM certificate, nothing else (no private keys)
+    # check "certificate_chain": 1 to 10 PEM certificates (server certificate first), nothing else
+    # check "banner": printable text only (no terminal escape or other control characters)
     'text': {'name', 'type', 'description', 'max_length', 'check'},
 }
 _ASSIGNMENT_BEFORE_RE = re.compile(r'(?:^|[\s;&|(])[A-Za-z_][A-Za-z0-9_]*=$')
@@ -250,12 +258,12 @@ def validate_parameter_definitions(definitions):
             max_length = d.get('max_length', 65536)
             if not _is_int(max_length) or not 1 <= max_length <= MAX_TEXT_BYTES:
                 errors.append(f"{where}: max_length must be between 1 and {MAX_TEXT_BYTES}.")
-            if 'check' in d and d['check'] != 'compose':
-                errors.append(f"{where}: check must be \"compose\" (or left out).")
-            elif d.get('check') == 'compose' and sum(
+            if 'check' in d and d['check'] not in TEXT_CHECKS:
+                errors.append(f"{where}: check must be one of {', '.join(TEXT_CHECKS)} (or left out).")
+            elif d.get('check') in _FILE_TEXT_CHECKS and sum(
                     1 for x in definitions if isinstance(x, dict) and x.get('type') == 'path') != 1:
-                errors.append(f"{where}: check \"compose\" needs exactly one path parameter "
-                              "(the compose file being replaced).")
+                errors.append(f"{where}: check \"{d['check']}\" needs exactly one path parameter "
+                              "(the file being replaced).")
         elif ptype == 'pattern':
             regex = d.get('regex')
             try:
@@ -267,6 +275,8 @@ def validate_parameter_definitions(definitions):
             max_length = d.get('max_length', 128)
             if not _is_int(max_length) or not 1 <= max_length <= 256:
                 errors.append(f"{where}: max_length must be between 1 and 256.")
+            if 'allow_empty' in d and not isinstance(d['allow_empty'], bool):
+                errors.append(f"{where}: allow_empty must be true or false.")
         if 'default' in d and not any(e.startswith(where) for e in errors):
             try:
                 _check_value(d, d['default'])
@@ -298,6 +308,14 @@ def _check_value(d, value):
             raise ArgumentError(f'must be at most {limit} bytes')
         if '\x00' in value:
             raise ArgumentError('must not contain NUL characters')
+        if d.get('check') == 'certificate':
+            check_certificate_text(value)
+        elif d.get('check') == 'certificate_chain':
+            check_certificate_text(value, max_count=10)
+        elif d.get('check') == 'banner' and _BANNER_BAD_RE.search(value):
+            raise ArgumentError('must be plain text: no escape or other control characters')
+        return value
+    if ptype == 'pattern' and d.get('allow_empty') and value == '':
         return value
     if not isinstance(value, str) or not value:
         raise ArgumentError('must be a non-empty string')
@@ -316,6 +334,29 @@ def _check_value(d, value):
     if not re.fullmatch(d['regex'], value):
         raise ArgumentError(f"must match the pattern {d['regex']}")
     return value
+
+
+_PEM_BLOCK_RE = re.compile(r'-----BEGIN ([A-Z0-9 ]+)-----\s*([A-Za-z0-9+/=\s]+?)-----END \1-----')
+
+
+_BANNER_BAD_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]')
+
+
+def check_certificate_text(text, max_count=1):
+    """PEM certificates only (exactly one, or 1 to max_count): no private key, nothing else."""
+    blocks = list(_PEM_BLOCK_RE.finditer(text))
+    rest = _PEM_BLOCK_RE.sub('', text)
+    if not 1 <= len(blocks) <= max_count or rest.strip():
+        what = 'exactly one PEM certificate' if max_count == 1 else f'1 to {max_count} PEM certificates'
+        raise ArgumentError(f'must be {what} (-----BEGIN CERTIFICATE----- ...), with nothing else')
+    for block in blocks:
+        if block.group(1) != 'CERTIFICATE':
+            raise ArgumentError(f'must contain certificates only, not {block.group(1).lower()}')
+        try:
+            from cryptography import x509
+            x509.load_pem_x509_certificate(block.group(0).encode('ascii'))
+        except Exception:
+            raise ArgumentError('contains an invalid certificate') from None
 
 
 def check_path_rules(d, path):
@@ -1076,7 +1117,11 @@ _SEC_AUDIT = _script(
     'else echo "FAIL firewall: no rules and no firewall service"; fi;',
     'if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = Enforcing ] || [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ]; then echo "OK mac: SELinux or AppArmor active"; else echo "WARN mac: no SELinux or AppArmor"; fi;',
     'if [ -f /var/run/reboot-required ]; then echo "WARN updates: reboot required"; else echo "OK updates: no reboot flagged"; fi;',
-    'v=$(sysctl -n kernel.randomize_va_space 2>/dev/null); if [ "$v" = 2 ]; then echo "OK kernel: full ASLR"; else echo "WARN kernel: randomize_va_space=${{v:-unknown}}"; fi',
+    'v=$(sysctl -n kernel.randomize_va_space 2>/dev/null); if [ "$v" = 2 ]; then echo "OK kernel: full ASLR"; else echo "WARN kernel: randomize_va_space=${{v:-unknown}}"; fi;',
+    'if command -v mdatp >/dev/null 2>&1; then if [ "$(mdatp health --field healthy 2>/dev/null)" = true ] && '
+    '[ "$(mdatp health --field real_time_protection_enabled 2>/dev/null | head -n 1 | cut -d" " -f1)" = true ]; '
+    'then echo "OK defender: healthy, real-time protection on (details: security_defender)"; '
+    'else echo "FAIL defender: not healthy or real-time protection off (details: security_defender)"; fi; fi',
     ');',
     "printf '%s\\n' \"$o\";",
     "echo \"== summary: $(printf '%s\\n' \"$o\" | grep -c '^FAIL') FAIL, $(printf '%s\\n' \"$o\" | grep -c '^WARN') WARN, $(printf '%s\\n' \"$o\" | grep -c '^OK') OK\"",
@@ -1156,8 +1201,9 @@ SECURITY_ACTIONS = [
 ]
 
 from ir_actions import IR_ACTIONS  # noqa: E402 (incident investigation, separate module)
+from ops_actions import OPS_ACTIONS  # noqa: E402 (NGINX, agents, Defender, fleet configuration)
 
-STARTER_ACTIONS = STARTER_ACTIONS + SECURITY_ACTIONS + IR_ACTIONS
+STARTER_ACTIONS = STARTER_ACTIONS + SECURITY_ACTIONS + IR_ACTIONS + OPS_ACTIONS
 
 PHASE1_STARTER_NAMES = ('disk_usage', 'memory_usage', 'uptime_load', 'os_release', 'listening_ports',
                         'service_status', 'failed_units', 'tail_log', 'recent_logins')

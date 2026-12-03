@@ -149,22 +149,26 @@ its parameters. They never write commands themselves.
 
 ### 5.1 Starter actions
 
-On first start, 55 actions are created **disabled**. Review them and enable the ones you want.
+On first start, 90 actions are created **disabled**. Review them and enable the ones you want.
 After an upgrade, new starter actions are added once; actions you deleted are not re-created.
 
 | Category | Actions |
 |---|---|
 | Server health | `server_health` (everything in one call), `disk_usage`, `memory_usage`, `uptime_load`, `os_release`, `listening_ports`, `recent_logins` |
 | Services | `running_services`, `failed_units`, `service_status`, `service_restart` *(write)* |
-| Logs | `tail_log` (files under `/var/log/`) |
+| Logs | `tail_log` (files under `/var/log/`), `logrotate_config`, `logrotate_set` *(write)*, `logrotate_tune` *(write)*, `logrotate_run` *(write)* |
 | Docker | `docker_containers`, `docker_health`, `docker_stats`, `docker_logs`, `docker_log_errors`, `docker_restart` *(write)*, `docker_restart_failed` *(write)* |
 | Docker Compose | `compose_projects`, `compose_read`, `compose_validate`, `compose_write` *(write)*, `compose_apply` *(write)* |
-| Security audit | `security_audit` (summary in one call), `security_users`, `security_password_policy`, `security_auditd`, `security_logging`, `security_insecure_services`, `security_ssh`, `security_firewall`, `security_updates`, `security_suid_files`, `security_mac`, `security_kernel`, `security_failed_logins`, `security_cron` |
+| Security audit | `security_audit` (summary in one call), `security_defender`, `security_users`, `security_password_policy`, `security_auditd`, `security_logging`, `security_insecure_services`, `security_ssh`, `security_firewall`, `security_updates`, `security_suid_files`, `security_mac`, `security_kernel`, `security_failed_logins`, `security_cron` |
 | Incident investigation | `ir_triage` (one call), `ir_processes`, `ir_network`, `ir_sessions`, `ir_users`, `ir_ssh_keys`, `ir_persistence`, `ir_kernel_modules`, `ir_web_shells`, `ir_package_integrity`, `ir_binary_hashes`, `ir_recent_changes`, `ir_log_tampering`, `ir_audit_tampering`, `ir_firewall_tampering`, `ir_auth_events`, `ir_containers` |
+| NGINX | `nginx_sites`, `nginx_config_read`, `nginx_config_write` *(write)*, `nginx_site_enable` *(write)*, `nginx_site_disable` *(write)* |
+| Agents | `agent_status`, `agent_update` *(write)*, `agent_set_manager` *(write)*, `defender_update_definitions` *(write)* |
+| Fleet configuration | `dns_config`, `dns_set_servers` *(write)*, `ntp_config`, `ntp_set_servers` *(write)*, `timezone_set` *(write)*, `syslog_set_target` *(write)*, `ca_trust_list`, `ca_trust_add` *(write)*, `ca_trust_remove` *(write)*, `hosts_entry_set` *(write)*, `hosts_entry_remove` *(write)*, `pkg_repo_config`, `pkg_proxy_set` *(write)*, `pkg_mirror_set` *(write)*, `sysctl_show`, `sysctl_set` *(write)*, `sysctl_unset` *(write)*, `banner_show`, `banner_set` *(write)* |
+| Certificates | `tls_cert_list`, `tls_cert_install` *(write)* |
 
 ### 5.2 Security audit actions
 
-All 14 are read-only and run as root. Their output lines start with `OK`, `WARN`, `FAIL` or `INFO`, so a person or an agent can scan them. `security_audit` checks the most important item of each area in one call and ends with `== summary: N FAIL, N WARN, N OK`. Run it on a whole group with `run_action_on_hosts`, then use the detail actions where it finds problems:
+All 15 are read-only and run as root. Their output lines start with `OK`, `WARN`, `FAIL` or `INFO`, so a person or an agent can scan them. `security_audit` checks the most important item of each area in one call and ends with `== summary: N FAIL, N WARN, N OK`. Run it on a whole group with `run_action_on_hosts`, then use the detail actions where it finds problems:
 
 | Action | Checks |
 |---|---|
@@ -181,6 +185,7 @@ All 14 are read-only and run as root. Their output lines start with `OK`, `WARN`
 | `security_kernel` | ASLR, pointer and dmesg restrictions, ptrace, protected links, SUID core dumps, SYN cookies, redirects, source routing, rp_filter, IP forwarding |
 | `security_failed_logins` | Failed SSH logins in the last `hours` (default 24), top source addresses and user names, successful logins, current sessions |
 | `security_cron` | `/etc/crontab`, `cron.d`, cron folders, user crontabs, cron files changed in 7 days, systemd timers |
+| `security_defender` | Microsoft Defender for Endpoint (`mdatp`): healthy, onboarded and attached to the Defender cloud (licensed, `org_id`), cloud-delivered protection, real-time protection, passive mode, network protection (block/audit/disabled), when signatures were last updated, automatic updates, behavior monitoring, potentially unwanted application protection, weekly scan scheduled (managed `scheduledScan`, cron or timer) |
 
 They work with the default deny policy without exceptions:
 - **Password status** is read with `getent shadow`, not by opening `/etc/shadow`. Only user names are printed, never password hashes.
@@ -256,7 +261,98 @@ evidence lines, not key material or password hashes.
 is weaker evidence than a dirty one, and differences between servers are the strongest signal.
 Log lines and file names may be written by an attacker; the agent treats them as data.
 
-### 5.4 Creating your own action
+### 5.4 Operations actions: agents, NGINX and fleet configuration
+
+These actions let an agent check and change the same setting on hundreds of servers. A typical
+request: *"Move all Linux servers to the new DNS servers 10.1.1.10 and 10.1.1.11"*. Every
+write action works the same way:
+
+1. **Back up** what it changes: next to the file (`<file>.bak-<timestamp>`) or under
+   `/var/backups/subnet-whisperer/`.
+2. **Validate** before applying: `nginx -t`, `rsyslogd -N1`, `filebeat test config`, a
+   certificate check.
+3. **Apply and verify**: does the new DNS server resolve a name, is the agent connected, is the
+   time service running.
+4. **Undo the change itself** when the verification fails, and exit non-zero, so the bulk
+   result shows the host as `failed`.
+
+The read actions print `OK`/`WARN`/`FAIL`/`INFO` lines and records. Run them with
+`run_action_on_hosts`, then `analyze_batches` returns an **inventory**: which hosts have which
+DNS servers, time servers, timezone, syslog target, agent version, package mirrors and proxy,
+kernel setting values, login banner and certificate.
+
+**Monitoring and security agents**
+
+| Action | What it does |
+|---|---|
+| `agent_status` | Version, service state and connection to the manager for 28 agents: Wazuh, Zabbix agent and agent 2, Nagios NRPE, Filebeat, Metricbeat, Auditbeat, Heartbeat, Elastic Agent, Splunk Universal Forwarder, Datadog, New Relic, Telegraf, Fluent Bit, Fluentd, node_exporter, osquery, Defender for Endpoint, CrowdStrike Falcon, SentinelOne, Qualys, Tenable Nessus Agent, Trend Micro Deep Security, Amazon SSM, Azure Monitor, Google Ops Agent, Puppet, Salt. `agent=all` lists every one installed. |
+| `agent_update` *(write)* | Upgrade one agent from the repositories **already configured** on the server, only if the installed version is older than `only_if_older_than`. Optionally pins an exact `target_version`. It keeps a held package held, restarts the agent and waits until it is active and connected. It skips hosts without the agent. Exit 3: no newer version; 4: did not start; 5: started but not connected. |
+| `agent_set_manager` *(write)* | Point an agent to a new manager or output: Wazuh `<address>`, Zabbix `Server`/`ServerActive`, NRPE `allowed_hosts`, Beats output hosts, Splunk `outputs.conf`. Backup, restart, wait for the connection; the previous file is restored if the agent does not start. |
+| `defender_update_definitions` *(write)* | `mdatp definitions update`, version before and after. |
+
+**Pin the Wazuh version.** A Wazuh agent must not be newer than its manager, so give
+`target_version` for Wazuh. CrowdStrike, SentinelOne, Qualys, Tenable and Trend Micro sensors
+are updated from their own consoles. `agent_status` shows them, but `agent_update` does not
+offer them.
+
+**NGINX**
+
+| Action | What it does |
+|---|---|
+| `nginx_sites` | Version, `nginx -t`, enabled sites, and per file the `listen`, `server_name`, `location`, `proxy_pass`, `root` and upstream servers |
+| `nginx_config_read` | One file under `/etc/nginx/` with line numbers |
+| `nginx_config_write` *(write)* | Create or replace a file in `conf.d/`, `sites-available/` or `snippets/` (for example a new server block on another port). Backup, `nginx -t`, reload; a new file that fails the test is removed, a changed one restored. See [section 6.4](#64-safe-nginx-edits). |
+| `nginx_site_enable` / `nginx_site_disable` *(write)* | Link or unlink a site in `sites-enabled/`, test, reload, undo on failure |
+
+`nginx.conf` itself is not writable by these actions, and the host firewall is not changed.
+
+**Fleet configuration**
+
+| Action | What it does |
+|---|---|
+| `dns_config` | Who manages DNS (systemd-resolved, NetworkManager, resolvconf, the plain file), effective servers and search domains, netplan files with nameservers, custom `/etc/hosts` entries |
+| `dns_set_servers` *(write)* | Set 1–3 DNS servers (and search domains) the way the host manages them: a systemd-resolved drop-in, the active NetworkManager connections, or `/etc/resolv.conf`. Asks each new server for `test_name` (with `dig` or `nslookup`), checks the name resolves, and **restores the previous settings if it does not**. Warns about netplan files and DHCP clients that could bring the old servers back. Hosts using `resolvconf` are refused. |
+| `ntp_config` | chrony, ntpd or systemd-timesyncd; servers, sources, synchronised or not; timezone |
+| `ntp_set_servers` *(write)* | Replace the time servers. chrony and ntpd keep the old lines commented out (`#sw#`); timesyncd gets a drop-in. Restarts the service and restores the file if it does not start. |
+| `timezone_set` *(write)* | Set the timezone (`timedatectl`, or `/etc/localtime` without systemd) |
+| `syslog_set_target` *(write)* | Forward all logs to a new SIEM or collector: an rsyslog drop-in with a retrying queue, or a syslog-ng destination. `replace_existing=yes` comments out old `@`/`@@` lines. The configuration is checked before the restart, and a test message is sent. |
+| `ca_trust_list` | Certificates added to the system trust store, with fingerprint and expiry |
+| `ca_trust_add` / `ca_trust_remove` *(write)* | Trust or stop trusting an internal CA (`update-ca-certificates` or `update-ca-trust`). Exactly one PEM certificate is accepted, never a private key. |
+| `hosts_entry_set` / `hosts_entry_remove` *(write)* | Manage names in a marked block of `/etc/hosts`. Lines outside the block are never changed. |
+| `pkg_repo_config` | Package manager, repository definitions (apt, dnf/yum, zypper, apk), the hosts they download from, and the package proxy |
+| `pkg_proxy_set` *(write)* | Set or remove the proxy apt (`/etc/apt/apt.conf.d/95subnet-whisperer-proxy`) or dnf/yum (`proxy=` in `[main]`) use. No user or password in the URL. The package lists are refreshed before and after; if more sources fail than before, the change is undone. |
+| `pkg_mirror_set` *(write)* | Replace one repository host by another (for example `deb.debian.org` → `nexus.corp.lan:8081/repository/debian`) in every repository file, keeping scheme and path. Repositories using `mirrorlist`/`metalink` are reported, not changed. Undone if the new host fails or more sources fail than before. |
+| `sysctl_show` | Current value of kernel settings and the files that set them (by default every key set in a sysctl file) |
+| `sysctl_set` *(write)* | Set a kernel setting with `sysctl -w`; only if the kernel accepts it, keep it in `/etc/sysctl.d/90-subnet-whisperer.conf`. Warns when a file read later at boot sets the same key. Only `net.*`, `vm.*`, a few `fs.*` and kernel tuning/hardening keys are accepted; keys that can run programs or cannot be undone (`kernel.core_pattern`, `kernel.modprobe`, `kernel.modules_disabled`) are not. |
+| `sysctl_unset` *(write)* | Remove a key from that file; the running value stays until the next reboot |
+| `banner_show` | `/etc/issue`, `/etc/issue.net`, `/etc/motd`, dynamic motd scripts, and the banner sshd shows |
+| `banner_set` *(write)* | Write the pre-login banner (`login` = `/etc/issue` and `/etc/issue.net`) or the message of the day. Plain text only: escape and control characters are refused. Turning on sshd's `Banner` is left to an administrator (`/etc/ssh/` is protected). |
+
+**Certificates of services**
+
+| Action | What it does |
+|---|---|
+| `tls_cert_list` | Certificate files used by nginx, Apache, Postfix and HAProxy, plus those in `/etc/ssl/certs` and `/etc/pki/tls/certs`: subject, DNS names, issuer, expiry, days left (`FAIL` expired, `WARN` within 30 days), SHA-256 fingerprint. Private keys are never read. |
+| `tls_cert_install` *(write)* | Renew a service certificate **for the same private key** (the usual renewal from an internal CA, or a CSR made with the existing key). Refused if the new certificate is for another key, has expired, or the file also holds the key. Checks the chain, keeps `<file>.bak-<timestamp>`, runs the configuration test and reload (`nginx`, `apache`, `postfix`), restoring the old file if either fails, then checks that the given port serves the new certificate (exit 5 if not). Private keys are never sent. |
+
+**Log rotation** (category *Logs*)
+
+| Action | What it does |
+|---|---|
+| `logrotate_config` | Timer or cron job, global settings, every file in `/etc/logrotate.d` with its logs and settings, logs over 100 MB, errors from `logrotate -d` |
+| `logrotate_set` *(write)* | Create `/etc/logrotate.d/<name>` for an application's logs (under `/var/log/`, `/opt/`, `/srv/`, `/var/www/`) from settings: frequency, files kept, size limit, compression, copytruncate. No scripts, so nothing runs as root. Refused if the logs are rotated by another file. |
+| `logrotate_tune` *(write)* | Change `rotate`, frequency, `maxsize` and compression in an existing file; scripts are kept; prints the changed lines |
+| `logrotate_run` *(write)* | Rotate the logs of one file now, for example when a disk fills up, with free space before and after |
+
+Every write action here keeps a backup and checks the result (`apt-get update`, `logrotate -d`,
+`sysctl -w`, the service's configuration test) and undoes the change when the check fails.
+`pkg_proxy_set` compares failing sources before and after: if every repository already fails,
+a wrong proxy cannot be detected, so look at the `WARN` line listing the remaining errors.
+
+SSH keys and `sshd` settings are not offered: they live under `/etc/ssh/` and
+`/home/*/.ssh/`, which the default deny policy protects for every action that writes.
+
+### 5.5 Creating your own action
 
 Go to **Admin › Actions › New action** and fill in:
 
@@ -265,7 +361,7 @@ Go to **Admin › Actions › New action** and fill in:
 | **Name** | What agents call, for example `nginx_reload`. Lowercase letters, digits and `_`. |
 | **Title** and **Description** | Shown to the agent. Say what the action does and how to read its output. |
 | **Category** | Groups actions in the list and for agents, for example `Docker`. |
-| **Command template** | The command, with `{parameter}` placeholders. One line, at most 4000 characters. |
+| **Command template** | The command, with `{parameter}` placeholders. One line, at most 8000 characters. |
 | **Parameters (JSON)** | The parameter definitions, see below. |
 | **Risk** | `read` (only looks) or `write` (changes something). Shown to admins and agents. |
 | **Run as root (sudo)** | The whole command runs through `sudo sh -c`. The sudo password comes from the host's credential set and is sent on stdin. |
@@ -286,7 +382,7 @@ Parameters:
 ]
 ```
 
-### 5.5 Parameter types
+### 5.6 Parameter types
 
 | Type | Definition | Accepts |
 |---|---|---|
@@ -296,7 +392,9 @@ Parameters:
 | `pattern` | `{"name": "unit", "type": "pattern", "regex": "[a-z0-9@._-]+", "max_length": 64}` | Text that fully matches the regular expression |
 | `text` | `{"name": "content", "type": "text", "max_length": 65536}` | Free text, for example a file's new content. See below. |
 
-Optional keys for all types: `description` (shown to the agent) and `default`.
+Optional keys for all types: `description` (shown to the agent) and `default`. A `pattern`
+parameter can also have `"allow_empty": true`, for optional values such as a version. Give it
+`"default": ""` as well.
 
 **Template rules**, enforced when you save:
 - Write a placeholder as a separate word (`tail -n {lines} -- {file}`) or after an assignment
@@ -315,7 +413,9 @@ Optional keys for all types: `description` (shown to the agent) and `default`.
 - an action can have at most one, of up to 1 MiB;
 - only its size and a hash are stored and logged, never the content;
 - add `"check": "compose"` (with exactly one `path` parameter) to apply the compose guard
-  ([section 6.3](#63-safe-compose-edits)).
+  ([section 6.3](#63-safe-compose-edits)), `"check": "nginx"` for the NGINX guard
+  ([section 6.4](#64-safe-nginx-edits)), or `"check": "certificate"` to accept exactly one PEM
+  certificate and nothing else.
 
 ---
 
@@ -379,6 +479,24 @@ narrower the parameter, the less an agent, or a prompt injection, can do with it
 `compose_apply` then runs `docker compose up -d`. Compose files may only live under `/opt/`,
 `/srv/`, `/home/`, `/var/www/` or `/docker/` and be named `compose*.yml`, `compose*.yaml`,
 `docker-compose*.yml` or `docker-compose*.yaml`. Edit the action's parameters to change this.
+
+### 6.4 Safe NGINX edits
+
+The nginx master process runs as root, so some directives reach outside the web server. A log
+file written to `/etc/cron.d/` becomes a root cron job. `nginx_config_write` reads the current
+file and refuses new content that adds any of these, unless the current file already has them:
+
+- `load_module`, `user root`, embedded code (`*_by_lua*`, `lua_*`, `perl*`, `js_*`);
+- `include` outside `/etc/nginx/`;
+- `access_log`/`error_log` outside `/var/log/` (`syslog:`, `stderr` and `off` are fine);
+- `*_temp_path`, `pid`, `working_directory` outside nginx's own runtime folders;
+- `root` or `alias` serving `/`, `/etc`, `/root`, `/home`, `/proc`, `/sys`, `/var/lib`,
+  `/var/log`, `/run` and similar, or taken from a variable;
+- `proxy_pass`, `fastcgi_pass` and upstream servers pointing to the Docker, containerd,
+  podman or kubelet sockets.
+
+Then on the server: a backup next to the file, `nginx -t`, and a reload (no downtime). If the
+test fails, the change is undone and the action fails with nginx's message.
 
 ---
 
@@ -557,9 +675,15 @@ template. It contains:
   - read before you write and check afterwards;
   - try write actions on one or two hosts before the rest;
   - report every change;
-- playbooks: checking server health, auditing server security, investigating a possible
-  break-in across many servers, checking Docker health and restarting failed containers, and
-  fixing a compose service with a rollback plan;
+- playbooks:
+  - checking server health and auditing server security;
+  - investigating a possible break-in across many servers;
+  - changing a setting across the fleet (DNS, time, syslog target, CA, `/etc/hosts`): current
+    state, a canary, roll out, verify;
+  - updating monitoring and security agents, and checking Defender for Endpoint;
+  - changing NGINX with a rollback plan;
+  - checking Docker health, restarting failed containers, and fixing a compose service with a
+    rollback plan;
 - what to do when no action fits: describe the action an admin could add.
 
 **Install it**
@@ -628,7 +752,7 @@ immediately. Agents that already installed the zip need the new version.
 | `run_action_on_hosts` | `action`, `group` and/or `hosts`, `parameters`, `max_output_per_host` (200–16000) | `batch_id`, `summary` of statuses, one short result per host |
 | `get_run` | `run_id` | The full run record, including full output |
 | `list_runs` | `status`, `limit`, `batch_id` | The agent's own recent runs, without output |
-| `analyze_batches` | `batch_ids` (1–50), `window_minutes` (default 20), `min_hosts` (default 3) | Findings across hosts from the records of the agent's own incident-investigation runs (section 5.3), `hashes_to_check`, a summary by severity |
+| `analyze_batches` | `batch_ids` (1–50), `window_minutes` (default 20), `min_hosts` (default 3) | Findings across hosts from the records of the agent's own runs: incident investigation (section 5.3) and fleet checks (section 5.4). Also `inventory` (which hosts have which value of a setting: DNS servers, time servers, timezone, syslog target, agent versions; for the same host, a later batch wins), `hashes_to_check`, and a summary by severity |
 
 Run statuses:
 - `succeeded`;
