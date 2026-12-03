@@ -637,3 +637,7 @@ This project is free for any use as long as you include the original copyright s
 
 #### Scheduled Scans Manager
 ![Scheduled Scans Manager](attached_assets/whisperer3.png)
+
+## Website
+
+Project page: **[mbelsis.github.io/SubnetWhisperer](https://mbelsis.github.io/SubnetWhisperer/)**: features, how credentials are stored, and what AI agents can do through MCP.

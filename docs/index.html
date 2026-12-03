@@ -8,6 +8,7 @@
 <meta name="keywords" content="subnet scanner, SSH scanner, run commands on multiple servers, Linux server audit, security audit, incident response, break-in detection, MCP server, Model Context Protocol, AI agents, Claude, DevOps, open source, self-hosted">
 <meta name="author" content="Meletis Belsis">
 <meta name="robots" content="index, follow, max-image-preview:large">
+<meta name="google-site-verification" content="sL1RMcd4UrejcrX6hLwi9cpLrPED_gfEwm2tQHsUc88" />
 <meta name="theme-color" content="#1c2333">
 <link rel="canonical" href="https://mbelsis.github.io/SubnetWhisperer/">
 <link rel="icon" type="image/png" sizes="64x64" href="assets/favicon-64.png">
@@ -270,6 +271,49 @@ pre .s { color: #f0b84a; }
 .tags { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .tags span { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 3px 9px; font-size: .82rem; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
 
+
+/* Animated terminal */
+.demo { display: grid; grid-template-columns: .8fr 1.2fr; gap: 40px; align-items: center; margin: 0 0 56px; }
+@media (max-width: 900px) { .demo { grid-template-columns: 1fr; } }
+.demo-text p { color: var(--muted); }
+.demo-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
+.demo-tabs button {
+  font: inherit; font-size: .88rem; cursor: pointer; color: var(--muted);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px;
+}
+.demo-tabs button[aria-pressed="true"] { color: #fff; border-color: var(--purple); background: rgba(138, 108, 255, .18); }
+.term {
+  background: #0d111b; border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, .45), 0 0 0 1px rgba(62, 166, 255, .08);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .84rem; line-height: 1.55;
+}
+.term-bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: #161c2a; border-bottom: 1px solid var(--border); }
+.term-bar i { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+.term-bar i:nth-child(1) { background: #ff5f57; } .term-bar i:nth-child(2) { background: #febc2e; } .term-bar i:nth-child(3) { background: #28c840; }
+.term-bar span { margin-left: 8px; color: #7f8aa3; font-size: .8rem; }
+.term-body { padding: 16px 18px; height: 500px; overflow: hidden; position: relative; }
+@media (max-width: 520px) { .term { font-size: .74rem; } .term-body { height: 600px; padding: 12px; } }
+.scene { display: none; }
+.scene.active { display: block; }
+.ln { white-space: pre-wrap; word-break: break-word; margin: 0 0 6px; color: #dfe6f3; }
+.ln.user { color: #fff; border: 1px solid #39425a; border-radius: 6px; padding: 6px 10px; margin-bottom: 12px; }
+.ln.user::before { content: "> "; color: var(--muted); }
+.ln.tool { color: var(--green); }
+.ln.tool b { color: #dfe6f3; font-weight: 600; }
+.ln.out { color: #8f9ab3; padding-left: 2ch; }
+.ln.claude { color: #f2f5fa; margin-top: 10px; }
+.ln.claude::first-letter { color: #d97757; }
+.ln .hi { color: #ff7b7b; font-weight: 600; }
+.ln .md { color: var(--warn); }
+.ln .ok { color: var(--green); }
+.term.animate .ln { opacity: 0; transform: translateY(4px); transition: opacity .35s ease, transform .35s ease; }
+.term.animate .ln.shown { opacity: 1; transform: none; }
+.spin { color: #d97757; margin: 4px 0 8px; display: none; }
+.spin.on { display: block; }
+.caret { display: inline-block; width: .6ch; background: #dfe6f3; animation: blink 1s steps(1) infinite; margin-left: 1px; }
+@keyframes blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .term.animate .ln { transition: none; } .caret { animation: none; } }
+
 /* Open source */
 .oss {
   text-align: center;
@@ -492,6 +536,60 @@ footer a { color: var(--muted); }
         <div class="step"><h3>Connect the agent</h3><p>Add the server to your MCP client with the token. Every call, result and refusal is logged.</p></div>
       </div>
 
+
+      <div class="demo" id="demo">
+        <div class="demo-text">
+          <h3>See it in Claude Code</h3>
+          <p>Ask in plain language. The agent finds the right action, runs it on the whole group in one call, and reports back. It never sees a password, and the deny policy, grants and audit log apply to every call.</p>
+          <div class="demo-tabs" role="group" aria-label="Choose an example">
+            <button type="button" data-show="0" aria-pressed="true">Disk check</button>
+            <button type="button" data-show="1" aria-pressed="false">Break-in hunt</button>
+            <button type="button" data-show="2" aria-pressed="false">Fix Docker</button>
+          </div>
+        </div>
+        <div class="term" role="img" aria-label="Animated example: a user asks Claude Code to check servers, Claude calls Subnet Whisperer MCP tools and summarises the results">
+          <div class="term-bar"><i></i><i></i><i></i><span>claude — ~/ops</span></div>
+          <div class="term-body">
+            <div class="scene active" data-scene="0">
+              <div class="ln user" data-type>Check disk space on all web servers and tell me which ones are above 80%</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action_on_hosts</b> (MCP)(action: "disk_usage", group: "web")</div>
+              <div class="ln out">⎿  batch 7c41e09a2b3d5f18 · 12 hosts · succeeded: 12</div>
+              <div class="ln claude">● 2 of the 12 web servers are above 80%:
+
+  <span class="hi">web-04</span>  /var        <span class="hi">93%</span>  (37G of 40G)
+  <span class="md">web-09</span>  /           <span class="md">84%</span>  (17G of 20G)
+
+The other 10 are below 60%. On web-04, /var/log is the likely cause; I can run <span class="ok">tail_log</span> or check the largest logs if you want.</div>
+            </div>
+            <div class="scene" data-scene="1">
+              <div class="ln user" data-type>Investigate the web group for signs of a break-in</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action_on_hosts</b> (MCP)(action: "ir_triage", group: "web")</div>
+              <div class="ln out">⎿  12 hosts · 11 OK · web-07: 3 FAIL</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action_on_hosts</b> ×6 (ir_processes, ir_network, ir_ssh_keys, ir_persistence, ir_binary_hashes, ir_auth_events)</div>
+              <div class="ln tool">● <b>subnet-whisperer - analyze_batches</b> (MCP)(batch_ids: [7 batches], window_minutes: 20)</div>
+              <div class="ln out">⎿  findings: high 4 · medium 3 · info 1</div>
+              <div class="ln claude">● <span class="hi">web-07 looks compromised</span> (high confidence):
+  • "[kworker/u8:2]" runs from a deleted file, port 4444
+  • root SSH key "attacker@kali" added 2 days ago
+  • /usr/sbin/sshd differs from the 11 other hosts
+<span class="md">Lateral movement:</span> deploy logged in to 9 hosts in 14 minutes from 203.0.113.50. Nothing was changed. For you to decide: isolate web-07, remove the key, rotate the deploy credentials.</div>
+            </div>
+            <div class="scene" data-scene="2">
+              <div class="ln user" data-type>The shop containers keep crashing on docker-02, fix it</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "docker_health")</div>
+              <div class="ln out">⎿  shop-api  <span class="hi">restarting</span>  restarts=14  exit_code=1</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "docker_log_errors", container: "shop-api")</div>
+              <div class="ln out">⎿  Error: connect ECONNREFUSED db:5433</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "compose_write", file: "/opt/shop/compose.yaml", content: …)</div>
+              <div class="ln out">⎿  validated · backup compose.yaml.bak-20261203-1012 · saved</div>
+              <div class="ln tool">● <b>subnet-whisperer - run_action</b> (MCP)(host: "docker-02", action: "compose_apply", file: "/opt/shop/compose.yaml")</div>
+              <div class="ln out">⎿  <span class="ok">shop-api  running (healthy)</span></div>
+              <div class="ln claude">● Fixed. shop-api pointed to db:5433 but the database listens on 5432. I corrected DB_PORT in compose.yaml (backup kept next to it) and recreated the service; it has been healthy for 2 minutes.</div>
+            </div>
+            <div class="spin" aria-hidden="true">✻ Working…</div>
+          </div>
+        </div>
+      </div>
       <div class="grid grid-3">
         <article class="card purple">
           <div class="icon purple"><svg aria-hidden="true"><use href="#i-server"/></svg></div>
@@ -645,5 +743,71 @@ footer a { color: var(--muted); }
     <a href="https://github.com/mbelsis/SubnetWhisperer" rel="noopener">github.com/mbelsis/SubnetWhisperer</a>
   </div>
 </footer>
+<script>
+(function () {
+  var term = document.querySelector('#demo .term');
+  if (!term) return;
+  var scenes = term.querySelectorAll('.scene');
+  var tabs = document.querySelectorAll('#demo .demo-tabs button');
+  var spin = term.querySelector('.spin');
+  var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var run = 0, current = 0, visible = true;
+  term.classList.add('animate');
+
+  function wait(ms, id) {
+    return new Promise(function (resolve, reject) {
+      setTimeout(function () { id === run ? resolve() : reject(); }, reduce ? Math.min(ms, 50) : ms);
+    });
+  }
+  function select(i) {
+    tabs.forEach(function (t, k) { t.setAttribute('aria-pressed', k === i ? 'true' : 'false'); });
+    scenes.forEach(function (s, k) { s.classList.toggle('active', k === i); });
+  }
+  async function play(i, id) {
+    current = i; select(i);
+    var lines = scenes[i].querySelectorAll('.ln');
+    lines.forEach(function (l) { l.classList.remove('shown'); });
+    var user = lines[0];
+    var text = user.getAttribute('data-text') || user.textContent;
+    user.setAttribute('data-text', text);
+    user.textContent = '';
+    user.classList.add('shown');
+    var caret = document.createElement('span'); caret.className = 'caret'; caret.textContent = ' ';
+    user.appendChild(caret);
+    await wait(500, id);
+    for (var c = 0; c < text.length; c++) {
+      caret.insertAdjacentText('beforebegin', text[c]);
+      await wait(28 + Math.random() * 40, id);
+    }
+    caret.remove();
+    await wait(450, id);
+    for (var n = 1; n < lines.length; n++) {
+      var isTool = lines[n].classList.contains('tool');
+      var isFinal = lines[n].classList.contains('claude');
+      if (isTool || isFinal) { spin.classList.add('on'); await wait(isFinal ? 1300 : 900, id); spin.classList.remove('on'); }
+      lines[n].classList.add('shown');
+      await wait(isTool ? 250 : 500, id);
+    }
+    await wait(6500, id);
+  }
+  async function loop(start) {
+    var id = ++run, i = start;
+    try {
+      while (true) {
+        while (!visible) await wait(400, id);
+        await play(i, id);
+        i = (i + 1) % scenes.length;
+      }
+    } catch (e) { /* replaced by a newer run */ }
+  }
+  tabs.forEach(function (t) {
+    t.addEventListener('click', function () { spin.classList.remove('on'); loop(+t.getAttribute('data-show')); });
+  });
+  if ('IntersectionObserver' in window) {
+    new IntersectionObserver(function (entries) { visible = entries[0].isIntersecting; }).observe(term);
+  }
+  loop(0);
+})();
+</script>
 </body>
 </html>
