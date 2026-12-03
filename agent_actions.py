@@ -1037,7 +1037,7 @@ _SEC_MAC = _script(
     'if [ "$m" = Enforcing ]; then echo "OK SELinux enforcing"; elif [ "$m" = Permissive ]; then echo "WARN SELinux permissive (logs only)"; else echo "WARN SELinux $m"; fi;',
     'sestatus 2>/dev/null | head -n 12;',
     'elif [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ]; then echo "OK AppArmor enabled";',
-    "aa-status 2>/dev/null | grep -E 'profiles are (loaded|in enforce mode|in complain mode)|processes (are unconfined|have profiles)';",
+    "aa-status 2>/dev/null | grep -E 'profiles are (loaded|in enforce mode|in complain mode)|processes (are unconfined|have profiles)' || true;",
     'else echo "WARN no mandatory access control (neither SELinux nor AppArmor is active)"; fi',
 )
 
