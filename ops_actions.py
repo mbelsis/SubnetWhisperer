@@ -562,6 +562,10 @@ H=<<target>>; P=<<port>>; R=<<protocol>>; X=<<replace_existing>>;
 ''' + _BACKUP + _SVC + r'''
 if command -v rsyslogd >/dev/null 2>&1; then
 f=/etc/rsyslog.d/90-subnet-whisperer-forward.conf; ch="";
+# SELinux lets rsyslog connect only to the ports labelled for syslog: any other port is blocked without a word
+if [ "$(getenforce 2>/dev/null)" = Enforcing ]; then
+ok=$( (semanage port -l 2>/dev/null | awk -v r="$R" '$1 ~ /^syslog/ && $2 == r {for (i = 3; i <= NF; i++) {gsub(/,/, "", $i); print $i}}'; [ "$R" = udp ] && echo 514; echo 601; echo 6514; echo 10514; echo 20514) | sort -un | tr '\n' ' ');
+case " $ok" in *" $P "*) ;; *) echo "FAIL SELinux on this server lets rsyslog send only to these $R ports: ${ok% }. Port $P would be blocked silently. Use one of them, or let an administrator allow it first: semanage port -a -t syslogd_port_t -p $R $P. Nothing was changed"; exit 1;; esac; fi;
 if [ "$X" = yes ]; then for g in /etc/rsyslog.conf /etc/rsyslog.d/*.conf; do
 [ -f "$g" ] && [ "$g" != "$f" ] || continue;
 if grep -qE '^[^#]*type="?omfwd' "$g"; then echo "FAIL $g forwards with an action(type=\"omfwd\") block; remove it by hand, or run with replace_existing=no"; exit 1; fi;

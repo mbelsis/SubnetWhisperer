@@ -1303,7 +1303,7 @@ check('a critical action keeps its risk when saved through the UI',
 USED = MORE + ['hosts_entry_set', 'hosts_entry_remove', 'dns_config', 'net_check', 'sysctl_show', 'ir_ssh_keys']
 detail = web.get(f'/agents/{agent2}').text
 cells = re.findall(r'name="grant" value="(\d+:\d+)"\s+(checked)?\s*aria-label="([a-z_0-9]+) on ([^"]+)"', detail)
-keep = [v for v, on, a, g in cells if on or (a in USED and g in ('lab', 'ir', 'rhel'))]
+keep = [v for v, on, a, g in cells if on or (a in USED and g in ('lab', 'ir', 'rhel', 'vms'))]
 web.post(f'/agents/{agent2}/grants', data={'csrf_token': csrf(f'/agents/{agent2}'), 'grant': keep})
 
 
@@ -1673,11 +1673,18 @@ if USE_VMS:
     bulk('timezone_set', {'timezone': 'UTC'}, list(VMS))
 
     # Central logging: rsyslog forwarding to the lab collector through NAT
-    sl, by = bulk('syslog_set_target', {'target': '10.0.2.2', 'port': 15514, 'protocol': 'tcp'}, list(VMS))
+    for h in VMS:  # a run that was interrupted may have left the forwarding file
+        vm_sh(h, 'rm -f /etc/rsyslog.d/90-subnet-whisperer-forward.conf; systemctl restart rsyslog')
+    se = one('rockyvm', 'syslog_set_target', {'target': '10.0.2.2', 'port': 15514, 'protocol': 'tcp'})
+    check('rockyvm: syslog_set_target refuses a port SELinux would block, and changes nothing', se.get('status') == 'failed'
+          and 'SELinux on this server lets rsyslog send only to these tcp ports' in se.get('stdout', '')
+          and not vm_sh('rockyvm', 'grep -rl 10.0.2.2 /etc/rsyslog.d/').strip(), json.dumps(se)[:900])
+    resume_writes()
+    sl, by = bulk('syslog_set_target', {'target': '10.0.2.2', 'port': 20514, 'protocol': 'tcp'}, list(VMS))
     show('syslog_set_target rockyvm', by['rockyvm']['stdout'])
     fw = {h: vm_sh(h, 'grep -rl 10.0.2.2 /etc/rsyslog.d/; systemctl is-active rsyslog') for h in VMS}
     check('syslog_set_target on systemd hosts: forwarding file, rsyslog active, unreachable collector reported',
-          all(by[h]['status'] == 'succeeded' and 'forwarding configured to 10.0.2.2:15514' in by[h]['stdout']
+          all(by[h]['status'] == 'succeeded' and 'forwarding configured to 10.0.2.2:20514' in by[h]['stdout']
               and 'connected=no' in by[h]['stdout'] and '\nactive' in fw[h] for h in VMS), json.dumps(by)[:1200] + json.dumps(fw))
 
     # Kernel settings on a real kernel, banner, hosts entry, CA trust
@@ -1778,12 +1785,91 @@ if USE_VMS:
     it, by = bulk('ir_triage', hosts=list(VMS))
     check('ir_triage on the VMs', all(by[h]['status'] == 'succeeded' for h in VMS), json.dumps(by)[:600])
 
+    # --- more_actions.py on the VMs: journal, timers, auditd, reload through systemd, containment under SELinux
+    VMH = list(VMS)
+    bad, noise = {}, {}
+    for name in NOARG:
+        r, by = bulk(name, hosts=VMH)
+        for h, x in by.items():
+            if x['status'] != 'succeeded':
+                bad[f'{name}@{h}'] = (x['status'], x.get('error'), (x.get('stderr') or '')[-300:])
+            if re.search(r'syntax error|not found|unexpected|invalid option|unrecognized', x.get('stderr') or ''):
+                noise[f'{name}@{h}'] = x['stderr'][-200:]
+        if name in ('ir_rootkit_checks', 'timer_status', 'security_boot_integrity', 'recent_changes'):
+            for h in VMH:
+                show(f'{name} {h}', by.get(h, {}).get('stdout'))
+        outs[name] = by
+    check('VMs: 14 read actions of more_actions.py succeed, without shell or tool errors', not bad and not noise,
+          json.dumps([bad, noise])[:3000])
+    check('VMs: ir_rootkit_checks on a real kernel reports no hidden process, port or rootkit trace',
+          all(not re.search(r'^FAIL', outs['ir_rootkit_checks'][h]['stdout'], re.M)
+              and 'kernel task count' in outs['ir_rootkit_checks'][h]['stdout'] for h in VMH),
+          json.dumps({h: outs['ir_rootkit_checks'][h]['stdout'] for h in VMH})[:2500])
+    check('VMs: timer_status lists the systemd timers', all('logrotate.timer' in outs['timer_status'][h]['stdout'] for h in VMH),
+          json.dumps({h: outs['timer_status'][h]['stdout'][:800] for h in VMH}))
+    check('VMs: recent_changes reads the journal and the package log', all(outs['recent_changes'][h]['stdout'].count('==') >= 3
+          for h in VMH), json.dumps({h: outs['recent_changes'][h]['stdout'][:800] for h in VMH}))
+    for h in VMH:
+        jn = one(h, 'journal_search', {'text': 'Accepted password', 'hours': 2})
+        show(f'journal_search {h}', jn.get('stdout'))
+        check(f'{h}: journal_search finds the SSH logins and not its own command', jn.get('status') == 'succeeded'
+              and 'Accepted password for ops' in jn.get('stdout', '') and 'COMMAND=' not in jn.get('stdout', ''), json.dumps(jn)[:900])
+        tv = one(h, 'ir_timeline', {'from_hours_ago': 1, 'to_hours_ago': 0})
+        check(f'{h}: ir_timeline has the logins from the journal', tv.get('status') == 'succeeded'
+              and re.search(r' log .*Accepted password for ops', tv.get('stdout', '')), (tv.get('stdout') or json.dumps(tv))[:1200])
+        uv = one(h, 'ir_user_activity', {'user': 'ops', 'days': 1})
+        check(f'{h}: ir_user_activity shows the account, its sudo rights and logins', uv.get('status') == 'succeeded'
+              and '(ALL) ALL' in uv.get('stdout', '') and '== logins' in uv.get('stdout', ''), (uv.get('stdout') or json.dumps(uv))[:1500])
+        jv = one(h, 'journal_vacuum', {'keep': '2G'})
+        check(f'{h}: journal_vacuum', jv.get('status') == 'succeeded' and 'before: ' in jv.get('stdout', '')
+              and 'after: ' in jv.get('stdout', ''), json.dumps(jv)[:900])
+    for h, svc in (('ubu', 'nginx'), ('rockyvm', 'httpd')):
+        rv = sc(call('run_action_on_hosts', {'action': 'service_reload', 'hosts': [h], 'parameters': {'service': svc},
+                                             'verify_action': 'service_diagnose', 'verify_parameters': {'service': svc}}))
+        x = (rv.get('results') or [{}])[0]
+        check(f'{h}: service_reload {svc} through systemd, verified with service_diagnose', x.get('status') == 'succeeded'
+              and f'OK {svc} reloaded, now active' in x.get('stdout', '') and x.get('verify', {}).get('status') == 'succeeded',
+              json.dumps(rv)[:1500])
+    for what in ('logins', 'commands_as_root'):
+        av = one('rockyvm', 'ir_audit_search', {'what': what, 'since': 'today', 'user': 'ops'})
+        show(f'ir_audit_search rockyvm {what}', av.get('stdout'))
+        check(f'rockyvm: ir_audit_search {what} of ops from the auditd log', av.get('status') == 'succeeded'
+              and re.search(r'INFO \d+ audit records', av.get('stdout', '')) and '== last 25 records' in av.get('stdout', ''),
+              json.dumps(av)[:1200])
+    nu = one('rockyvm', 'ir_audit_search', {'what': 'logins', 'since': 'today', 'user': 'nosuchuser'})
+    check('rockyvm: ir_audit_search for an unknown account fails with an explanation', nu.get('status') == 'failed'
+          and 'no user nosuchuser' in nu.get('stdout', ''), json.dumps(nu)[:600])
+    # containment under SELinux enforcing
+    vm_sh('rockyvm', 'cp /usr/bin/sleep /var/tmp/labproc; nohup /var/tmp/labproc 900 >/dev/null 2>&1 & sleep 1; '
+                     "printf '#!/bin/sh\\necho dropper\\n' > /tmp/dropper; chmod 750 /tmp/dropper")
+    lp = vm_sh('rockyvm', 'p=$(pgrep -x labproc | head -n 1); echo $p $(sha256sum /proc/$p/exe | cut -d" " -f1); '
+                          'sha256sum /tmp/dropper | cut -d" " -f1').split()
+    check('rockyvm: lab process and file prepared', len(lp) == 3, str(lp))
+    if len(lp) == 3:
+        fz = one('rockyvm', 'ir_process_control', {'pid': int(lp[0]), 'sha256': lp[1], 'do': 'freeze'})
+        st_ = vm_sh('rockyvm', f'grep State /proc/{lp[0]}/status')
+        kl = one('rockyvm', 'ir_process_control', {'pid': int(lp[0]), 'sha256': lp[1], 'do': 'kill'})
+        gone = vm_sh('rockyvm', f'pgrep -x labproc | wc -l; ls /var/tmp/sw-killed-{lp[0]}-*').strip()
+        check('rockyvm: freeze, then kill with the evidence kept', fz.get('status') == 'succeeded' and 'T (stopped)' in st_
+              and kl.get('status') == 'succeeded' and gone.startswith('0') and '.txt' in gone and '.bin' in gone,
+              json.dumps([fz.get('stdout'), st_, kl.get('stdout'), gone])[:1500])
+        q = one('rockyvm', 'ir_quarantine_file', {'file': '/tmp/dropper', 'sha256': lp[2]})
+        rs = one('rockyvm', 'ir_restore_file', {'sha256': lp[2]})
+        back = vm_sh('rockyvm', 'stat -c %a /tmp/dropper; sha256sum /tmp/dropper')
+        check('rockyvm: quarantine and restore a file', q.get('status') == 'succeeded' and rs.get('status') == 'succeeded'
+              and back.startswith('750') and lp[2] in back, json.dumps([q.get('stdout'), rs.get('stdout'), back])[:1500])
+    vm_sh('rockyvm', 'pkill -x labproc; rm -rf /var/tmp/labproc /tmp/dropper /var/tmp/sw-killed-* /var/lib/subnet-whisperer')
+    resume_writes()
+    # --- end of more_actions.py on the VMs ---
+
     # SELinux: none of the changes above caused a denial
-    avc = vm_sh('rockyvm', f'ausearch -m AVC,USER_AVC -ts {avc_since} 2>&1 | grep -v "^----" | tail -n 20')
+    avc = vm_sh('rockyvm', f'ausearch --input-logs -m AVC,USER_AVC -ts {avc_since} 2>&1 | grep -v "^----" | tail -n 20')
     print('AVC since', avc_since, avc)
     check('rockyvm: no SELinux denials caused by the actions', '<no matches>' in avc or not avc.strip(), avc)
 
     # put the VMs back to their starting state, so the run can be repeated
+    for h in VMS:
+        vm_sh(h, 'rm -f /etc/rsyslog.d/90-subnet-whisperer-forward.conf; systemctl restart rsyslog')
     vm_sh('ubu', "echo 'deb [trusted=yes] http://old-mirror.invalid/repo ./' > /etc/apt/sources.list.d/old.list; "
                  "rm -f /etc/logrotate.d/billing /opt/billing/logs/app.log.* /opt/billing/logs/*.log-*")
     vm_sh('rockyvm', "sed -i 's#^baseurl=.*#baseurl=http://old-mirror.invalid/repo/lab#' /etc/yum.repos.d/lab-app.repo; "

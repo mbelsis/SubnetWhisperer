@@ -280,7 +280,11 @@ _IR_AUDIT_TAMPERING = _script(
     'else echo "WARN auditd not installed"; fi;',
     'systemctl show auditd -p ActiveState -p ActiveEnterTimestamp -p InactiveEnterTimestamp 2>/dev/null;',
     'echo "== audit configuration changes and daemon stops (last 7 days, ausearch)";',
-    "if command -v ausearch >/dev/null 2>&1; then ausearch -i -m CONFIG_CHANGE,DAEMON_END,DAEMON_ABORT -ts week-ago 2>/dev/null | grep -E '^type=' | tail -n 30 | cut -c1-250 |",
+    # --input-logs: without a terminal ausearch reads its standard input and finds nothing.
+    # Changes with no login behind them (auid unset) are the rules loaded at boot or by a service: counted, not listed.
+    "if command -v ausearch >/dev/null 2>&1; then e=$(ausearch --input-logs -i -m CONFIG_CHANGE,DAEMON_END,DAEMON_ABORT -ts week-ago 2>/dev/null | grep -E '^type=(CONFIG_CHANGE|DAEMON_END|DAEMON_ABORT)');",
+    "b=$(printf '%s\\n' \"$e\" | grep -c '^type=CONFIG_CHANGE.* auid=unset '); [ \"$b\" -gt 0 ] && echo \"INFO $b changes by the system itself (rules loaded at boot or by a service)\";",
+    "printf '%s\\n' \"$e\" | grep -v '^type=CONFIG_CHANGE.* auid=unset ' | grep . | tail -n 30 | cut -c1-250 |",
     "while IFS= read -r l; do echo \"WARN $l\"; printf 'REC\\taudit\\tevent=%s\\tflag=audit_config_change\\n' \"$(printf '%s' \"$l\" | cut -c1-200)\"; done; else echo \"INFO ausearch not available\"; fi;",
     'echo "== commands stopping or changing auditing in the logs (last $d days)";',
     _ALL_LOGS,

@@ -683,9 +683,11 @@ case $W in logins) set -- -m USER_LOGIN,USER_AUTH,USER_START;; failed_logins) se
 account_changes) set -- -m ADD_USER,DEL_USER,ADD_GROUP,DEL_GROUP,USER_CHAUTHTOK,USER_MGMT,GRP_MGMT,ROLE_ASSIGN;; commands_as_root) set -- -m USER_CMD;;
 audit_changes) set -- -m CONFIG_CHANGE,DAEMON_START,DAEMON_END,DAEMON_ABORT;; access_denied) set -- -m AVC,APPARMOR_DENIED,ANOM_ABEND,SECCOMP;; programs_run) set -- -m EXECVE;; esac;
 if [ -n "$U" ]; then u=$(id -u -- "$U" 2>/dev/null) || { echo "FAIL no user $U on this server"; exit 1; }; set -- "$@" -ua "$u"; fi;
-o=$(LC_ALL=C timeout 100 ausearch -i -ts "$S" "$@" 2>&1 | grep -vE '^----|^$');
-case $o in *'<no matches>'*|'') echo "OK no $W events${U:+ of $U} since $S in the audit log"; exit 0;; esac;
-n=$(printf '%s\n' "$o" | grep -c '^type='); echo "INFO $n audit records for $W${U:+ of $U} since $S";
+# --input-logs: without a terminal ausearch would read its standard input and find nothing
+# sudo's records hold the commands of this tool too (they start with the timeout wrapper): left out
+o=$(LC_ALL=C timeout 100 ausearch --input-logs -i -ts "$S" "$@" 2>/dev/null | grep '^type=' | grep -vF 'cmd=sh -c t=$(command -v timeout)');
+n=$(printf '%s\n' "$o" | grep -c '^type=');
+[ "$n" -gt 0 ] || { echo "OK no $W events${U:+ of $U} since $S in the audit log"; exit 0; }; echo "INFO $n audit records for $W${U:+ of $U} since $S";
 echo "== most frequent (count, type, account, program, address, result)";
 printf '%s\n' "$o" | awk '/^type=/ {t = $1; sub(/^type=/, "", t); a = ""; x = ""; h = ""; r = "";
 for (i = 2; i <= NF; i++) {if ($i ~ /^acct=/) a = $i; else if ($i ~ /^exe=/) x = $i; else if ($i ~ /^addr=/) h = $i; else if ($i ~ /^res=/) r = $i; else if ($i ~ /^(cmd|comm)=/ && x == "") x = $i} print t, a, x, h, r}' | sort | uniq -c | sort -rn | head -n 20 | cut -c1-220 | sed 's/^/  /';
