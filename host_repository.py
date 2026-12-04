@@ -22,7 +22,7 @@ from sqlalchemy import and_, delete, insert, or_, select, update
 from app import db
 from models import (CredentialSet, Host, HostGroup, Network, ScanResult, ScanSession, credential_set_tags,
                     host_credential_sets, host_group_members)
-from subnet_utils import disallowed_targets
+from subnet_utils import disallowed_targets, normalize_address
 
 NAME_RE = re.compile(r'[a-z0-9][a-z0-9_.-]{0,63}')
 NAME_HELP = 'lowercase letters, digits, ".", "-" and "_" (max 64), starting with a letter or digit'
@@ -211,6 +211,21 @@ def os_tag_name(os_id, version):
     return slug(f'{os_id}-{version}' if version else os_id, fallback=os_id)
 
 
+def _os_tag(name, description=None):
+    """The os tag for a name that came from a host's own os-release, or None.
+
+    The host chooses that text, so it must never put the host on a tag a person made (custom)
+    or a network tag: grants, credential set limits and protection hang on those. When the
+    name is taken by such a tag, the os tag is called os-<name> instead."""
+    for candidate in (name, ('os-' + name)[:64]):
+        existing = HostGroup.query.filter_by(name=candidate).first()
+        if existing is None:
+            return get_or_create_tag(candidate, kind='os', description=description)[0]
+        if existing.kind == 'os':
+            return existing
+    return None
+
+
 def set_os(host, os_info):
     """Store OS details from os-release and set the host's single os tag."""
     os_info = os_info or {}
@@ -222,7 +237,7 @@ def set_os(host, os_info):
     current = _memberships([host.id]).get(host.id, {})
     tag = None
     if name:
-        tag, _ = get_or_create_tag(name, kind='os', description=host.os_name)
+        tag = _os_tag(name, host.os_name)
     for tag_id, source in current.items():
         if source == 'os' and (tag is None or tag_id != tag.id):
             db.session.execute(delete(host_group_members).where(and_(
@@ -342,7 +357,7 @@ def parse_hosts_csv(text, default_credential_id=None):
             continue
         address = row.get('address') or row.get('ip') or ''
         try:
-            address = str(ipaddress.ip_address(address))
+            address = str(normalize_address(address))
         except ValueError:
             errors.append(f'Line {number}: "{address}" is not a single IP address.')
             continue
@@ -739,6 +754,10 @@ def resolve_target_host_id(host_id=None, address=None, port=None):
     """The repository host being contacted: host_id, or the host a typed address belongs to
     (same address and port first, then any host with that address). None: not a repository host."""
     if host_id is None and address:
+        try:
+            address = str(normalize_address(address))  # ::ffff:10.0.0.5 is the host 10.0.0.5
+        except ValueError:
+            pass
         host = (Host.query.filter_by(address=address, port=port or 22).first()
                 or Host.query.filter_by(address=address).order_by(Host.id).first())
         host_id = host.id if host else None

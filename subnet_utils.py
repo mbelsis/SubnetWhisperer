@@ -31,6 +31,17 @@ def _add_error(errors, message):
         errors.append(message)
 
 
+def normalize_address(addr):
+    """An address object with IPv4-mapped IPv6 (::ffff:a.b.c.d) turned into the IPv4 address it
+    reaches, so the same machine is never known under two spellings (protected hosts, deny
+    rules and allowed networks are matched on the address)."""
+    if isinstance(addr, str):
+        addr = ipaddress.ip_address(addr)
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
 def _network_hosts(network):
     """Usable hosts of a network; /31, /32, /127 and /128 return every address."""
     if network.num_addresses <= 2:
@@ -139,6 +150,7 @@ def parse_subnet_input(input_text, max_ips=None, errors=None):
     if len(addresses) > limit:
         raise _too_many(len(addresses), limit)
 
+    addresses = {normalize_address(ip) for ip in addresses}
     return [str(ip) for ip in sorted(addresses, key=lambda ip: (ip.version, int(ip)))]
 
 
@@ -207,7 +219,7 @@ def parse_network_list(text, errors=None):
 
 def ip_in_networks(ip, networks):
     """True if ip (str or address) is inside any of networks (empty list = False)."""
-    addr = ipaddress.ip_address(ip) if isinstance(ip, str) else ip
+    addr = normalize_address(ip)
     return any(addr.version == n.version and addr in n for n in networks)
 
 
@@ -244,7 +256,7 @@ def disallowed_targets(ip_addresses, block_special=False):
     allowed = allowed_scan_networks()
     rejected = []
     for ip in ip_addresses:
-        addr = ipaddress.ip_address(ip)
+        addr = normalize_address(ip)
         if allowed and not ip_in_networks(addr, allowed):
             rejected.append(str(ip))
         elif block_special and _is_special_address(addr):

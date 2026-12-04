@@ -61,12 +61,13 @@ schedules, command templates, users and settings. Keep backups regularly and kee
     {% else %}
     <p class="small">This database already holds a configuration, so restoring is done on the server, with the app and
         MCP server stopped:</p>
-    <pre class="small bg-body-tertiary p-2 rounded">python backup.py restore FILE --replace</pre>
-    <p class="small text-muted mb-0">On a new install the restore can be done on this page instead.</p>
+    <pre class="small"><code>python backup.py restore FILE --replace</code></pre>
+    <p class="small text-muted mb-0">On a new install the restore can be done on this page instead.
+        Step by step: <code>docs/backup-and-restore.md</code>.</p>
     {% endif %}
     <hr>
     <p class="small text-muted mb-1">Regular backups from the server (cron, systemd timer):</p>
-    <pre class="small bg-body-tertiary p-2 rounded mb-0">BACKUP_PASSPHRASE_FILE=… python backup.py export --out /backups</pre>
+    <pre class="small mb-0"><code>BACKUP_PASSPHRASE_FILE=… python backup.py export --out /backups --keep 14</code></pre>
 </div></div>
 </div>
 </div>

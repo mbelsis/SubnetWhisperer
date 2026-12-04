@@ -44,6 +44,13 @@ def _local_path_ok(path):
     return normalized != '..' and not normalized.startswith('../')
 
 
+def _as_list(value):
+    """A setting that should be a list, as a list (a bare string is one item, not its letters)."""
+    if value is None or value == '':
+        return []
+    return value if isinstance(value, list) else [value]
+
+
 def _bind_source(volume):
     """Host source of a service volume, or None for named volumes and anonymous volumes."""
     if isinstance(volume, str):
@@ -83,18 +90,26 @@ def risky_features(text):
         if not isinstance(svc, dict):
             continue
         where = f"service {name}"
-        if svc.get('privileged') in (True, 'true', 'True'):
+        # Compose expands ${VAR:-default} before it reads a setting, so a value with a
+        # variable can become anything: only an explicit false counts as "not privileged",
+        # and a host mode with a variable counts as "host".
+        if svc.get('privileged') not in (None, False, 'false', 'False'):
             found.add(f"{where}: privileged")
-        for cap in svc.get('cap_add') or []:
+        for cap in _as_list(svc.get('cap_add')):
             found.add(f"{where}: cap_add {cap}")
         for mode in _HOST_MODES:
             value = str(svc.get(mode, ''))
-            if value == 'host' or value.startswith(('container:', 'service:')) and mode != 'network_mode':
+            if value == 'host' or '$' in value or (
+                    value.startswith(('container:', 'service:')) and mode != 'network_mode'):
                 found.add(f"{where}: {mode} {value}")
-        for device in svc.get('devices') or []:
+        for device in _as_list(svc.get('devices')):
             found.add(f"{where}: device {device}")
-        for opt in svc.get('security_opt') or []:
+        for rule in _as_list(svc.get('device_cgroup_rules')):
+            found.add(f"{where}: device_cgroup_rules {rule}")
+        for opt in _as_list(svc.get('security_opt')):
             found.add(f"{where}: security_opt {opt}")
+        if svc.get('runtime'):
+            found.add(f"{where}: runtime {svc['runtime']}")
         if svc.get('cgroup_parent'):
             found.add(f"{where}: cgroup_parent")
         if svc.get('extends'):
@@ -131,6 +146,17 @@ def risky_features(text):
             device = volume['driver_opts'].get('device')
             if device is not None:
                 found.add(f"volume {name}: driver_opts device {device}")
+        if isinstance(volume, dict) and volume.get('external'):
+            # a volume made outside this project: another project's data
+            found.add(f"volume {name}: external {volume.get('name') or name}")
+    for name, network in (data.get('networks') or {}).items():
+        if not isinstance(network, dict):
+            continue
+        real = str(network.get('name') or name)
+        # the host's own network stack under another name
+        if network.get('driver') == 'host' or '$' in str(network.get('driver') or '') or (
+                network.get('external') and (real == 'host' or '$' in real)):
+            found.add(f"network {name}: host network")
     return found
 
 

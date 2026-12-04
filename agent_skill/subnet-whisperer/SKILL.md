@@ -299,6 +299,35 @@ they are connected."
 6. If it got worse, restore: `compose_write` with the content from step 2, then
    `compose_apply`.
 
+### Troubleshoot a Docker Swarm
+1. Pick a **manager** (on a worker, `swarm_status` names the managers). `swarm_status`: nodes,
+   quorum and the KPIs in one call. Quorum lost: say so first, nothing else can change.
+2. `swarm_services`: which services are down or under-replicated, and the first reason.
+3. For each one: `swarm_service_tasks service=NAME`, then follow its hint:
+   "no suitable node" / insufficient resources → `swarm_capacity`; exit codes or crashes →
+   `swarm_service_logs`; image pull → registry name, tag or login; exit 137 → memory limit.
+4. A node down or unreachable: `swarm_network` from the manager, then `server_health` and
+   `service_diagnose service=docker` on that node.
+5. Report: what is broken, the cause, and what an administrator should change (you have no
+   write actions for Swarm).
+
+### Troubleshoot a Java application
+1. `java_processes`: find the JVM (pid or container), its heap setting against the memory
+   limit, crash logs and recent restarts.
+2. Slow or high CPU: `java_health` (time in GC, heap) and `java_threads` (busiest threads,
+   lock waits). A garbage collector at the top of the busiest threads means memory pressure.
+3. Hangs: `java_threads`: deadlocks and the lock everyone waits for, with the holder.
+4. Memory growing or OutOfMemoryError: `java_health`, then `java_heap_histogram` (it pauses
+   the JVM: ask first on busy production systems) to name the class that grows.
+
+### Troubleshoot a Python application
+1. `python_processes`: app server, workers, Python version, memory against the limit.
+2. `python_errors` with where it logs (`container:NAME`, `unit:NAME`, `pid:PID` or the log
+   file): tracebacks by the app's line of code, worker timeouts, memory kills. Follow the
+   hints: a dependency refused or timed out → `net_check` to it from the same server.
+3. Hung or slow requests and worker timeouts: `python_stack` shows where each thread is.
+4. Import errors or after a deployment: `python_env_check`.
+
 ## When something is missing
 
 If no granted action does what the task needs, say so and describe the action an

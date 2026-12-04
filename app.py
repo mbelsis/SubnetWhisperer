@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import time
 import logging
 import secrets
@@ -38,6 +39,14 @@ def _env_positive_int(name, default):
     except ValueError:
         return default
     return value if value > 0 else default
+
+
+def _env_int_or_zero(name, default):
+    """A whole number from the environment where 0 is a valid choice (turns the setting off)."""
+    try:
+        return int(os.environ.get(name) or default)
+    except ValueError:
+        return default
 
 
 LOG_FORMAT = '%(asctime)s %(levelname)s %(name)s: %(message)s'
@@ -191,6 +200,16 @@ app.config["SESSION_COOKIE_SECURE"] = _env_flag("SESSION_COOKIE_SECURE")
 app.config["REMEMBER_COOKIE_SAMESITE"] = "Lax"
 app.config["REMEMBER_COOKIE_SECURE"] = _env_flag("SESSION_COOKIE_SECURE")
 
+# Sessions end after this long without a request (each request renews it). 0: until the
+# browser is closed, as before.
+SESSION_IDLE_MINUTES = max(_env_int_or_zero("SESSION_IDLE_MINUTES", 720), 0)
+if SESSION_IDLE_MINUTES:
+    from datetime import timedelta as _timedelta
+    app.config["PERMANENT_SESSION_LIFETIME"] = _timedelta(minutes=SESSION_IDLE_MINUTES)
+
+# Largest request body accepted (CSV imports, backup restores); larger ones get a 413
+app.config["MAX_CONTENT_LENGTH"] = _env_positive_int("MAX_UPLOAD_MB", 256) * 1024 * 1024
+
 # CSRF tokens stay valid for the lifetime of the session
 app.config["WTF_CSRF_TIME_LIMIT"] = None
 
@@ -238,11 +257,15 @@ def _create_initial_admin():
                 os.remove(password_file)
             _write_private_file(password_file, password + '\n')
         except OSError as e:
+            # The only place left to hand it over: the console (never the log file, which stays)
             logger.error(f"Could not write {password_file}: {e}")
-        logger.warning(
-            "Created initial admin account 'admin' with generated password: %s "
-            "(also saved to instance/initial_admin_password). "
-            "You will be asked to change it at first login.", password)
+            print(f"Initial admin account 'admin' created with generated password: {password}\n"
+                  "You will be asked to change it at first login.", file=sys.stderr, flush=True)
+        else:
+            logger.warning(
+                "Created initial admin account 'admin' with a generated password, saved to "
+                "instance/initial_admin_password (readable by the app's user only). "
+                "You will be asked to change it at first login.")
     else:
         logger.info("Created initial admin account 'admin' from ADMIN_PASSWORD; "
                     "a password change is required at first login.")
@@ -323,6 +346,36 @@ def enforce_password_change():
             return jsonify({"error": "Password change required"}), 403
         flash('Please change your password before continuing.', 'warning')
         return redirect(url_for('change_password'))
+
+
+# Scripts and styles come from this app and the pinned CDN files in base.html (each with an
+# integrity hash). 'unsafe-inline' is needed by the inline scripts and styles of the templates;
+# data from scanned hosts is always escaped before it reaches a page.
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://code.jquery.com https://cdn.datatables.net",
+    "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.datatables.net "
+    "https://fonts.googleapis.com",
+    "font-src 'self' data: https://cdnjs.cloudflare.com https://fonts.gstatic.com",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
+
+
+@app.after_request
+def add_security_headers(response):
+    """Headers that stop other sites from framing the admin pages or loading scripts into them."""
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
+    response.headers.setdefault('Content-Security-Policy', CONTENT_SECURITY_POLICY)
+    if request.is_secure:
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000')
+    return response
 
 
 def _is_safe_redirect(target):
@@ -450,6 +503,7 @@ def login():
         if user and user.check_password(password):
             login_throttle.reset_user(username)
             login_user(user)
+            session.permanent = bool(SESSION_IDLE_MINUTES)
             audit.record('auth.login', 'user', user.id, actor=user.username, actor_id=user.id)
             if user.must_change_password:
                 return redirect(url_for('change_password'))
@@ -523,6 +577,11 @@ def delete_user(user_id):
     # Keep the user's scans (visible to admins) but drop the reference
     ScanSession.query.filter_by(created_by_id=user.id).update(
         {ScanSession.created_by_id: None}, synchronize_session=False)
+    from models import SyncRun
+    SyncRun.query.filter_by(created_by_id=user.id).update(
+        {SyncRun.created_by_id: None}, synchronize_session=False)
+    SyncRun.query.filter_by(reviewed_by_id=user.id).update(
+        {SyncRun.reviewed_by_id: None}, synchronize_session=False)
     deleted_id = user.id
     db.session.delete(user)
     db.session.commit()
@@ -1134,7 +1193,7 @@ def export_results(scan_id, format):
         # Calculate summary statistics
         total = len(results)
         success_count = sum(1 for r in results if r.status_code == 'success')
-        failed_count = total - success_count
+        failed_count = sum(1 for r in results if r.status_code == 'failed')
         success_rate = (success_count / total * 100) if total > 0 else 0
 
         if format == 'csv':
@@ -1397,8 +1456,12 @@ def _apply_schedule_form(scheduled_scan, form, is_new):
         scheduled_scan.private_key_encrypted = None
         scheduled_scan.private_key_passphrase_encrypted = None
 
-    if form.sudo_password.data and not keep_sudo:
-        scheduled_scan.sudo_password_encrypted = encrypt_data(form.sudo_password.data)
+    if use_host_credentials:
+        scheduled_scan.sudo_password_encrypted = None  # each host's credential set has its own
+    elif not keep_sudo:
+        # Unticking "keep" with an empty field removes the stored password
+        scheduled_scan.sudo_password_encrypted = (
+            encrypt_data(form.sudo_password.data) if form.sudo_password.data else None)
 
     # Validate the subnet list now rather than failing at run time
     if not from_repository:

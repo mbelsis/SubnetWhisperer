@@ -322,7 +322,7 @@ def _check_value(d, value):
     if len(value) > _MAX_VALUE_CHARS or _CONTROL_RE.search(value):
         raise ArgumentError('is too long or contains control characters')
     if ptype == 'path':
-        if not value.startswith('/') or posixpath.normpath(value) != value:
+        if not value.startswith('/') or value.startswith('//') or posixpath.normpath(value) != value:
             raise ArgumentError("must be an absolute, normalised path (no '..', '//' or trailing '/')")
         check_path_rules(d, value)
         return value
@@ -565,8 +565,12 @@ def command_argvs(command, _depth=0):
         if argv and not argv[0].startswith('$'):
             program = posixpath.basename(argv[0])
             programs.append([program] + argv[1:])
-            if program in _SHELL_NAMES and '-c' in argv[1:-1] and _depth < 3:
-                programs.extend(command_argvs(argv[argv.index('-c', 1) + 1], _depth + 1))
+            if program in _SHELL_NAMES and _depth < 3:
+                # -c, also bundled with other options (bash -lc '...')
+                for i, arg in enumerate(argv[1:-1], start=1):
+                    if arg.startswith('-') and not arg.startswith('--') and 'c' in arg[1:]:
+                        programs.extend(command_argvs(argv[i + 1], _depth + 1))
+                        break
     return programs
 
 
@@ -579,8 +583,9 @@ def command_paths(command, _depth=0):
             paths.extend(command_paths(body, _depth + 1))
     for tok in tokens:
         for part in (tok, tok.split('=', 1)[1] if '=' in tok else ''):
-            if part.startswith('/') and not part.startswith('//'):
-                paths.append(posixpath.normpath(part))
+            if part.startswith('/'):
+                # POSIX keeps a leading '//' in normpath, but the kernel reads it as '/'
+                paths.append('/' + posixpath.normpath(part).lstrip('/'))
     return paths
 
 
@@ -607,6 +612,8 @@ def path_denied(path, patterns):
     Patterns may use * (e.g. /home/*/.ssh/).
     """
     path = posixpath.normpath(path)
+    if path.startswith('//'):
+        path = '/' + path.lstrip('/')
     for pattern in patterns:
         if pattern.endswith('/'):
             folder = pattern.rstrip('/') or '/'
@@ -1203,8 +1210,9 @@ SECURITY_ACTIONS = [
 from ir_actions import IR_ACTIONS  # noqa: E402 (incident investigation, separate module)
 from ops_actions import OPS_ACTIONS  # noqa: E402 (NGINX, agents, Defender, fleet configuration)
 from checks_actions import CHECK_ACTIONS  # noqa: E402 (troubleshooting, hardening, more investigation)
+from apps_actions import APP_ACTIONS  # noqa: E402 (Docker Swarm, Java, Python)
 
-STARTER_ACTIONS = STARTER_ACTIONS + SECURITY_ACTIONS + IR_ACTIONS + OPS_ACTIONS + CHECK_ACTIONS
+STARTER_ACTIONS = STARTER_ACTIONS + SECURITY_ACTIONS + IR_ACTIONS + OPS_ACTIONS + CHECK_ACTIONS + APP_ACTIONS
 
 PHASE1_STARTER_NAMES = ('disk_usage', 'memory_usage', 'uptime_load', 'os_release', 'listening_ports',
                         'service_status', 'failed_units', 'tail_log', 'recent_logins')

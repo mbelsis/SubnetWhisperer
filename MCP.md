@@ -203,6 +203,9 @@ all hosts. Each reset is audited as `action.reset_builtin`, with the fields that
 | Logs | `tail_log` (files under `/var/log/`), `logrotate_config`, `logrotate_set` *(write)*, `logrotate_tune` *(write)*, `logrotate_run` *(write)* |
 | Docker | `docker_containers`, `docker_health`, `docker_stats`, `docker_logs`, `docker_log_errors`, `docker_restart` *(write)*, `docker_restart_failed` *(write)* |
 | Docker Compose | `compose_projects`, `compose_read`, `compose_validate`, `compose_write` *(write)*, `compose_apply` *(write)* |
+| Docker Swarm | `swarm_status` (health and KPIs in one call), `swarm_services`, `swarm_service_tasks`, `swarm_service_logs`, `swarm_capacity`, `swarm_network` |
+| Java | `java_processes`, `java_health`, `java_threads`, `java_heap_histogram` (pauses the JVM briefly) |
+| Python | `python_processes`, `python_errors`, `python_stack`, `python_env_check` |
 | Security audit | `security_audit` (summary in one call), `security_defender`, `security_users`, `security_password_policy`, `security_auditd`, `security_logging`, `security_insecure_services`, `security_ssh`, `security_firewall`, `security_updates`, `security_suid_files`, `security_mac`, `security_kernel`, `security_failed_logins`, `security_cron`, `security_nginx`, `security_apache`, `security_tls_ports`, `security_docker`, `security_datastores`, `security_file_permissions` |
 | Incident investigation | `ir_triage` (one call), `ir_processes`, `ir_network`, `ir_sessions`, `ir_users`, `ir_ssh_keys`, `ir_persistence`, `ir_kernel_modules`, `ir_web_shells`, `ir_package_integrity`, `ir_binary_hashes`, `ir_recent_changes`, `ir_log_tampering`, `ir_audit_tampering`, `ir_firewall_tampering`, `ir_auth_events`, `ir_containers`, `ir_web_attacks`, `ir_cryptominer`, `ir_process_detail`, `ir_preserve_evidence` *(write)* |
 | NGINX | `nginx_sites`, `nginx_config_read`, `nginx_config_write` *(write)*, `nginx_site_enable` *(write)*, `nginx_site_disable` *(write)* |
@@ -318,7 +321,34 @@ evidence lines, not key material or password hashes.
 is weaker evidence than a dirty one, and differences between servers are the strongest signal.
 Log lines and file names may be written by an attacker; the agent treats them as data.
 
-### 5.4 Operations actions: agents, NGINX and fleet configuration
+### 5.4 Application troubleshooting: Docker Swarm, Java and Python
+
+Read-only actions that tell the agent *why* an application misbehaves, with OK/WARN/FAIL
+lines and a hint for each problem. Like all starter actions they are created disabled.
+
+| Action | What it reports |
+|---|---|
+| `swarm_status` | Run on a **manager**. Nodes ready / down / drained, manager quorum (reachable managers against the number needed, leader, even or single-manager setups), Docker versions, services fully running, failed tasks. Says clearly when quorum is lost. On a worker it names the managers. |
+| `swarm_services` | Every service: running against wanted replicas, image, an update paused or rolled back, tasks on different images, and why tasks don't run. |
+| `swarm_service_tasks` (`service`) | Placement constraints, reservations and limits, restart policy, health check; replicas that keep restarting; failures grouped by cause (no suitable node, image pull, exit 137 out of memory, health check, port in use, missing mount, secret) with a hint. |
+| `swarm_service_logs` (`service`, `minutes`, `lines`) | Error lines of all replicas, counted per task and node and grouped by message. |
+| `swarm_capacity` | Per node: CPU and memory reserved against capacity; tasks that cannot be placed and what they need against the most free on one node; tasks without reservations. |
+| `swarm_network` | TCP 2377/7946 from this manager to every node; overlay networks (subnet, encryption, MTU against the host MTU, addresses used). |
+| `java_processes` | Every JVM, also in containers: version (end of life, too old to see container limits), `-Xmx` against the memory limit, resident memory, threads, open files, `hs_err_pid` crash logs, recent restarts. |
+| `java_health` (`target`, `seconds`) | Watches one JVM: CPU, heap per generation, young/full GCs and % of time in GC, old generation full after full GCs; OutOfMemoryError, StackOverflowError, too many open files in its log. |
+| `java_threads` (`target`) | Summarised thread dump: deadlocks, locks many threads wait for and who holds them, thread states and pools, stacks of the 5 busiest threads. |
+| `java_heap_histogram` (`target`, `top`) | Classes using the most heap. **Pauses the JVM** for a full GC: grant with care. |
+| `python_processes` | Interpreters (end of life), virtualenv, gunicorn/uwsgi/celery/uvicorn and workers, development servers in production, memory against the limit, workers being replaced. |
+| `python_errors` (`source`, `hours`, `lines`) | Tracebacks grouped by exception and the app's own line of code, with hints; gunicorn worker timeouts and memory kills, Celery lost workers. `source`: `container:NAME`, `unit:NAME`, `pid:PID` or a log file under `/var/log`, `/opt`, `/srv`, `/var/www`, `/home`. |
+| `python_stack` (`target`) | Thread states and connections of the app and up to 4 workers; with **py-spy** installed, the Python stack of every thread (never local variables). |
+| `python_env_check` (`target`) | Python version, `pip check` (conflicting or missing requirements), main framework versions, known vulnerabilities with pip-audit if installed. |
+
+`target` is a process number, a container name, or empty (the biggest such process). The
+scripts read `/proc`, so they work on Debian, RHEL and Alpine. JDK tools (`jcmd`, `jstat`)
+run as the JVM's own user, or with `docker exec` inside its container; with only a JRE the
+actions say what they cannot see. Command lines are shown with passwords masked.
+
+### 5.5 Operations actions: agents, NGINX and fleet configuration
 
 These actions let an agent check and change the same setting on hundreds of servers. A typical
 request: *"Move all Linux servers to the new DNS servers 10.1.1.10 and 10.1.1.11"*. Every
@@ -432,7 +462,7 @@ changed.
 SSH keys and `sshd` settings are not offered: they live under `/etc/ssh/` and
 `/home/*/.ssh/`, which the default deny policy protects for every action that writes.
 
-### 5.5 Creating your own action
+### 5.6 Creating your own action
 
 Go to **AI Agents › Actions › New action** and fill in:
 
@@ -462,7 +492,7 @@ Parameters:
 ]
 ```
 
-### 5.6 Parameter types
+### 5.7 Parameter types
 
 | Type | Definition | Accepts |
 |---|---|---|
@@ -958,7 +988,7 @@ immediately. Agents that already installed the zip need the new version.
 | `run_action_on_hosts` | `action`, `group` and/or `hosts`, `parameters`, `max_output_per_host` (200–16000) | `batch_id`, `summary` of statuses, one short result per host; for write actions on more hosts than the canary, `rollout` (canary, waves, stopped and why; hosts not run are `skipped`) |
 | `get_run` | `run_id` | The full run record, including full output |
 | `list_runs` | `status`, `limit`, `batch_id` | The agent's own recent runs, without output |
-| `analyze_batches` | `batch_ids` (1–50), `window_minutes` (default 20), `min_hosts` (default 3) | Findings across hosts from the records of the agent's own runs: incident investigation (section 5.3) and fleet checks (section 5.4). Also `inventory` (which hosts have which value of a setting: DNS servers, time servers, timezone, syslog target, agent versions; for the same host, a later batch wins), `hashes_to_check`, and a summary by severity |
+| `analyze_batches` | `batch_ids` (1–50), `window_minutes` (default 20), `min_hosts` (default 3) | Findings across hosts from the records of the agent's own runs: incident investigation (section 5.3) and fleet checks (section 5.5). Also `inventory` (which hosts have which value of a setting: DNS servers, time servers, timezone, syslog target, agent versions; for the same host, a later batch wins), `hashes_to_check`, and a summary by severity |
 
 Run statuses:
 - `succeeded`;

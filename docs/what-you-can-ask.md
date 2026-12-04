@@ -127,6 +127,27 @@ More examples:
   the container logs and the compose file, fixes the setting, keeps a backup, restarts and
   checks the container is healthy.
 
+## Troubleshoot applications: Docker Swarm, Java and Python
+
+- *"How healthy is our Swarm?"* Nodes up and down, whether the managers still have quorum,
+  how many services run all their replicas, failed tasks.
+- *"Why is the payments service 0/3?"* The agent finds the cause: no node meets its
+  constraints, not enough memory reserved, the image can't be pulled, the program crashes
+  (with the error from its logs), or a node is down.
+- *"Do we have room for two more replicas of the API?"* Reserved CPU and memory per node.
+- *"The order service (Java) is slow since this morning."* Time spent in garbage collection,
+  a heap that is nearly full, the busiest threads and what they do.
+- *"The order service hangs."* Deadlocks and the lock everyone waits for, and who holds it.
+- *"Is the order service leaking memory?"* Heap use, OutOfMemoryErrors in its log, and (if
+  you allow the short pause) which kind of object grows.
+- *"What errors does the shop API (Python) throw?"* Tracebacks grouped by the line of code
+  that fails, how often, and a hint (for example: the database refuses connections).
+- *"Why do gunicorn workers time out?"* Where each request is stuck right now.
+- *"Did the last deployment break the shop's dependencies?"* Conflicting or missing packages.
+
+The agent reads and explains; it does not change Swarm services or restart applications
+with these actions.
+
 ## Change a setting on many servers at once
 
 **Ask for example:** *"Move all Linux servers to the new DNS servers 10.1.1.10 and
@@ -204,5 +225,5 @@ These are not offered, on purpose:
 - run commands that were not prepared as actions.
 
 Your administrator can add more actions of their own (see
-[Creating your own action](../MCP.md#55-creating-your-own-action)). The same rules apply to
+[Creating your own action](../MCP.md#56-creating-your-own-action)). The same rules apply to
 them.

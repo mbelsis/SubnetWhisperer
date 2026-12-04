@@ -3,7 +3,6 @@ Admin pages for agent access (MCP): tokens, grants, hosts, host groups, actions,
 the kill switch and the Agent Activity log. Admin-only; every change is audited.
 """
 import io
-import ipaddress
 import json
 import os
 import re
@@ -23,7 +22,7 @@ from agent_actions import (ACTION_NAME_RE, MAX_TEMPLATE_LENGTH, RISKS, validate_
 from app import admin_required, app, db
 from models import (POLICY_AUDIENCES, Action, ActionRun, AgentGrant, AgentToken, CredentialSet, Host, HostGroup,
                     PolicyRule)
-from subnet_utils import disallowed_targets, parse_network_list
+from subnet_utils import disallowed_targets, normalize_address, parse_network_list
 
 RUN_PAGE_SIZE = 50
 RUN_STATUSES = ('running', 'succeeded', 'failed', 'timed_out', 'refused')
@@ -247,7 +246,7 @@ def _host_from_form(host):
     if other and other.id != host.id:
         return 'A host with this name already exists.'
     try:
-        address = str(ipaddress.ip_address(address))
+        address = str(normalize_address(address))
     except ValueError:
         return 'Address must be a single IP address.'
     if disallowed_targets([address]):

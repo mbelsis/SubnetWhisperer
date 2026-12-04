@@ -650,24 +650,28 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
         audit.record('agent.denied', 'agent', agent.id, actor=agent.actor, source_ip=source_ip,
                      tool=tool, action_name=action.name, reason='refused on some hosts',
                      hosts=refused[:50], hosts_refused=len(refused))
+    batch_id = secrets.token_hex(8)
+    try:
+        limit = max(200, min(int(max_output_per_host or 2000), 16000))
+    except (TypeError, ValueError):
+        limit = 2000
+    waves, staged = _waves(targets, action)
+    rollout = None
     if targets and not concurrency_limiter.acquire(agent.id, agent.max_concurrent_runs or 2):
         deny(agent, source_ip, f'too many runs in progress (limit {agent.max_concurrent_runs})',
              tool, None, action.name)
-
-    batch_id = secrets.token_hex(8)
-    limit = max(200, min(int(max_output_per_host or 2000), 16000))
-    waves, staged = _waves(targets, action)
-    rollout = None
     if targets:
-        audit.record('run.batch', 'batch', None, actor=agent.actor, source_ip=source_ip,
-                     batch_id=batch_id, action_name=action.name, hosts=len(targets),
-                     parameters=plan['public_values'])
+        # The slot is released in the finally below: nothing may raise between here and its try
         ref = AgentRef(agent.id, agent.name, agent.actor)
 
         def work(host_id):
             with flask_app.app_context():
                 try:
                     host = db.session.get(Host, host_id)
+                    if host is None:  # deleted after the checks above
+                        name = id_names[host_id]
+                        return name, False, {'host': name, 'status': 'refused',
+                                             'error': 'the host no longer exists'}
                     run = run_on_host(ref, source_ip, host, plan, rules, batch_id=batch_id, audit_each=False)
                     return run.host_name, change_failed(run), {
                         'host': run.host_name, 'run_id': run.id, 'status': run.status,
@@ -681,6 +685,9 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
         stop = None
         done_waves = 0
         try:
+            audit.record('run.batch', 'batch', None, actor=agent.actor, source_ip=source_ip,
+                         batch_id=batch_id, action_name=action.name, hosts=len(targets),
+                         parameters=plan['public_values'])
             with ThreadPoolExecutor(max_workers=min(AGENT_PARALLEL_HOSTS, len(targets))) as pool:
                 for index, wave in enumerate(waves):
                     outcomes = list(pool.map(work, wave))
@@ -809,7 +816,11 @@ def run_on_host(agent, source_ip, host, plan, rules, batch_id=None, audit_each=T
             value = plan['values'][d['name']]
             res = remote(f"readlink -f -- {shlex.quote(value)}")
             real = res['stdout'].strip() if res['exit_status'] == 0 else ''
-            if real and real != value:
+            if not real.startswith('/'):
+                # Not knowing where the path really points is not a reason to trust it
+                raise _Refused(f"{value} could not be resolved on the host (readlink -f failed: does its "
+                               f"folder exist?), so it cannot be checked against the policy")
+            if real != value:
                 try:
                     check_path_rules(d, real)
                 except ArgumentError as e:

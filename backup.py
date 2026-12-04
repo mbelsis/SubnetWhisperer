@@ -35,6 +35,10 @@ from datetime import date, datetime
 FORMAT_VERSION = 1
 MAGIC = b'SWBACKUP1\n'
 PBKDF2_ITERATIONS = 600_000
+try:
+    MAX_UNPACKED_BYTES = max(int(os.environ.get('BACKUP_MAX_UNPACKED_MB') or 2048), 1) * 1024 * 1024
+except ValueError:
+    MAX_UNPACKED_BYTES = 2048 * 1024 * 1024
 
 # Rows that are history rather than configuration: only with include_history
 HISTORY_TABLES = ('scan_sessions', 'scan_results', 'scan_session_credentials', 'scheduled_scan_sessions',
@@ -266,9 +270,18 @@ def read_archive(data, passphrase=None):
             manifest = json.loads(archive.read('manifest.json'))
         except KeyError:
             raise ValueError('This is not a Subnet Whisperer backup file (no manifest).') from None
-        if manifest.get('format') != FORMAT_VERSION:
-            raise ValueError(f"Unsupported backup format {manifest.get('format')}.")
-        tables = {name: json.loads(archive.read(f'data/{name}.json')) for name in manifest['tables']}
+        if not isinstance(manifest, dict) or manifest.get('format') != FORMAT_VERSION:
+            raise ValueError(f"Unsupported backup format {manifest.get('format') if isinstance(manifest, dict) else '?'}.")
+        if not isinstance(manifest.get('tables'), dict):
+            raise ValueError('This is not a Subnet Whisperer backup file (no table list).')
+        # A small file can unpack to gigabytes: check the sizes the archive declares first
+        if sum(info.file_size for info in archive.infolist()) > MAX_UNPACKED_BYTES:
+            raise ValueError(f'The backup unpacks to more than {MAX_UNPACKED_BYTES // (1024 * 1024)} MB '
+                             f'(set BACKUP_MAX_UNPACKED_MB to allow it).')
+        try:
+            tables = {name: json.loads(archive.read(f'data/{name}.json')) for name in manifest['tables']}
+        except KeyError as e:
+            raise ValueError(f'The backup is incomplete: {e}') from None
     return manifest, tables
 
 
@@ -333,6 +346,14 @@ def restore(data, passphrase=None, replace=False, ignore_key_mismatch=False):
 # Command line
 # ---------------------------------------------------------------------------
 
+def _write_private(path, data):
+    """Write a file only its owner can read, private from the first byte (not chmod afterwards)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(data)
+    os.chmod(path, 0o600)  # an existing file keeps its old mode otherwise
+
+
 def _passphrase(args, required):
     if '--passphrase-file' in args:
         with open(args[args.index('--passphrase-file') + 1], encoding='utf-8') as f:
@@ -368,9 +389,7 @@ def main(argv=None):
         source, out = args[1], args[args.index('--out') + 1]
         with open(source, 'rb') as f:
             data = decrypt_bytes(f.read(), _passphrase(args, True))
-        with open(out, 'wb') as f:
-            f.write(data)
-        os.chmod(out, 0o600)
+        _write_private(out, data)
         print(f'Wrote {out}')
         return 0
     os.environ.setdefault('START_SCHEDULER', 'false')
@@ -383,9 +402,7 @@ def main(argv=None):
             os.makedirs(folder, exist_ok=True)
             stamp = datetime.utcnow().strftime('%Y%m%d-%H%M%S')
             path = os.path.join(folder, f"subnet-whisperer-backup-{stamp}.{'swbackup' if passphrase else 'zip'}")
-            with open(path, 'wb') as f:
-                f.write(data)
-            os.chmod(path, 0o600)
+            _write_private(path, data)
             removed = _prune(folder, int(args[args.index('--keep') + 1])) if '--keep' in args else []
             if removed:
                 print(f'Removed {len(removed)} older backup(s)')

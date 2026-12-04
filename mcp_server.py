@@ -99,9 +99,14 @@ class _FailureThrottle:
         self._lock = threading.Lock()
 
     def _prune(self, ip, now):
-        failures = self._failures[ip]
+        """Recent failures of an address; forgets the address when none are left."""
+        failures = self._failures.get(ip)
+        if failures is None:
+            return ()
         while failures and failures[0] <= now - AUTH_LOCKOUT_SECONDS:
             failures.popleft()
+        if not failures:
+            del self._failures[ip]
         return failures
 
     def blocked(self, ip):
@@ -109,8 +114,13 @@ class _FailureThrottle:
             return len(self._prune(ip, time.monotonic())) >= AUTH_FAILURES_PER_IP
 
     def failed(self, ip):
+        now = time.monotonic()
         with self._lock:
-            self._prune(ip, time.monotonic()).append(time.monotonic())
+            if len(self._failures) > 10000:  # bound memory under a spray of addresses
+                for key in list(self._failures):
+                    self._prune(key, now)
+            self._prune(ip, now)
+            self._failures[ip].append(now)
 
     def reset(self):
         with self._lock:

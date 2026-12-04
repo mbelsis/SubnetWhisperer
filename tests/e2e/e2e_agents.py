@@ -1134,6 +1134,123 @@ evc = sh_in('deb3', f'sha256sum {evf.group(1)}; stat -c %a {evf.group(1)}; tar -
 check('ir_preserve_evidence: archive root-only, hash matches, running programs hashed', ev.get('status') == 'succeeded'
       and evf and evf.group(2) in evc and '\n600\n' in evc, json.dumps(ev)[:600] + evc)
 
+# --- Docker Swarm, Java and Python troubleshooting (apps_actions.py) ----------------------
+setup = subprocess.run([f'{LAB}/hosts/swarm/setup.sh', f'{LAB}/compose.yml'], capture_output=True, text=True, timeout=900)
+check('swarm lab built (3 nodes, problem services, a JVM in a container)', 'swarm ready' in setup.stdout,
+      setup.stdout[-400:] + setup.stderr[-400:])
+APPS = ['swarm_status', 'swarm_services', 'swarm_service_tasks', 'swarm_service_logs', 'swarm_capacity', 'swarm_network',
+        'java_processes', 'java_health', 'java_threads', 'java_heap_histogram',
+        'python_processes', 'python_errors', 'python_stack', 'python_env_check']
+actions_page = web.get('/agents/actions').text
+ids.update({name: aid for name, aid in re.findall(r'<td><strong>([a-z_0-9]+)</strong>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
+check('all 14 Swarm, Java and Python actions seeded', set(APPS) <= set(ids), sorted(set(APPS) - set(ids)))
+for name in APPS:
+    enable(name)
+for name, address in (('apps1', '172.30.98.20'), ('swarm1', '172.30.98.21'), ('swarm3', '172.30.98.23')):
+    post('/agents/hosts', {'name': name, 'address': address, 'port': '22', 'credential_set_id': cred_id,
+                           'groups': group_id, 'enabled': 'on', 'description': 'apps lab'})
+detail = web.get(f'/agents/{agent2}').text
+cells = re.findall(r'name="grant" value="(\d+:\d+)"[^>]*aria-label="([a-z_0-9]+) on ([^"]+)"', detail)
+keep = [v for v, a, g in cells if (g == 'lab' and a in ['disk_usage', 'tail_log'] + P2 + SEC + OPS + CHK + APPS)
+        or (g == 'ir' and a in IR + OPS + CHK) or (g == 'rhel' and a in OPS + CHK)
+        or (g == 'vms' and a in ['server_health'] + SEC + IR + OPS + CHK)]
+web.post(f'/agents/{agent2}/grants', data={'csrf_token': csrf(f'/agents/{agent2}'), 'grant': keep})
+
+
+def out(r):
+    return r.get('stdout', '') or json.dumps(r)[:600]
+
+
+ss_ = one('swarm1', 'swarm_status')
+show('swarm_status swarm1', out(ss_))
+check('swarm_status: nodes, even number of managers, services not running, failed tasks',
+      'OK nodes: 3 of 3 ready' in out(ss_) and 'WARN 2 managers is an even number' in out(ss_)
+      and 'WARN services: 2 of 5 fully running' in out(ss_) and 'failed or rejected tasks' in out(ss_), out(ss_))
+check('swarm_status on a worker points to the managers', 'this node is a worker' in out(one('swarm3', 'swarm_status')))
+sv_ = one('swarm1', 'swarm_services')
+show('swarm_services', out(sv_))
+check('swarm_services: down services and why', 'OK web: 3/3 running' in out(sv_)
+      and 'FAIL api: 0 of 2 running' in out(sv_) and 'scheduling constraints not satisfied' in out(sv_)
+      and 'non-zero exit (3)' in out(sv_) and 'insufficient resources' in out(sv_), out(sv_))
+tk_ = one('swarm1', 'swarm_service_tasks', {'service': 'crashy'})
+show('swarm_service_tasks crashy', out(tk_))
+check('swarm_service_tasks: restart loop and exit code grouped, with a hint', 'keeps restarting' in out(tk_)
+      and 'non-zero exit (3)' in out(tk_) and 'swarm_service_logs' in out(tk_), out(tk_))
+hg_ = one('swarm1', 'swarm_service_tasks', {'service': 'hog'})
+check('swarm_service_tasks: unplaceable task explained', 'insufficient resources' in out(hg_)
+      and 'MemoryBytes' in out(hg_) and 'see swarm_capacity' in out(hg_), out(hg_))
+lg_ = one('swarm1', 'swarm_service_logs', {'service': 'chatty', 'minutes': 30})
+check('swarm_service_logs: errors from all replicas grouped', 'payment gateway timed out' in out(lg_)
+      and 'chatty.1@' in out(lg_) and 'chatty.2@' in out(lg_), out(lg_))
+cp_ = one('swarm1', 'swarm_capacity')
+show('swarm_capacity', out(cp_))
+check('swarm_capacity: what cannot be placed and why', 'FAIL hog: 1 task(s) cannot be placed' in out(cp_)
+      and 'memory 900.0G' in out(cp_) and 'have no reservations' in out(cp_), out(cp_))
+nw_ = one('swarm1', 'swarm_network')
+check('swarm_network: node ports and overlay networks', 'TCP 2377 reachable' in out(nw_)
+      and 'TCP 7946 reachable' in out(nw_) and 'overlay ingress' in out(nw_), out(nw_))
+bad = asyncio.run(agent_session(token2, [('run_action', {'host': 'swarm1', 'action': 'swarm_service_tasks',
+                                                          'parameters': {'service': 'web; id'}})]))[0]
+check('swarm_service_tasks refuses a service name with shell characters', bad.is_error)
+
+# Java: on a server (JDK 17, as user app) and in a container (Java 21, through docker exec)
+jp_ = one('apps1', 'java_processes')
+show('java_processes apps1', out(jp_))
+check('java_processes: JVM, heap setting, password masked', 'JVM' in out(jp_) and 'max 96M (-Xmx)' in out(jp_)
+      and 'Lab-Secret-1' not in out(jp_), out(jp_))
+jh_ = one('apps1', 'java_health', {'seconds': 5})
+show('java_health apps1', out(jh_))
+check('java_health: GC overhead, full heap, OutOfMemoryError in the log', 'of the time in GC' in out(jh_)
+      and 'FAIL the JVM spends' in out(jh_) and 'OutOfMemoryError: Java heap space' in out(jh_), out(jh_))
+jt_ = one('apps1', 'java_threads')
+show('java_threads apps1', out(jt_))
+check('java_threads: deadlock and lock contention found', 'FAIL deadlock' in out(jt_) and '"order-worker"' in out(jt_)
+      and 'held by "cache-refresher"' in out(jt_), out(jt_))
+check('java_heap_histogram: biggest classes', 'INFO total:' in out(one('apps1', 'java_heap_histogram', {'top': 5})))
+jc_ = one('swarm1', 'java_processes')
+check('java_processes: JVM in a container with -Xmx equal to its memory limit', 'in container orders' in out(jc_)
+      and 'FAIL -Xmx 160M is not below the memory limit 160M' in out(jc_), out(jc_))
+check('java_threads in a container (docker exec, Java 21)',
+      'FAIL deadlock' in out(one('swarm1', 'java_threads', {'target': 'orders'})))
+
+# Python: gunicorn app with errors, worker timeouts, a thread stuck on a lock, a broken dependency
+pp_ = one('apps1', 'python_processes')
+show('python_processes apps1', out(pp_))
+check('python_processes: gunicorn, workers, virtualenv', 'gunicorn' in out(pp_) and '2 worker(s)' in out(pp_)
+      and 'virtualenv /opt/pyapp/venv' in out(pp_), out(pp_))
+pe_ = one('apps1', 'python_errors', {'source': '/var/log/pyapp/error.log'})
+show('python_errors apps1', out(pe_))
+check('python_errors: tracebacks grouped by the app line, worker timeouts, hints',
+      'ConnectionRefusedError at pyapp/app.py:' in out(pe_) and 'ValueError at pyapp/app.py:' in out(pe_)
+      and 'WORKER TIMEOUT' in out(pe_) and 'net_check' in out(pe_), out(pe_))
+check('python_errors refuses a file outside the allowed folders', asyncio.run(agent_session(token2, [
+    ('run_action', {'host': 'apps1', 'action': 'python_errors', 'parameters': {'source': '/etc/shadow'}})]))[0].is_error)
+pk_ = one('apps1', 'python_stack')
+show('python_stack apps1', out(pk_))
+check('python_stack: py-spy shows the thread stuck on a lock', '_refresh (app.py' in out(pk_), out(pk_))
+pv_ = one('apps1', 'python_env_check', {'target': '/opt/pyapp/venv'})
+check('python_env_check: missing dependencies found', 'requests 2.32.3 requires urllib3' in out(pv_)
+      and 'Flask 3.0.3' in out(pv_), out(pv_))
+
+# A worker node goes down, then a manager: quorum is lost
+sh = ['docker', 'compose', '-f', f'{LAB}/compose.yml']
+subprocess.run(sh + ['stop', 'swarm3'], capture_output=True)
+for _ in range(40):
+    if 'FAIL nodes: 2 of 3 ready' in out(one('swarm1', 'swarm_status')):
+        break
+    time.sleep(3)
+ss_ = one('swarm1', 'swarm_status')
+check('swarm_status: a node that is down', 'is Down' in out(ss_), out(ss_))
+check('swarm_network: the down node is not reachable', 'TCP 7946 not reachable' in out(one('swarm1', 'swarm_network')))
+subprocess.run(sh + ['stop', 'swarm2'], capture_output=True)
+for _ in range(40):
+    ss_ = one('swarm1', 'swarm_status')
+    if 'quorum lost' in out(ss_) or 'does not answer' in out(ss_):
+        break
+    time.sleep(3)
+show('swarm_status after a manager stopped', out(ss_))
+check('swarm_status: quorum lost', 'quorum lost' in out(ss_) or 'quorum is lost' in out(ss_), out(ss_))
+
 # --- Staged rollout of write actions (server-side canary, waves and failure budget) ------
 resume_writes()
 SERVICE = {'deb1': 'debian', 'deb2': 'deb2', 'deb3': 'deb3', 'deb4': 'deb4'}
@@ -1343,6 +1460,7 @@ import io as _io, zipfile as _zipfile, sys as _sys
 _sys.path.insert(0, os.path.abspath(f'{LAB}/../..'))
 import backup as _backup
 r = post('/backup/export', {'passphrase': 'Lab-Backup-Pass-1', 'passphrase_again': 'Lab-Backup-Pass-1'}, '/backup')
+backup_file = r.content
 ok = r.status_code == 200 and _backup.is_encrypted(r.content) and b'172.30.98' not in r.content
 check('backup download is encrypted with the passphrase', ok, r.status_code)
 if ok:
@@ -1354,6 +1472,77 @@ if ok:
           'deb1' in hosts_csv and manifest['tables'].get('agent_grants', 0) > 0
           and manifest['tables'].get('policy_rules', 0) > 0 and 'Ops-Login-Pw1' not in hosts_csv + policy_csv,
           manifest['tables'])
+
+# Disaster recovery: restore that backup into a second, empty install (web-restore: its own
+# database and database key, the same credential key), then check the configuration works there
+dr = httpx2.Client(base_url='http://127.0.0.1:5089', follow_redirects=True, timeout=60)
+
+
+def dr_csrf(path):
+    page = dr.get(path).text
+    m = (re.search(r'name="csrf-token" content="([^"]+)"', page)
+         or re.search(r'name="csrf_token"[^>]*value="([^"]+)"', page))
+    return m.group(1)
+
+
+def dr_restore(passphrase):
+    return dr.post('/backup/restore', data={'csrf_token': dr_csrf('/backup'), 'passphrase': passphrase},
+                   files={'backup_file': ('lab.swbackup', backup_file, 'application/octet-stream')})
+
+
+for _ in range(60):
+    try:
+        if dr.get('/login').status_code == 200:
+            break
+    except httpx2.HTTPError:
+        pass
+    time.sleep(2)
+dr.post('/login', data={'csrf_token': dr_csrf('/login'), 'username': 'admin', 'password': INITIAL_ADMIN_PW})
+dr.post('/change_password', data={'csrf_token': dr_csrf('/change_password'), 'current_password': INITIAL_ADMIN_PW,
+                                  'new_password': 'Restore-Admin-Pw1!', 'confirm_password': 'Restore-Admin-Pw1!'})
+check('restore: a new install offers the restore upload', 'enctype="multipart/form-data"' in dr.get('/backup').text)
+r = dr_restore('not-the-passphrase')
+check('restore: wrong passphrase refused, nothing changed', 'Wrong passphrase' in r.text
+      and 'deb1' not in dr.get('/hosts').text, r.status_code)
+r = dr_restore('Lab-Backup-Pass-1')
+check('restore: backup loaded, admin signed out', str(r.url).endswith('/login') and 'Restored' in r.text,
+      f'{r.status_code} {r.url}')
+# The accounts are now the backup's: the old admin password works, the new install's one does not
+dr.post('/login', data={'csrf_token': dr_csrf('/login'), 'username': 'admin', 'password': 'Restore-Admin-Pw1!'})
+check('restore: the new install\'s own admin account is gone', 'Sign' in dr.get('/hosts').text
+      and 'deb1' not in dr.get('/hosts').text)
+dr.post('/login', data={'csrf_token': dr_csrf('/login'), 'username': 'admin', 'password': ADMIN_PW})
+hosts_page = dr.get('/hosts').text
+check('restore: hosts are back', all(h in hosts_page for h in ('deb1', 'deb2', 'target1', 'dind1')))
+tags_page = dr.get('/hosts/tags').text
+check('restore: tags are back (lab, ir, discovered, dont-touch)',
+      all(f'>{t}<' in tags_page or f' {t}<' in tags_page or f'{t}</' in tags_page
+          for t in ('lab', 'ir', 'discovered', 'dont-touch')), tags_page[-300:])
+check('restore: deny policy is back', 'lab: no df on target1' in dr.get('/agents/policy').text)
+check('restore: agents are back', 'ops-agent' in dr.get('/agents').text)
+check('restore: upload no longer offered (database in use)',
+      'already holds a configuration' in dr.get('/backup').text or 'backup.py restore FILE --replace' in dr.get('/backup').text)
+# Inside the restored container: the agent token authenticates, stored credentials decrypt with
+# the same credential key, and the restore is in the audit log
+probe = subprocess.run(
+    ['docker', 'compose', '-f', f'{LAB}/compose.yml', 'exec', '-T', '-e', f'AGENT_TOKEN={token2}', 'web-restore',
+     'python', '-'], capture_output=True, text=True, timeout=120, input=(
+        "import os\n"
+        "from app import app\n"
+        "import agent_service\n"
+        "from encryption_utils import decrypt_data\n"
+        "from models import AuditEvent, CredentialSet\n"
+        "with app.app_context():\n"
+        "    print('agent=' + agent_service.authenticate(os.environ['AGENT_TOKEN'], '172.30.98.1').name)\n"
+        "    secrets = [decrypt_data(c.password_encrypted) for c in CredentialSet.query if c.password_encrypted]\n"
+        "    print('credentials=' + str(bool(secrets) and 'Ops-Login-Pw1' in secrets))\n"
+        "    print('audit=' + str(AuditEvent.query.filter_by(action='backup.restore').count()))\n"))
+check('restore: agent token works on the new install', 'agent=ops-agent' in probe.stdout, probe.stderr[-400:])
+check('restore: stored credentials decrypt (same credential key)', 'credentials=True' in probe.stdout,
+      probe.stderr[-400:])
+check('restore: recorded in the audit log', 'audit=1' in probe.stdout, probe.stdout[-200:])
+with open(f'{RUN}/restore-instance/subnet_whisperer.db', 'rb') as f:
+    check('restore: new install\'s database is encrypted with its own key', f.read(16) != b'SQLite format 3\x00')
 
 # log files
 mcp_log = open(f'{RUN}/logs/mcp_server.log').read()

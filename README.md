@@ -14,8 +14,9 @@ A web-based tool for scanning subnets, running commands over SSH and analysing t
 - **Result Analysis**: view and filter scan results with charts and statistics
 - **Export**: CSV (protected against spreadsheet formula injection), JSON or PDF
 - **Scheduled Scans**: recurring scans run by a background scheduler
-- **Agent Access (MCP)**: AI agents check and fix servers (health, troubleshooting, services, logs, Docker, Docker Compose, security audit and hardening checks, incident investigation, fleet-wide configuration) through admin-defined actions on an MCP server, limited by grants and a deny policy, without ever seeing SSH credentials; includes an Agent Skill (see [MCP.md](MCP.md))
+- **Agent Access (MCP)**: AI agents check and fix servers (health, troubleshooting, services, logs, Docker, Docker Compose, Docker Swarm, Java and Python applications, security audit and hardening checks, incident investigation, fleet-wide configuration) through admin-defined actions on an MCP server, limited by grants and a deny policy, without ever seeing SSH credentials; includes an Agent Skill (see [MCP.md](MCP.md))
 - **What you can ask your agent**: a plain-language guide for non-technical users, organised by goal (audit security, investigate a break-in, fix problems, change a setting on many servers, renew certificates), with example requests and what the agent will never do: [docs/what-you-can-ask.md](docs/what-you-can-ask.md)
+- **Backup & Restore**: one file (passphrase-encrypted) with all hosts, tags, credential sets, deny policy, actions, agents and schedules, plus readable CSV copies; restore it on a new server after a disaster: [docs/backup-and-restore.md](docs/backup-and-restore.md)
 - **Encrypted Credential Storage**: SSH passwords, keys, key passphrases and sudo passwords are encrypted with Fernet
 - **Multiple Credential Sets**: saved credential sets are tried in priority order
 - **Customizable Theme**: dark and light mode
@@ -94,6 +95,9 @@ SubnetWhisperer/
 ├── agent_skill/subnet-whisperer/SKILL.md  # Agent Skill template (downloadable, also an MCP resource)
 ├── MCP.md                    # Agent access guide
 ├── docs/what-you-can-ask.md  # What agents can do, in plain words
+├── docs/backup-and-restore.md  # Making backups and restoring them, step by step
+├── backup.py                 # Backup and restore (also: Admin › Backup & Restore)
+├── db_crypto.py              # Whole-database encryption (SQLCipher)
 ├── audit.py, retention.py    # Audit trail and retention clean-up
 ├── run_migrations.py         # Creates/updates the schema explicitly (non-zero exit on failure)
 ├── migrations/               # Schema sync (adds missing tables and columns)
@@ -202,7 +206,7 @@ Use one worker per instance: each process starts its own scheduler (see [Schedul
 On first start (when the database has no users) an `admin` account is created:
 
 - The password is the value of `ADMIN_PASSWORD`, if it is set when the database is first created.
-- Otherwise a random password is generated. It is logged once at WARNING level and written to `instance/initial_admin_password` (mode 600):
+- Otherwise a random password is generated and written to `instance/initial_admin_password` (mode 600). It is not written to the log; only if that file cannot be written is it printed once on the console (stderr):
   ```bash
   cat instance/initial_admin_password
   ```
@@ -291,6 +295,9 @@ All settings are environment variables. [.env.example](.env.example) documents e
 | `LOGIN_MAX_FAILURES_PER_USER` | `5` | Failed logins per username before it is locked out for a while |
 | `LOGIN_MAX_FAILURES_PER_IP` | `20` | Failed logins per client address before it is locked out for a while |
 | `LOGIN_LOCKOUT_MINUTES` | `15` | Window for the two limits above |
+| `SESSION_IDLE_MINUTES` | `720` | Web sessions end after this long without a request; `0` keeps them until the browser closes |
+| `MAX_UPLOAD_MB` | `256` | Largest request body accepted (CSV imports, backup restores) |
+| `BACKUP_MAX_UNPACKED_MB` | `2048` | Largest unpacked size of a backup accepted by restore |
 | `COMMAND_SANITIZATION` | `enabled` | Command filter mode (`enabled` or `disabled`) |
 | `SSH_HOST_KEY_POLICY` | `tofu` | `tofu`, `reject` or `warn` |
 | `SSH_KNOWN_HOSTS_FILE` | `instance/known_hosts` | Known-hosts file used by the app |
@@ -555,34 +562,7 @@ What this does not do: anyone who controls the Subnet Whisperer server while it 
 
 ### Backup and Restore (disaster recovery)
 
-**Admin menu › Backup & Restore** downloads one file with the whole configuration: hosts with their tags and ordered credential sets, tags (including protected ones), networks, credential sets, deny policy, actions (custom ones and changes to built-in ones), agents and their grants, schedules, command templates, user accounts and settings. Tick *Include history* to add scan results, agent runs, syncs and the audit log.
-
-Inside the file:
-
-- `csv/`: readable copies for people (`hosts.csv`, `tags.csv`, `networks.csv`, `credential_sets.csv`, `deny_policy.csv`, `actions.csv`, `agents.csv`, `agent_grants.csv`, `schedules.csv`, `command_templates.csv`). `hosts.csv` starts with the *Hosts › Import CSV* columns, so it can be imported as is. Credential secrets never appear in the CSV files.
-- `data/`: every row of every table, used by the restore.
-
-**Passphrase.** With a passphrase (12+ characters, recommended) the whole file is encrypted (PBKDF2 + Fernet) and saved as `.swbackup`; without one it is a plain `.zip`. To read the CSV files of an encrypted backup: `python backup.py decrypt FILE --out plain.zip`.
-
-**Credential key.** Stored SSH passwords, keys and root passwords stay encrypted with the server's credential key (`ENCRYPTION_KEY`) inside the backup. The restore checks the key's fingerprint (shown on the page) and refuses a different key, unless you choose to restore anyway and enter the credential passwords again. **Back up the credential key separately from the backups**; agent tokens and user passwords keep working after a restore.
-
-**Regular backups** from the server, for cron or a systemd timer (`--keep N` deletes all but the newest N files in the folder):
-```bash
-BACKUP_PASSPHRASE_FILE=/run/secrets/backup_pass python backup.py export --out /backups --keep 14
-# in Docker:
-docker compose exec web python backup.py export --out /app/instance/backups --keep 14
-```
-Copy the backups off the server.
-
-**Restore:**
-
-- On a **new install**: sign in with the first admin, open *Backup & Restore*, upload the file. You are then signed out; sign in with an account from the backup and restart the MCP server.
-- Over an **existing** configuration (everything in it is replaced; the audit log is kept and records the restore), with the app and MCP server stopped:
-  ```bash
-  python backup.py restore subnet-whisperer-backup-20261204-020000.swbackup --replace
-  ```
-
-A backup can be restored into SQLite or PostgreSQL, whichever the new server uses. Every export and restore is in the audit log.
+Admins download a backup of the whole configuration from **Admin menu › Backup & Restore** (or schedule `python backup.py export --out DIR --keep 14`), and restore it on a fresh install from the same page or with `python backup.py restore FILE --replace`. Step-by-step guide: **[docs/backup-and-restore.md](docs/backup-and-restore.md)**.
 
 ### SSH Host Key Verification
 

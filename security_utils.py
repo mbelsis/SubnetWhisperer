@@ -14,7 +14,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 # Block devices that dd/shred/wipefs must never write to
-_BLOCK_DEVICE_RE = re.compile(r'^/dev/(sd|hd|nvme|vd|xvd|mmcblk)\w*$')
+_BLOCK_DEVICE_RE = re.compile(r'^/dev/((sd|hd|nvme|vd|xvd|mmcblk|dm-|md|loop)\w*|mapper/[\w.+-]+)$')
 
 # Programs that power the machine off or reboot it (matched as argv[0])
 _POWER_COMMANDS = {'shutdown', 'reboot', 'halt', 'poweroff'}
@@ -54,15 +54,20 @@ _PIPE_TO_SHELL_RE = re.compile(
 # Patterns for sensitive data that should be masked in logs and outputs.
 # Patterns with a capture group mask only group 1; patterns without one mask
 # the whole match.
+# A value: a whole quoted string (so "two words" is masked to its end), or one word
+_VALUE = r'''("[^"\n]*"|'[^'\n]*'|[^\s;]+)'''
+
 SENSITIVE_DATA_PATTERNS = [
     # Password patterns
-    r'(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd|pass)\s*[=:]\s*([^\s;]+)',
+    r'(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd|pass)\s*[=:]\s*' + _VALUE,
 
     # API key and token patterns
-    r'(?i)(?<![A-Za-z0-9])api[-_]?key\s*[=:]\s*([^\s;]+)',
-    r'(?i)(?<![A-Za-z0-9])auth[-_]?token\s*[=:]\s*([^\s;]+)',
-    r'(?i)(?<![A-Za-z0-9])access[-_]?token\s*[=:]\s*([^\s;]+)',
-    r'(?i)(?<![A-Za-z0-9])secret[-_]?key\s*[=:]\s*([^\s;]+)',
+    r'(?i)(?<![A-Za-z0-9])api[-_]?key\s*[=:]\s*' + _VALUE,
+    # Any name ending in token, secret or secret key: token, auth_token, client_secret,
+    # AWS_SECRET_ACCESS_KEY, secret_key ...
+    r'(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[-_])*(?:token|secret(?:[-_]?(?:access[-_]?)?key)?)\s*[=:]\s*' + _VALUE,
+    # HTTP credentials: "Authorization: Bearer <token>", "Authorization: Basic <base64>"
+    r'(?i)\bauthorization\s*[=:]\s*(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]+)',
 
     # PEM private keys of any type (RSA, EC, OPENSSH, PKCS#8, ENCRYPTED, ...)
     r'(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----',
@@ -71,7 +76,7 @@ SENSITIVE_DATA_PATTERNS = [
     r'(?i)\b(?:https?|ftp|mongodb(?:\+srv)?|mysql|postgres|postgresql|redis)://[^:/@\s]+:([^@\s]+)@',
 
     # Encrypted values that might be sensitive
-    r'(?i)(?<![A-Za-z0-9])encrypted_(?:password|key|token)\s*[=:]\s*([^\s;]+)',
+    r'(?i)(?<![A-Za-z0-9])encrypted_(?:password|key|token)\s*[=:]\s*' + _VALUE,
 ]
 
 _PEM_REPLACEMENT = "-----BEGIN PRIVATE KEY-----***REDACTED***-----END PRIVATE KEY-----"
@@ -110,6 +115,27 @@ def _split_simple_commands(tokens):
     return commands
 
 
+_SUDO_VALUE_FLAGS = {'-u', '-g', '-p', '-C', '-h', '-r', '-t', '-U', '-D', '-R', '-T',
+                     '--user', '--group', '--prompt', '--close-from', '--host', '--role', '--type',
+                     '--other-user', '--chdir', '--chroot', '--command-timeout'}
+# Programs that only run the command given after their own options
+_WRAPPERS = {'env', 'nohup', 'time', 'nice', 'ionice', 'command', 'exec', 'busybox', 'timeout',
+             'setsid', 'stdbuf', 'chrt', 'taskset', 'eval', 'xargs', 'doas', 'dzdo'}
+_WRAPPER_VALUE_FLAGS = {
+    'env': ('-u', '--unset', '-C', '--chdir'),
+    'nice': ('-n', '--adjustment'),
+    'ionice': ('-c', '-n', '-p', '--class', '--classdata'),
+    'timeout': ('-s', '--signal', '-k', '--kill-after'),
+    'stdbuf': ('-i', '-o', '-e'),
+    'xargs': ('-a', '-d', '-E', '-I', '-L', '-n', '-P', '-s'),
+    'doas': ('-u', '-C'),
+    'dzdo': ('-u', '-g', '-p'),
+}
+# Leading operands of a wrapper that are not the program: a duration, priority or CPU mask
+# (timeout 5 reboot, chrt 10 reboot, taskset 0x3 reboot)
+_WRAPPER_OPERAND_RE = re.compile(r'^(?:\d+(?:\.\d+)?[smhd]?|0x[0-9A-Fa-f]+)$')
+
+
 def _strip_prefixes(argv):
     """Remove leading sudo/env/nohup/time wrappers and VAR=value assignments.
 
@@ -130,19 +156,25 @@ def _strip_prefixes(argv):
             while argv and argv[0].startswith('-'):
                 flag = argv.pop(0)
                 sudo_flags.append(flag)
-                # options that take a value
-                if flag in ('-u', '-g', '-p', '-C', '-h', '-r', '-t', '-U', '-D', '-R', '-T') and argv:
+                # options that take a value (--user=root carries its own)
+                if flag in _SUDO_VALUE_FLAGS and argv:
                     argv.pop(0)
             changed = True
-        elif head in ('env', 'nohup', 'time', 'nice', 'ionice', 'command', 'exec', 'busybox'):
+        elif head in _WRAPPERS:
             argv.pop(0)
-            while argv and argv[0].startswith('-'):
-                argv.pop(0)
+            value_flags = _WRAPPER_VALUE_FLAGS.get(head, ())
+            while argv and (argv[0].startswith('-') or _WRAPPER_OPERAND_RE.match(argv[0])):
+                flag = argv.pop(0)
+                if flag in value_flags and argv:
+                    argv.pop(0)
             changed = True
     return argv, sudo_flags
 
 
 _SHELLS = {'sh', 'bash', 'dash', 'zsh', 'ksh', 'ash', 'busybox'}
+# Folders a system cannot run without: never removed recursively
+_SYSTEM_FOLDERS = {'/bin', '/boot', '/dev', '/etc', '/home', '/lib', '/lib64', '/proc', '/root',
+                   '/run', '/sbin', '/sys', '/usr', '/var'}
 
 
 def _check_script(script, depth):
@@ -216,10 +248,16 @@ def _check_dangerous_argv(argv, depth=0):
             for t in targets:
                 if t in ('/', '/*', '//', '~', '~/', '~/*', '$HOME', '$HOME/', '$HOME/*'):
                     return f"Recursive removal of '{t}' is blocked"
+                if t.startswith('/'):
+                    # the same written another way (/., //), and whole system folders
+                    norm = '/' + os.path.normpath(t[:-2] if t.endswith('/*') else t).lstrip('/')
+                    if norm == '/' or norm in _SYSTEM_FOLDERS:
+                        return f"Recursive removal of '{t}' is blocked"
         return None
 
     if prog == 'find':
-        if '-delete' in args and any(a in ('/', '//', '/*') for a in args):
+        if '-delete' in args and any(a.startswith('/') and os.path.normpath(a).lstrip('/') in ('', '*')
+                                      for a in args):
             return "find / -delete is blocked"
         return None
 
@@ -236,10 +274,15 @@ def _check_dangerous_argv(argv, depth=0):
         return None
 
     for a in args:
-        if a == '/etc/shadow' or a.startswith('/etc/shadow'):
-            return "Access to /etc/shadow is blocked"
-        if a == '/etc/gshadow':
-            return "Access to /etc/gshadow is blocked"
+        # Also written another way: //etc/shadow, /etc/./shadow, --file=/etc/shadow
+        for part in (a, a.split('=', 1)[1] if '=' in a else ''):
+            if not part.startswith('/'):
+                continue
+            path = '/' + os.path.normpath(part).lstrip('/')
+            if path.startswith('/etc/shadow'):
+                return "Access to /etc/shadow is blocked"
+            if path.startswith('/etc/gshadow'):
+                return "Access to /etc/gshadow is blocked"
 
     return None
 

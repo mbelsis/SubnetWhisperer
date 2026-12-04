@@ -3,6 +3,7 @@ import asyncio
 import io
 import json
 import re
+import shlex
 import logging
 import os
 import socket
@@ -210,6 +211,52 @@ class PolicyAndComposeTestCase(unittest.TestCase):
         self.assertTrue(v('path', 'etc/shadow'))
         self.assertTrue(v('other', 'x'))
         self.assertTrue(v('command', ''))
+
+    def test_compose_guard_sees_through_variables(self):
+        """Compose expands ${VAR:-default} before reading a setting: a variable is not "false"."""
+        new = self.cg.new_risky_features
+        base = 'services:\n  web:\n    image: nginx\n'
+        for label, extra in {
+                'privileged': '    privileged: ${P:-true}\n',
+                'pid': '    pid: ${P:-host}\n',
+                'network_mode': '    network_mode: ${N:-host}\n',
+                'cap_add as text': '    cap_add: ALL\n',
+                'device rules': "    device_cgroup_rules: ['b 8:* rmw']\n",
+                'host network': '    networks: [h]\nnetworks:\n  h:\n    external: true\n    name: host\n',
+                'external volume': '    volumes: ["o:/x"]\nvolumes:\n  o:\n    external: true\n    name: other_db\n',
+        }.items():
+            self.assertTrue(new(base, base + extra), label)
+        self.assertEqual(new(base, base + '    privileged: false\n    networks: [app]\nnetworks:\n  app: {}\n'), [])
+        self.assertEqual(new(base, base + '    cap_add: ALL\n'), ['service web: cap_add ALL'])
+
+    def test_wrappers_and_other_spellings_do_not_hide_a_command(self):
+        import security_utils
+        for command in ('nice -n 10 reboot', 'timeout 5 reboot', 'timeout -s KILL 5m reboot', 'env -u X reboot',
+                        'sudo --user root reboot', 'setsid reboot', 'doas reboot', 'xargs reboot', 'eval reboot',
+                        'cat //etc/shadow', 'cat /etc/./shadow', 'rm -rf /.', 'rm -rf /etc /usr', 'rm -rf /usr/*',
+                        'find /. -delete', 'dd if=/dev/zero of=/dev/dm-0', 'dd if=/dev/zero of=/dev/mapper/vg-root'):
+            self.assertFalse(security_utils.sanitize_command(command, enforce_restrictions=False)[0], command)
+        for command in ('timeout 5 ls', 'nice -n 10 ls /etc', 'rm -rf /tmp/build', 'rm -rf /var/tmp/x',
+                        'find /var/log -name x -delete', 'cat /etc/passwd', 'sudo -u www-data ls'):
+            self.assertTrue(security_utils.sanitize_command(command, enforce_restrictions=False)[0], command)
+        check = self.aa.check_command_policy
+        for command in ('nice -n 10 reboot', 'timeout 5 reboot', 'bash -lc reboot', 'xargs -a /tmp/x reboot',
+                        'cat //etc/shadow'):
+            self.assertIsNotNone(check(command, ['reboot'], ['/etc/shadow']), command)
+        self.assertIsNone(check('ls /etc', ['reboot'], ['/etc/shadow']))
+        with self.assertRaises(self.aa.ArgumentError):
+            self.aa._check_value({'name': 'f', 'type': 'path', 'allowed_prefixes': ['/']}, '//etc/shadow')
+
+    def test_masking_covers_quoted_values_tokens_and_secrets(self):
+        from security_utils import mask_sensitive_data as mask
+        for text in ("PASSWORD='hunter2 with space' next", 'password: "hunter2 two" x', 'token=hunter2',
+                     'Authorization: Bearer hunter2.abc', 'AWS_SECRET_ACCESS_KEY=hunter2', 'client_secret: hunter2',
+                     'secret=hunter2', 'auth_token=hunter2'):
+            masked = mask(text)
+            self.assertNotIn('hunter2', masked, text)
+            self.assertNotIn('with space', masked)
+        for text in ('tokenizer: fast', 'the secret is out', 'basic auth is on'):
+            self.assertEqual(mask(text), text)
 
     def test_compose_guard(self):
         new = self.cg.new_risky_features
@@ -551,6 +598,46 @@ class OpsActionsTestCase(unittest.TestCase):
             with self.subTest(action=name, values=values), self.assertRaises(self.aa.ArgumentError):
                 check(specs[name]['parameters'], values)
 
+    def test_app_actions(self):
+        """Docker Swarm, Java and Python: read-only, pass the default deny policy, strict parameters."""
+        from apps_actions import APP_ACTIONS
+        self.assertEqual(len(APP_ACTIONS), 14)
+        self.assertEqual({a['category'] for a in APP_ACTIONS}, {'Docker Swarm', 'Java', 'Python'})
+        names = {a['name'] for a in self.aa.STARTER_ACTIONS}
+        programs = [v for v, _ in self.aa.DEFAULT_POLICY['command']]
+        paths = [v for v, _ in self.aa.DEFAULT_POLICY['path']]
+        for spec in APP_ACTIONS:
+            with self.subTest(action=spec['name']):
+                self.assertIn(spec['name'], names)
+                self.assertEqual(spec.get('risk', 'read'), 'read')
+                self.assertTrue(spec['use_sudo'])
+                self.assertFalse(spec.get('policy_exempt_paths'))
+                self.assertTrue(spec['command_template'].endswith('; exit 0'))
+                command = self.aa.render_command(spec['command_template'],
+                                                 self.aa.sample_values(spec.get('parameters', [])))
+                self.assertIsNone(self.aa.check_command_policy(command, programs, paths))
+                # never local variables (secrets) in Python stacks; no heap dumps written
+                self.assertNotIn('--locals', spec['command_template'])
+                self.assertNotIn('GC.heap_dump', spec['command_template'])
+        specs = {a['name']: a for a in APP_ACTIONS}
+        check = self.aa.validate_arguments
+        ok = [('swarm_service_tasks', {'service': 'payments_api'}), ('java_health', {'target': ''}),
+              ('java_health', {'target': '4242', 'seconds': 5}), ('java_threads', {'target': 'orders-1'}),
+              ('python_errors', {'source': 'container:shop_web.1'}), ('python_errors', {'source': 'unit:app.service'}),
+              ('python_errors', {'source': 'pid:812'}), ('python_errors', {'source': '/var/log/app/error.log'}),
+              ('python_env_check', {'target': '/opt/app/venv'}), ('swarm_service_logs', {'service': 'web', 'minutes': 5})]
+        for name, values in ok:
+            with self.subTest(action=name, values=values):
+                check(specs[name]['parameters'], values)
+        bad = [('swarm_service_tasks', {'service': 'web; id'}), ('swarm_service_tasks', {'service': '-x'}),
+               ('java_threads', {'target': '$(id)'}), ('java_health', {'target': '1', 'seconds': 600}),
+               ('python_errors', {'source': '/etc/shadow'}), ('python_errors', {'source': '/var/log/../etc/passwd'}),
+               ('python_errors', {'source': 'container:a b'}), ('python_env_check', {'target': '/etc'}),
+               ('python_env_check', {'target': '/opt/../root/venv'}), ('java_heap_histogram', {'top': 1000})]
+        for name, values in bad:
+            with self.subTest(action=name, values=values), self.assertRaises(self.aa.ArgumentError):
+                check(specs[name]['parameters'], values)
+
     def test_ops_actions_shape(self):
         names = [a['name'] for a in self.ops.OPS_ACTIONS]
         self.assertEqual(len(names), 35)
@@ -885,7 +972,7 @@ class AgentAccessTestCase(unittest.TestCase):
             return getattr(self.svc, f'tool_{tool}')(agent, ip, *args)
 
     def fake_ssh(self, stdout='ok\n', stderr='', exit_status=0, timed_out=False, needs_password=True,
-                 symlinks=None, files=None):
+                 symlinks=None, files=None, readlink_fails=False):
         """Fake SSH. symlinks: {path: real path} for readlink -f; files: {path: content} for cat."""
         client = mock.MagicMock()
         calls = {'checks': [], 'commands': []}
@@ -898,7 +985,10 @@ class AgentAccessTestCase(unittest.TestCase):
         def run_command(c, command, timeout=None, stdin_data=None, max_bytes=None):
             if 'readlink -f -- ' in command:
                 calls['checks'].append(command)
-                target = next((real for path, real in (symlinks or {}).items() if path in command), '')
+                # Like the real readlink -f: a path that is no symlink resolves to itself
+                words = shlex.split(command)
+                asked = (words if 'readlink' in words else shlex.split(words[-1]))[-1]
+                target = '' if readlink_fails else (symlinks or {}).get(asked, asked)
                 return {'exit_status': 0 if target else 1, 'stdout': target + '\n' if target else '',
                         'stderr': '', 'timed_out': False}
             if files is not None and "cat -- " in command and 'mktemp' not in command:
@@ -1779,6 +1869,27 @@ class AgentAccessTestCase(unittest.TestCase):
                                                              'default_credential_set_id': str(cred_id)})
         self.assertEqual(self.tags_of('typed'), {'debian-12': 'os'})
 
+    def test_host_cannot_claim_a_tag_through_its_os_release(self):
+        """The os tag name comes from the host: it never lands on a tag a person made."""
+        with self.app.app_context():
+            import host_repository as repo
+            custom, _ = repo.get_or_create_tag('finance')
+            tag = repo._os_tag('finance', 'Finance OS')
+            self.assertEqual((tag.name, tag.kind), ('os-finance', 'os'))
+            self.assertNotEqual(tag.id, custom.id)
+            self.assertEqual(repo._os_tag('finance').id, tag.id)  # reused, not duplicated
+            self.assertEqual(repo._os_tag('ubuntu-24.04').kind, 'os')
+            self.db.session.rollback()
+
+    def test_ipv4_mapped_addresses_are_the_ipv4_host(self):
+        import subnet_utils
+        self.assertEqual(subnet_utils.parse_subnet_input('::ffff:10.0.0.5 10.0.0.5'), ['10.0.0.5'])
+        nets = subnet_utils.parse_network_list('10.0.0.0/24')
+        self.assertTrue(subnet_utils.ip_in_networks('::ffff:10.0.0.5', nets))
+        with mock.patch.dict(os.environ, {'ALLOWED_SCAN_NETWORKS': '10.0.0.0/24'}):
+            self.assertEqual(subnet_utils.disallowed_targets(['::ffff:10.0.0.5', '::ffff:10.9.0.5']),
+                             ['::ffff:10.9.0.5'])
+
     def test_os_tag_names(self):
         with self.app.app_context():
             import host_repository as repo
@@ -2482,6 +2593,13 @@ class AgentAccessTestCase(unittest.TestCase):
                             for line in self.capture.lines))
         ok = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/syslog'})
         self.assertEqual(ok['status'], 'succeeded')
+
+    def test_path_that_cannot_be_resolved_is_refused(self):
+        calls = self.fake_ssh(readlink_fails=True)
+        result = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/syslog'})
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('could not be resolved', result['error'])
+        self.assertEqual(calls['commands'], [])  # tail never ran
 
     def test_write_actions_run_without_approval_when_granted(self):
         calls = self.fake_ssh(stdout='web\n')

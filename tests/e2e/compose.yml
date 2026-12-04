@@ -24,6 +24,14 @@ services:
     environment: {<<: *env, MCP_HOST: 0.0.0.0, MCP_PORT: "8765", LOG_FILE: logs/mcp_server.log}
     depends_on: [web]
     networks: {lab: {ipv4_address: 172.30.98.6}}
+  # Disaster recovery: a second, empty install (its own database and database key, the same
+  # credential key) into which the lab restores the backup of the first one
+  web-restore:
+    build: ../..
+    ports: ["127.0.0.1:5089:5000"]
+    volumes: ["./run/restore-instance:/app/instance", "./run/restore-logs:/app/logs", "./run/secrets:/run/secrets:ro"]
+    environment: {<<: *env, START_SCHEDULER: "false", DATABASE_KEY_FILE: /run/secrets/db_key_restore}
+    networks: {lab: {ipv4_address: 172.30.98.7}}
   # Alpine host with a log file holding a fake secret and a prompt injection
   target:
     build: ./hosts/target
@@ -59,6 +67,25 @@ services:
   centos7:
     build: ./hosts/centos7
     networks: {lab: {ipv4_address: 172.30.98.17}}
+  # Java and Python apps with problems (deadlock, full heap, tracebacks, worker timeouts)
+  apps:
+    build: ./hosts/apps
+    cap_add: [SYS_PTRACE]   # py-spy reads the Python processes, as root on a real server can
+    mem_limit: 768m
+    networks: {lab: {ipv4_address: 172.30.98.20}}
+  # Docker Swarm: three Docker-in-Docker nodes (the e2e script creates the swarm)
+  swarm1:
+    build: ./hosts/swarm
+    privileged: true
+    networks: {lab: {ipv4_address: 172.30.98.21}}
+  swarm2:
+    build: ./hosts/swarm
+    privileged: true
+    networks: {lab: {ipv4_address: 172.30.98.22}}
+  swarm3:
+    build: ./hosts/swarm
+    privileged: true
+    networks: {lab: {ipv4_address: 172.30.98.23}}
   # Forward proxy for the package proxy test on the VMs (HTTPS mirrorlists need CONNECT)
   squid:
     image: ubuntu/squid:latest
