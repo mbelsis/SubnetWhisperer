@@ -260,6 +260,10 @@ Example request: "Move all Linux servers to the new DNS servers 10.1.1.10 and 10
    `pkg_proxy_set`, `sysctl_set`, `banner_set`) on one or two
    hosts. For DNS, use a `test_name` that only the new servers can answer: an internal name,
    not one from `/etc/hosts`. Read the output: every check should say `OK`.
+   `syslog_set_target` on servers with SELinux enforcing accepts only the syslog ports
+   (514/udp, 601, 6514, 10514, 20514 by default) and fails with the list for any other:
+   report that to the user with the `semanage` command from the output; do not pick another
+   port yourself, the collector listens where the user said.
 3. **Roll out** to the remaining hosts with `run_action_on_hosts` (`hosts=[...]` for the
    ones that still need it). The server runs them in waves and stops if changes keep
    failing; report `skipped` hosts and the `rollout.reason`. Each action backs up, verifies and **undoes its own change**

@@ -175,7 +175,10 @@ P=<<port>>; C=$(command -v redis-cli || command -v valkey-cli) || { echo "INFO n
 # The password, when one is set, is read from the server's own configuration and never printed
 a=$(awk '$1 == "requirepass" {gsub(/"/, "", $2); print $2}' /etc/redis/redis.conf /etc/redis.conf /etc/valkey/valkey.conf 2>/dev/null | tail -n 1);
 r() { if [ -n "$a" ]; then REDISCLI_AUTH="$a" timeout 10 "$C" --no-auth-warning -p "$P" "$@" 2>&1; else timeout 10 "$C" -p "$P" "$@" 2>&1; fi; };
-p=$(r ping); [ "$p" = PONG ] || { echo "FAIL Redis on port $P does not answer: $(echo "$p" | head -n 1 | cut -c1-120)"; exit 1; };
+p=$(r ping);
+if [ "$p" != PONG ] && [ -n "$a" ]; then k=$a; a=""; if [ "$(r ping)" = PONG ]; then p=PONG; echo "WARN the configuration sets a password but the running Redis asks for none: it was not restarted after the change";
+else a=$k; fi; fi;
+[ "$p" = PONG ] || { echo "FAIL Redis on port $P does not answer: $(echo "$p" | head -n 1 | cut -c1-120)"; exit 1; };
 i=$(r info | tr -d '\r'); g() { printf '%s\n' "$i" | awk -F: -v k="$1" '$1 == k {print $2; exit}'; };
 echo "OK $(g redis_version) answers, up $(( $(g uptime_in_seconds) / 3600 )) h, role $(g role), $(g instantaneous_ops_per_sec) commands/s";
 u=$(g used_memory); m=$(g maxmemory); pol=$(g maxmemory_policy);

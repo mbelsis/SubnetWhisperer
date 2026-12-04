@@ -2,13 +2,14 @@
 
 `run.sh` builds a small lab with Docker Compose, configures agent access through the web UI
 (admin, credentials, hosts, groups, actions, grants, deny policy) and then acts as an AI agent
-over MCP: about 200 checks covering the starter actions, bulk runs, the deny policy, the
-investigation analysis, refusals and logging. It runs in CI on every push and pull request
+over MCP: about 330 checks covering the built-in actions, bulk runs, the deny policy, the
+investigation analysis, the protections for changes (staged rollout, verification, kill switch,
+one change per host), containment, refusals and logging. It runs in CI on every push and pull request
 (`.github/workflows/tests.yml`).
 
 ```bash
 uv sync                      # the test uses the project's dependencies (mcp, httpx2, cryptography)
-tests/e2e/run.sh             # about 15 minutes; prints "N/N checks passed"
+tests/e2e/run.sh             # about 20 minutes; prints "N/N checks passed"
 KEEP=1 tests/e2e/run.sh      # keep the lab running afterwards
 ```
 
@@ -23,6 +24,7 @@ network 172.30.98.0/24. Results and logs go to `tests/e2e/run/` (ignored by git)
 | target | .10 | Alpine; a log with a fake secret and a prompt injection |
 | dind | .11 | Docker host with healthy, unhealthy and crashed containers |
 | debian, deb2, deb3, deb4 | .12 to .15 | Debian 12: nginx, rsyslog, chrony, a fake Wazuh agent and Microsoft Defender; **deb3 carries planted, harmless signs of a break-in** for the investigation tests |
+| db | .18 | Debian 12 with PostgreSQL, MariaDB and Redis, for the database health checks |
 | rocky | .16 | Rocky Linux 9: dnf, Apache with mod_ssl, a local package mirror |
 | centos7 | .17 | CentOS 7: classic yum |
 | squid | | forward proxy, used by the VM tests |
@@ -40,7 +42,7 @@ in containers. With VirtualBox and Vagrant:
 
 ```bash
 cd tests/e2e/vms && vagrant up            # once; about 10 minutes
-E2E_VMS=1 tests/e2e/run.sh                # adds about 40 checks on the VMs
+E2E_VMS=1 tests/e2e/run.sh                # adds about 55 checks on the VMs
 ```
 
 The lab containers reach the VMs' forwarded SSH ports through the Docker host

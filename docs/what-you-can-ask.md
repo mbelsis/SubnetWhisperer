@@ -209,7 +209,7 @@ What can be changed this way:
 |---|---|
 | DNS servers | *"Use 10.1.1.10 and 10.1.1.11 as DNS servers everywhere."* |
 | Time servers and timezone | *"Point all servers to ntp.corp.lan and set Europe/Athens."* |
-| Central logging (SIEM) | *"Send all logs to siem.corp.lan port 6514 over TCP."* |
+| Central logging (SIEM) | *"Send all logs to siem.corp.lan port 6514 over TCP."* On servers with SELinux only the standard syslog ports work (514/udp, 601, 6514, 10514, 20514); for another port the agent stops and tells you what an administrator must allow first. |
 | Internal CA certificate | *"Trust our new internal root CA on all servers."* |
 | /etc/hosts entries | *"Add db1.corp.lan → 10.9.9.9 on the app servers."* |
 | Package mirror | *"Download packages from nexus.corp.lan instead of the internet mirror."* (apt, dnf, yum, zypper, apk) |

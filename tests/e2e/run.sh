@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of agent access: builds the lab, runs tests/e2e/e2e_agents.py, removes the lab.
 #
-#   tests/e2e/run.sh            containers only (about 15 minutes)
+#   tests/e2e/run.sh            containers only (about 20 minutes)
 #   E2E_VMS=1 tests/e2e/run.sh  also the Ubuntu 24.04 and Rocky 9 VMs (start them first: see README.md)
 #   KEEP=1 tests/e2e/run.sh     leave the lab running afterwards, to look around
 #

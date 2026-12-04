@@ -67,6 +67,10 @@ services:
   centos7:
     build: ./hosts/centos7
     networks: {lab: {ipv4_address: 172.30.98.17}}
+  # PostgreSQL, MariaDB and Redis, for the database health checks
+  db:
+    build: ./hosts/db
+    networks: {lab: {ipv4_address: 172.30.98.18}}
   # Java and Python apps with problems (deadlock, full heap, tracebacks, worker timeouts)
   apps:
     build: ./hosts/apps

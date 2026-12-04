@@ -1312,6 +1312,18 @@ def call(tool, args):
     return r
 
 
+# The database host: a session that holds a lock, one that waits for it, and a long MariaDB statement.
+# They are looked at further down, once the statement has run for more than a minute.
+post('/agents/hosts', {'name': 'db1', 'address': '172.30.98.18', 'port': '22', 'credential_set_id': cred_id,
+                       'groups': group_id, 'enabled': 'on', 'description': 'PostgreSQL, MariaDB and Redis'})
+sh_in('db', '''su postgres -c "psql -q -c 'create table if not exists t(i int); insert into t values (4242)'"
+(su postgres -c "psql -q -c 'begin; lock table t in access exclusive mode; select pg_sleep(900)'" >/dev/null 2>&1 &)
+sleep 1; (su postgres -c "psql -q -c 'select * from t'" >/dev/null 2>&1 &)
+(mariadb -e "select sleep(900)" >/dev/null 2>&1 &)
+redis-cli set labkey labvalue4242 >/dev/null; sleep 1''')
+db_t0 = time.time()
+
+
 def refusal(r):
     return r.content[0].text if r.is_error and r.content else ''
 
@@ -1449,6 +1461,56 @@ check('analyze_batches: key_reach says the key on deb2 logs in to deb4', len(rea
       and sorted(reach[0]['hosts']) == ['deb2', 'deb4'], json.dumps(an_lm.get('findings'))[:1500])
 sh_in('deb2', 'rm -f /root/.ssh/id_lab /root/.ssh/id_lab.pub')
 sh_in('deb4', 'rm -rf /home/ops/.ssh')
+
+# Databases: statistics only, from the local socket; a Redis password is read on the server and never shown
+time.sleep(max(0, 70 - (time.time() - db_t0)))
+pg, my, rd = one('db1', 'postgres_health'), one('db1', 'mysql_health'), one('db1', 'redis_health')
+for title, r in (('postgres_health', pg), ('mysql_health', my), ('redis_health', rd)):
+    show(f'{title} db1', r.get('stdout'))
+check('postgres_health: version, connections against the limit, the waiting lock', pg.get('status') == 'succeeded'
+      and 'OK PostgreSQL 15' in pg.get('stdout', '') and 'of 100 connections in use' in pg.get('stdout', '')
+      and 'lock requests are waiting' in pg.get('stdout', ''), json.dumps(pg)[:1200])
+check('mysql_health: MariaDB through the socket, the statement running for more than a minute', my.get('status') == 'succeeded'
+      and 'MariaDB' in my.get('stdout', '') and 'WARN statements running for more than 60 s' in my.get('stdout', '')
+      and 'select sleep(900)' in my.get('stdout', ''), json.dumps(my)[:1200])
+check('redis_health: answers, memory, keys per database', rd.get('status') == 'succeeded' and ' answers, up ' in rd.get('stdout', '')
+      and 'db0:keys=1' in rd.get('stdout', ''), json.dumps(rd)[:1200])
+check('database health shows no data from the databases', '4242' not in pg.get('stdout', '') + my.get('stdout', '') + rd.get('stdout', ''))
+sh_in('db', "echo 'requirepass Lab-Redis-Secret-1' >> /etc/redis/redis.conf")
+rd1 = one('db1', 'redis_health')
+check('redis_health: a password in the configuration that the running server does not have yet is reported',
+      rd1.get('status') == 'succeeded' and 'WARN the configuration sets a password but the running Redis asks for none'
+      in rd1.get('stdout', '') and 'Lab-Redis-Secret-1' not in json.dumps(rd1), json.dumps(rd1)[:1200])
+sh_in('db', 'redis-cli shutdown nosave >/dev/null 2>&1; sleep 1; service redis-server start >/dev/null 2>&1; sleep 2')
+rd2 = one('db1', 'redis_health')
+check('redis_health with a password: it is read on the server and appears nowhere in the run', rd2.get('status') == 'succeeded'
+      and ' answers, up ' in rd2.get('stdout', '') and 'WARN' not in rd2.get('stdout', '').split('\n')[0]
+      and 'Lab-Redis-Secret-1' not in json.dumps(rd2)
+      and 'NOAUTH' in sh_in('db', 'redis-cli ping').stdout, json.dumps(rd2)[:1200])
+rd3 = one('db1', 'redis_health', {'port': 6380})
+check('redis_health on a port where nothing answers fails with an explanation', rd3.get('status') == 'failed'
+      and 'FAIL Redis on port 6380 does not answer' in rd3.get('stdout', ''), json.dumps(rd3)[:600])
+
+# A path that is re-pointed between the check and the run. The window is too short to hit on purpose, so the
+# lab opens it: a readlink that answers and then swings the link to a file outside the allowed folder.
+sh_in('debian', "echo LAB-RACE-SECRET > /etc/lab-secret; ln -sfn /var/log/auth.log /var/log/flip.log")
+steady = one('deb1', 'log_search', {'file': '/var/log/flip.log', 'text': 'sshd'})
+check('a link that stays inside the allowed folder is followed', steady.get('status') == 'succeeded'
+      and 'matching lines in /var/log/flip.log' in steady.get('stdout', ''), json.dumps(steady)[:600])
+sh_in('debian', "printf '%s\\n' '#!/bin/sh' '/usr/bin/readlink \"$@\"; r=$?' "
+                "'case \"$*\" in *flip.log*) ln -sfn /etc/lab-secret /var/log/flip.log;; esac; exit $r' "
+                "> /usr/local/bin/readlink; chmod 755 /usr/local/bin/readlink")
+raced = one('deb1', 'log_search', {'file': '/var/log/flip.log', 'text': 'LAB'})
+now_at = sh_in('debian', 'readlink /var/log/flip.log').stdout.strip()
+sh_in('debian', 'rm -f /usr/local/bin/readlink')
+check('a link re-pointed between the check and the run: the command does not run', raced.get('status') == 'refused'
+      and 're-pointed on the host between the check and the run' in (raced.get('error') or '')
+      and 'LAB-RACE-SECRET' not in json.dumps(raced) and now_at == '/etc/lab-secret', json.dumps(raced)[:900] + now_at)
+outside = one('deb1', 'log_search', {'file': '/var/log/flip.log', 'text': 'LAB'})
+check('and a link that points outside the allowed folder is refused at the check', outside.get('status') == 'refused'
+      and 'resolves to /etc/lab-secret' in (outside.get('error') or '') and 'LAB-RACE-SECRET' not in json.dumps(outside),
+      json.dumps(outside)[:900])
+sh_in('debian', 'rm -f /var/log/flip.log /etc/lab-secret')
 
 # --- protections for changes ---------------------------------------------------------------
 # service_reload tests the configuration first; verify_action checks every changed host
