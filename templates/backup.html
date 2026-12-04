@@ -1,0 +1,73 @@
+{% extends 'base.html' %}
+{% block title %}Backup &amp; Restore{% endblock %}
+{% block content %}
+<h1><i class="fas fa-box-archive me-2"></i> Backup &amp; Restore</h1>
+<p class="text-muted">One file with everything an administrator sets up: hosts with their tags and credential sets,
+tags, networks, credential sets, deny policy, actions (built-in changes and custom ones), agents and their grants,
+schedules, command templates, users and settings. Keep backups regularly and keep them off this server.</p>
+
+<div class="row g-3">
+<div class="col-lg-7">
+<div class="card h-100"><div class="card-body">
+    <h2 class="h5">Download a backup</h2>
+    <p class="small mb-2">Now in the database:
+        {{ counts.hosts }} hosts, {{ counts.host_groups }} tags, {{ counts.credential_sets }} credential sets,
+        {{ counts.policy_rules }} deny rules, {{ counts.actions }} actions, {{ counts.agent_tokens }} agents,
+        {{ counts.scheduled_scans }} schedules, {{ counts.command_templates }} command templates.</p>
+    <ul class="small text-muted mb-3">
+        <li>The <code>csv/</code> folder in the file is for people (open it in a spreadsheet); <code>hosts.csv</code>
+            can also be loaded on <em>Hosts › Import CSV</em>. The <code>data/</code> folder is what a restore uses.</li>
+        <li>Stored passwords and keys stay encrypted with this server's credential key
+            (fingerprint <code>{{ key_fingerprint }}</code>). <strong>Back up the key separately</strong>: a restore
+            can use the credentials only with the same key.</li>
+    </ul>
+    <form method="POST" action="{{ url_for('backup_export') }}" autocomplete="off">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="row g-2 mb-2">
+            <div class="col-sm-6"><label class="form-label small" for="pp">Passphrase (recommended)</label>
+                <input class="form-control" type="password" id="pp" name="passphrase" minlength="12" autocomplete="new-password"></div>
+            <div class="col-sm-6"><label class="form-label small" for="pp2">Passphrase again</label>
+                <input class="form-control" type="password" id="pp2" name="passphrase_again" autocomplete="new-password"></div>
+        </div>
+        <p class="small text-muted">With a passphrase the whole file is encrypted (the inventory is a map of your network).
+            Without one you get a plain ZIP: store it somewhere safe.</p>
+        <div class="form-check mb-3">
+            <input class="form-check-input" type="checkbox" name="include_history" value="1" id="hist">
+            <label class="form-check-label" for="hist">Include history (scan results, agent runs, audit log, syncs): larger file</label>
+        </div>
+        <button class="btn btn-primary"><i class="fas fa-download me-1"></i> Download backup</button>
+    </form>
+</div></div>
+</div>
+
+<div class="col-lg-5">
+<div class="card h-100"><div class="card-body">
+    <h2 class="h5">Restore</h2>
+    {% if can_restore %}
+    <p class="small">This is a new install, so a backup can be loaded here. Set the <strong>same credential key</strong>
+        (<code>ENCRYPTION_KEY</code>) as the old server first, or the stored credentials will have to be entered again.
+        After the restore you sign in with an account from the backup.</p>
+    <form method="POST" action="{{ url_for('backup_restore') }}" enctype="multipart/form-data" autocomplete="off"
+          onsubmit="return confirm('Load this backup into the database?');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="mb-2"><input class="form-control" type="file" name="backup_file" accept=".zip,.swbackup" aria-label="Backup file" required></div>
+        <div class="mb-2"><input class="form-control" type="password" name="passphrase" placeholder="Passphrase (if the backup has one)" aria-label="Passphrase" autocomplete="off"></div>
+        <div class="form-check mb-3">
+            <input class="form-check-input" type="checkbox" name="ignore_key_mismatch" value="1" id="ikm">
+            <label class="form-check-label small" for="ikm">Restore even if the credential key differs (credential passwords must then be entered again)</label>
+        </div>
+        <button class="btn btn-warning"><i class="fas fa-upload me-1"></i> Restore</button>
+    </form>
+    {% else %}
+    <p class="small">This database already holds a configuration, so restoring is done on the server, with the app and
+        MCP server stopped:</p>
+    <pre class="small bg-body-tertiary p-2 rounded">python backup.py restore FILE --replace</pre>
+    <p class="small text-muted mb-0">On a new install the restore can be done on this page instead.</p>
+    {% endif %}
+    <hr>
+    <p class="small text-muted mb-1">Regular backups from the server (cron, systemd timer):</p>
+    <pre class="small bg-body-tertiary p-2 rounded mb-0">BACKUP_PASSPHRASE_FILE=… python backup.py export --out /backups</pre>
+</div></div>
+</div>
+</div>
+{% endblock %}

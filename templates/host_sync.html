@@ -1,0 +1,92 @@
+{% extends 'base.html' %}
+{% from '_hosts.html' import nav with context %}
+{% block title %}Sync hosts{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+    <h1 class="me-auto"><i class="fas fa-rotate me-2"></i> Sync</h1>
+    <form method="POST" action="{{ url_for('hosts_sync_run') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-primary"><i class="fas fa-play me-1"></i> Sync now</button>
+    </form>
+</div>
+<p class="lead mb-3">Re-checks the {{ enabled_hosts }} enabled host(s) with their own credential sets and searches your
+networks for new hosts. A sync <strong>changes nothing by itself</strong>: it lists new hosts, hosts not answering and OS
+changes, and you choose which to apply.</p>
+{{ nav('sync', nav) }}
+
+<div class="row g-3">
+<div class="col-lg-5">
+<form method="POST" class="card">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="card-header">Settings</div>
+    <div class="card-body">
+        <label class="form-label" for="frequency">Run on a schedule</label>
+        <div class="row g-2 mb-1">
+            <div class="col-4"><select class="form-select" id="frequency" name="frequency">
+                {% for f in ('off', 'daily', 'weekly') %}<option value="{{ f }}" {{ 'selected' if settings.frequency == f }}>{{ {'off': 'no (button only)', 'daily': 'daily', 'weekly': 'weekly'}[f] }}</option>{% endfor %}
+            </select></div>
+            <div class="col-4"><select class="form-select" name="weekday" aria-label="Day of the week">
+                {% for d in weekdays %}<option value="{{ loop.index0 }}" {{ 'selected' if settings.weekday == loop.index0 }}>{{ d }}</option>{% endfor %}
+            </select></div>
+            <div class="col-4"><select class="form-select" name="hour" aria-label="Hour (UTC)">
+                {% for h in range(24) %}<option value="{{ h }}" {{ 'selected' if settings.hour == h }}>{{ '%02d:00' % h }} UTC</option>{% endfor %}
+            </select></div>
+        </div>
+        <div class="form-text mb-3">The day is used for weekly syncs only.
+            {% if next_run %}Next scheduled sync: <strong>{{ next_run.strftime('%Y-%m-%d %H:%M') }} UTC</strong>.{% endif %}</div>
+
+        <fieldset class="mb-3">
+            <legend class="form-label fs-6">Search for new hosts in</legend>
+            <div class="form-check"><input class="form-check-input" type="radio" name="networks_mode" id="nets-all" value="all" {{ 'checked' if settings.networks == 'all' }}>
+                <label class="form-check-label" for="nets-all">all networks ({{ networks|length }})</label></div>
+            <div class="form-check"><input class="form-check-input" type="radio" name="networks_mode" id="nets-some" value="some" {{ 'checked' if settings.networks != 'all' }}>
+                <label class="form-check-label" for="nets-some">these networks:</label></div>
+            {% for n in networks %}
+            <div class="form-check ms-4"><input class="form-check-input" type="checkbox" name="network" id="net-{{ n.id }}" value="{{ n.id }}" {{ 'checked' if settings.networks != 'all' and n.id in settings.networks }}>
+                <label class="form-check-label" for="net-{{ n.id }}">{{ n.name }} <small class="text-muted">{{ n.ranges|replace('\n', ', ') }}</small></label></div>
+            {% else %}<p class="text-muted small ms-4 mb-0">No networks yet: <a href="{{ url_for('host_networks') }}">add one</a> to find new hosts.</p>{% endfor %}
+        </fieldset>
+
+        <label class="form-label" for="credential_set">Credential sets to try on new addresses</label>
+        <select class="form-select" id="credential_set" name="credential_set" multiple size="4">
+            {% for c in credential_sets %}<option value="{{ c.id }}" {{ 'selected' if c.id in settings.credential_set_ids }}>{{ c.username }}{% if c.description %} ({{ c.description }}){% endif %}</option>{% endfor %}
+        </select>
+        <div class="form-text mb-3">None chosen: networks are not searched, only the existing hosts are checked. Existing
+            hosts always use their own credential sets. Sets limited to tags are never tried on new addresses.</div>
+
+        <div class="row g-2">
+            <div class="col-6"><label class="form-label" for="port">SSH port for new addresses</label>
+                <input class="form-control" type="number" id="port" name="port" min="1" max="65535" value="{{ settings.port }}"></div>
+            <div class="col-6"><label class="form-label" for="concurrency">Parallel connections</label>
+                <input class="form-control" type="number" id="concurrency" name="concurrency" min="1" max="{{ max_concurrency }}" value="{{ settings.concurrency }}"></div>
+        </div>
+    </div>
+    <div class="card-footer"><button class="btn btn-primary">Save settings</button></div>
+</form>
+<p class="small text-muted mt-2">Protected and disabled hosts are not checked. Addresses outside ALLOWED_SCAN_NETWORKS are skipped.
+A sync does record when each host was last seen and which credential set worked, as any scan does.</p>
+</div>
+
+<div class="col-lg-7">
+<div class="card">
+    <div class="card-header">Recent syncs</div>
+    <div class="table-responsive"><table class="table table-sm table-striped mb-0 align-middle">
+        <thead><tr><th>#</th><th>Started (UTC)</th><th>How</th><th>Checked</th><th>Found</th><th>Status</th></tr></thead>
+        <tbody>
+        {% for r in runs %}{% set c = r.finding_counts() %}
+        <tr>
+            <td><a href="{{ url_for('hosts_sync_review', run_id=r.id) }}">{{ r.id }}</a></td>
+            <td class="text-nowrap"><small>{{ r.created_at.strftime('%Y-%m-%d %H:%M') if r.created_at }}</small></td>
+            <td><small>{{ 'scheduled' if r.trigger == 'schedule' else (r.created_by.username if r.created_by else 'button') }}</small></td>
+            <td><small>{{ r.host_count }} host(s){% if r.address_count %}, {{ r.address_count }} address(es){% endif %}</small></td>
+            <td><small>{% if r.findings %}{{ c.new }} new, {{ c.unreachable }} not answering, {{ c.os }} OS{% else %}—{% endif %}</small></td>
+            <td>{% set badge = {'running': 'info', 'review': 'warning text-dark', 'done': 'success', 'dismissed': 'secondary', 'superseded': 'secondary', 'failed': 'danger'} %}
+                <a class="badge bg-{{ badge.get(r.status, 'secondary') }} text-decoration-none" href="{{ url_for('hosts_sync_review', run_id=r.id) }}">{{ 'to review' if r.status == 'review' else r.status }}</a></td>
+        </tr>
+        {% else %}<tr><td colspan="6" class="text-muted p-3">No sync yet.</td></tr>{% endfor %}
+        </tbody>
+    </table></div>
+</div>
+</div>
+</div>
+{% endblock %}

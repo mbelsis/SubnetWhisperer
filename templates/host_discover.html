@@ -1,0 +1,43 @@
+{% extends 'base.html' %}
+{% from '_hosts.html' import nav with context %}
+{% block title %}Discover hosts{% endblock %}
+{% block content %}
+<h1><i class="fas fa-satellite-dish me-2"></i> Discover hosts</h1>
+{{ nav('discover', nav) }}
+<p class="text-muted">Discovery logs in to every address with your credential sets (in priority order), reads the
+hostname and operating system, and <strong>runs no other commands</strong>. You then choose which of the servers it
+found to add. Hosts already in the list are updated (OS, hostname, last seen).</p>
+{% if not credential_sets %}
+<div class="alert alert-info">Add a <a href="{{ url_for('credentials') }}">credential set</a> first.</div>
+{% else %}
+<form method="POST" class="card mb-4"><div class="card-body row g-3">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="col-md-6"><label class="form-label" for="targets">Subnets, ranges or addresses</label>
+        <textarea class="form-control" id="targets" name="targets" rows="4" placeholder="10.20.0.0/24&#10;10.21.0.10-10.21.0.50"></textarea>
+        {% if networks %}<div class="mt-2"><span class="form-label d-block">…and/or your networks</span>
+            {% for n in networks %}<div class="form-check form-check-inline"><input class="form-check-input" type="checkbox" name="network" value="{{ n.id }}" id="n{{ n.id }}"><label class="form-check-label" for="n{{ n.id }}">{{ n.name }}</label></div>{% endfor %}</div>{% endif %}
+    </div>
+    <div class="col-md-6"><span class="form-label d-block">Credential sets to try</span>
+        {% for c in credential_sets %}<div class="form-check"><input class="form-check-input" type="checkbox" name="credential_set" value="{{ c.id }}" id="c{{ c.id }}" {{ 'checked' if loop.first }}>
+            <label class="form-check-label" for="c{{ c.id }}">{{ c.username }}{% if c.description %} ({{ c.description }}){% endif %}</label></div>{% endfor %}
+        <div class="form-text">The set that logs in is saved with the host. Sets limited to tags are only tried on
+            addresses that are already hosts with one of those tags.</div>
+        <div class="row g-2 mt-2">
+            <div class="col-6"><label class="form-label" for="dport">SSH port</label><input class="form-control" type="number" id="dport" name="port" min="1" max="65535" value="22"></div>
+            <div class="col-6"><label class="form-label" for="dconc">Parallel connections</label><input class="form-control" type="number" id="dconc" name="concurrency" min="1" max="{{ max_concurrency }}" value="20"></div>
+        </div>
+    </div>
+    <div class="col-12"><button class="btn btn-primary"><i class="fas fa-play me-1"></i> Start discovery</button></div>
+</div></form>
+{% endif %}
+
+<h2 class="h5">Import from an earlier scan</h2>
+<p class="text-muted small">Any scan with "collect server info" can be imported, not only discoveries.</p>
+<div class="card"><div class="table-responsive"><table class="table table-sm table-striped mb-0">
+    <thead><tr><th>Scan</th><th>Started (UTC)</th><th>Status</th><th>Addresses</th><th>Logged in</th><th></th></tr></thead>
+    <tbody>{% for s, ok in recent %}
+    <tr><td>{{ s.id }}</td><td>{{ s.created_at.strftime('%Y-%m-%d %H:%M') if s.created_at }}</td><td>{{ s.status }}</td><td>{{ s.total_ips }}</td><td>{{ ok }}</td>
+        <td>{% if ok %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('hosts_discover_result', scan_id=s.id) }}">Review and import</a>{% endif %}</td></tr>
+    {% else %}<tr><td colspan="6" class="text-muted">No scans yet.</td></tr>{% endfor %}</tbody>
+</table></div></div>
+{% endblock %}

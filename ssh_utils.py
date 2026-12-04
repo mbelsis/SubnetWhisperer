@@ -15,7 +15,7 @@ from sqlalchemy import update as sa_update
 from paramiko.hostkeys import HostKeys, HostKeyEntry
 
 from app import app, db
-from models import (ScanResult, ScanSession, CredentialSet,  # noqa: F401 (re-exported)
+from models import (ScanResult, ScanSession, CredentialSet, Host,  # noqa: F401 (re-exported)
                     fail_stale_scan_sessions, is_scan_stale, SCAN_STALE_AFTER)
 from encryption_utils import decrypt_data, DecryptionError
 from security_utils import (
@@ -313,7 +313,7 @@ def check_sudo(client, sudo_password=None):
     return res['exit_status'] == 0, True
 
 
-def collect_server_info(ssh_client, detailed=False, has_sudo=False, sudo_password=None):
+def collect_server_info(ssh_client, detailed=False, has_sudo=False, sudo_password=None, root=None):
     """Collect server information using SSH client
 
     Args:
@@ -335,6 +335,9 @@ def collect_server_info(ssh_client, detailed=False, has_sudo=False, sudo_passwor
         """Run a root-only command through sudo when available, else as the login user."""
         if not has_sudo:
             return run(cmd)
+        if root is not None:  # a privilege method other than sudo (privilege.Root)
+            res = root.run(cmd, timeout=SSH_INFO_COMMAND_TIMEOUT)
+            return mask_command_output(res['stdout']).strip()
         wrapped = shlex.quote(cmd)
         if sudo_password:
             res = run_command(ssh_client, f"{SUDO_STDIN_PREFIX} sh -c {wrapped}",
@@ -437,13 +440,15 @@ def _credential_to_dict(cred):
             getattr(cred, 'private_key_passphrase_encrypted', None), 'key passphrase', errors),
         'sudo_password': _decrypt_field(cred.sudo_password_encrypted, 'sudo password', errors),
         'allowed_networks': parse_network_list(getattr(cred, 'allowed_networks', None)),
+        'privilege_method': getattr(cred, 'privilege_method', None) or 'sudo',
     }
     data['error'] = "; ".join(errors) if errors else None
     return data
 
 
-def load_credential_sets(credential_set_ids):
-    """Load credential sets by id into plain dicts, sorted by priority (highest first).
+def load_credential_sets(credential_set_ids, keep_order=False):
+    """Load credential sets by id into plain dicts, sorted by priority (highest first), or in
+    the order given when keep_order is true (a host's own list).
 
     Must be called inside an app context.
     """
@@ -455,6 +460,9 @@ def load_credential_sets(credential_set_ids):
     for missing in sorted(set(ids) - found):
         logger.warning("Credential set %s no longer exists", missing)
     dicts = [_credential_to_dict(c) for c in creds]
+    if keep_order:
+        position = {cred_id: i for i, cred_id in reversed(list(enumerate(ids)))}
+        return sorted(dicts, key=lambda c: position[c['id']])
     return sorted(dicts, key=lambda c: c['priority'], reverse=True)
 
 
@@ -525,8 +533,12 @@ def _try_connect(ip, port, attempts, auth_errors):
 # Per-host scan
 # ---------------------------------------------------------------------------
 
-def _scan_host(ip, port, attempts, sudo_password, commands, collect_info, collect_detailed_info):
-    """Do all network I/O for one host. Returns a dict of ScanResult fields."""
+def _scan_host(ip, port, attempts, sudo_password, commands, collect_info, collect_detailed_info, denied=None):
+    """Do all network I/O for one host. Returns a dict of ScanResult fields.
+
+    denied: (commands, paths) of the deny policy for scans on this host; matching commands
+    are not run and are reported as blocked.
+    """
     fields = {'status_code': 'failed', 'ssh_status': False, 'sudo_status': False,
               'command_status': False, 'command_output': None, 'server_info': None,
               'error_message': None}
@@ -550,6 +562,7 @@ def _scan_host(ip, port, attempts, sudo_password, commands, collect_info, collec
             return fields
 
         fields['ssh_status'] = True
+        fields['credential_set_id'] = cred.get('id')
         for secret_field in ('password', 'private_key_passphrase'):
             if cred.get(secret_field):
                 secrets.append(cred[secret_field])
@@ -557,12 +570,16 @@ def _scan_host(ip, port, attempts, sudo_password, commands, collect_info, collec
         if sudo_pw:
             secrets.append(sudo_pw)
 
+        import privilege
+        method = privilege.normalize(cred.get('privilege_method'))
+        root = privilege.Root(client, method, sudo_pw)
         needs_password = False
         if commands or collect_info:
             try:
-                fields['sudo_status'], needs_password = check_sudo(client, sudo_pw)
+                root.check()
+                fields['sudo_status'], needs_password = root.available, root.needs_password
             except Exception as e:
-                logger.warning("Sudo check failed for %s: %s", ip, scrub(str(e)))
+                logger.warning("Root access check failed for %s: %s", ip, scrub(str(e)))
 
         if commands:
 
@@ -570,6 +587,11 @@ def _scan_host(ip, port, attempts, sudo_password, commands, collect_info, collec
             command_output = []
             all_ok = True
             for cmd, (is_safe, reason) in zip(commands, validation):
+                if is_safe and denied and (denied[0] or denied[1]):
+                    from agent_actions import check_command_policy
+                    policy_reason = check_command_policy(cmd, denied[0], denied[1])
+                    if policy_reason:
+                        is_safe, reason = False, f"deny policy: {policy_reason}"
                 if not is_safe:
                     command_output.append({
                         'command': mask_sensitive_data(cmd), 'exit_status': -2, 'stdout': '',
@@ -578,8 +600,21 @@ def _scan_host(ip, port, attempts, sudo_password, commands, collect_info, collec
                     })
                     all_ok = False
                     continue
+                note = None
                 try:
-                    if cmd.startswith('sudo ') and sudo_pw and needs_password:
+                    if cmd.startswith('sudo ') and method != 'sudo':
+                        # Another privilege method: run the rest of the line as root its way
+                        rest = cmd[len('sudo '):].lstrip()
+                        if method == 'none':
+                            res, note = run_command(client, rest), 'ran without root: ' + privilege.NO_ROOT
+                        elif rest.startswith('-'):
+                            raise ValueError(f'sudo options need the sudo privilege method (this credential '
+                                             f'set uses {method})')
+                        elif not root.available:
+                            raise PermissionError(root.reason or 'root access failed')
+                        else:
+                            res = root.run(rest)
+                    elif cmd.startswith('sudo ') and sudo_pw and needs_password:
                         res = run_command(client, _sudo_wrap(cmd), stdin_data=sudo_pw + "\n")
                     else:
                         res = run_command(client, cmd)
@@ -591,6 +626,9 @@ def _scan_host(ip, port, attempts, sudo_password, commands, collect_info, collec
                         'success': res['exit_status'] == 0,
                         'security_blocked': False,
                     }
+                    if note:
+                        entry['note'] = note
+                        entry['stderr'] = f"[{note}]\n" + (entry['stderr'] or '')
                 except Exception as e:
                     entry = {'command': mask_sensitive_data(cmd), 'exit_status': -1, 'stdout': '',
                              'stderr': scrub(str(e)), 'success': False, 'security_blocked': False}
@@ -603,7 +641,8 @@ def _scan_host(ip, port, attempts, sudo_password, commands, collect_info, collec
         if collect_info:
             info = collect_server_info(client, detailed=collect_detailed_info,
                                        has_sudo=bool(fields['sudo_status']),
-                                       sudo_password=sudo_pw if needs_password else None)
+                                       sudo_password=sudo_pw if needs_password else None,
+                                       root=root if method != 'sudo' else None)
 
             def clean(data):
                 if isinstance(data, dict):
@@ -666,7 +705,7 @@ def execute_ssh_commands(ip, username, password=None, private_key=None, sudo_pas
                          commands=None, collect_info=False, collect_detailed_info=False,
                          scan_session_id=None, credential_sets=None, port=22,
                          credential_set_ids=None, private_key_passphrase=None,
-                         initiated_by=None):
+                         initiated_by=None, keep_order=False, host_id=None):
     """
     Scan one host: connect, run commands, collect info, and store a ScanResult.
 
@@ -676,6 +715,10 @@ def execute_ssh_commands(ip, username, password=None, private_key=None, sudo_pas
             priority, error), tried before username/password/private_key.
         credential_set_ids: optional list of CredentialSet ids; they are
             loaded and decrypted here, inside this thread's app context.
+        keep_order: try credential_set_ids in the given order (a host's own list)
+            instead of by priority.
+        host_id: the Host Repository host this address belongs to; on success its
+            last-seen time and last working credential set are updated.
 
     Returns a dict with the stored result fields (including 'status_code').
     """
@@ -683,7 +726,7 @@ def execute_ssh_commands(ip, username, password=None, private_key=None, sudo_pas
     port = int(port or 22)
 
     with app.app_context():
-        result = ScanResult(scan_session_id=scan_session_id, ip_address=ip, status_code='pending')
+        result = ScanResult(scan_session_id=scan_session_id, ip_address=ip, status_code='pending', host_id=host_id)
         db.session.add(result)
         db.session.commit()
         result_id = result.id
@@ -692,29 +735,67 @@ def execute_ssh_commands(ip, username, password=None, private_key=None, sudo_pas
         load_error = None
         try:
             if credential_set_ids:
-                credentials.extend(load_credential_sets(credential_set_ids))
+                credentials.extend(load_credential_sets(credential_set_ids, keep_order=keep_order))
         except Exception as e:
             load_error = f"Could not load credential sets: {mask_sensitive_data(str(e))}"
             logger.error(load_error)
         for cred in credential_sets or []:
             credentials.append(cred if isinstance(cred, dict) else _credential_to_dict(cred))
-        credentials.sort(key=lambda c: c.get('priority') or 0, reverse=True)
+        if not keep_order:
+            credentials.sort(key=lambda c: c.get('priority') or 0, reverse=True)
+        # Credential sets limited to tags are only sent to repository hosts with one of those tags
+        try:
+            import host_repository
+            credentials, skipped = host_repository.filter_credentials(
+                credentials, host_repository.target_tag_ids(host_id, ip, port))
+        except Exception as e:
+            logger.error("Could not check credential set tags for %s: %s", ip, e)
+            credentials, skipped = [c for c in credentials if not c.get('id')], [
+                "Skipped saved credential sets: could not check which hosts they are allowed on"]
+        if skipped:
+            note = "; ".join(skipped)
+            load_error = note + ("; " + load_error if load_error else "")
+
+        # Protected hosts are never contacted; the deny policy for scans applies per host
+        protected, denied = [], ([], [])
+        try:
+            import host_repository
+            target_id = host_repository.resolve_target_host_id(host_id, ip, port)
+            protected = host_repository.protecting_tags(target_id)
+            if commands and not protected:
+                denied = host_repository.policy_for(host_repository.load_policy('scans'), target_id,
+                                                    host_repository.target_tag_ids(host_id=target_id))
+        except Exception as e:
+            logger.error("Could not check protection and deny policy for %s: %s", ip, e)
+            protected = ['(could not be checked)']
 
     # Network I/O happens outside the app context so no DB connection is held.
     try:
-        fields = _scan_host(ip, port, _attempt_list(username, password, private_key, credentials,
-                                                    private_key_passphrase),
-                            sudo_password, commands, collect_info, collect_detailed_info)
+        if protected:
+            fields = {'status_code': 'failed', 'ssh_status': False,
+                      'error_message': f"Not contacted: the host is protected (tag {', '.join(protected)})"}
+            load_error = None
+        else:
+            fields = _scan_host(ip, port, _attempt_list(username, password, private_key, credentials,
+                                                        private_key_passphrase),
+                                sudo_password, commands, collect_info, collect_detailed_info, denied)
     except Exception as e:  # defensive: _scan_host already catches errors
         fields = {'status_code': 'failed', 'error_message': f"Error: {mask_sensitive_data(str(e))}"}
     if load_error and fields.get('status_code') != 'success':
         fields['error_message'] = load_error + ("; " + fields['error_message'] if fields.get('error_message') else "")
     fields['execution_time'] = time.time() - start_time
+    fields['port'] = port
 
     with app.app_context():
         result = db.session.get(ScanResult, result_id)
         for key, value in fields.items():
             setattr(result, key, value)
+        if host_id and fields.get('status_code') == 'success':
+            host = db.session.get(Host, host_id)
+            if host is not None:
+                host.last_seen_at = datetime.utcnow()
+                if fields.get('credential_set_id'):
+                    host.last_credential_set_id = fields['credential_set_id']
         db.session.commit()
 
     _log_host_result(scan_session_id, ip, port, initiated_by, fields)
@@ -728,6 +809,10 @@ def start_scan_session(scan_session_id, ip_addresses, username, password=None, p
                        private_key_passphrase=None, initiated_by=None):
     """
     Start a scan in a background thread and return the started threading.Thread.
+
+    ip_addresses: addresses, or dicts {'address', 'port', 'credential_set_ids', 'host_id'}
+    for Host Repository hosts: each is reached on its own port and tries its own
+    credential sets in the given order (then the typed-in credentials, if any).
 
     Works from a request or from the scheduler thread: the worker pushes its
     own app context. The session's final status is always set in a finally
@@ -771,11 +856,20 @@ def start_scan_session(scan_session_id, ip_addresses, username, password=None, p
 
                 def submit_more():
                     while len(pending) < max_pending:
-                        ip = next(ip_iter, None)
-                        if ip is None:
+                        target = next(ip_iter, None)
+                        if target is None:
                             return
+                        if isinstance(target, dict):
+                            pending.add(executor.submit(
+                                execute_ssh_commands, target['address'], username, password, private_key,
+                                sudo_password, commands, do_collect, collect_detailed_info,
+                                scan_session_id, None, target.get('port') or port,
+                                target.get('credential_set_ids', cred_ids),
+                                private_key_passphrase=private_key_passphrase, initiated_by=initiated_by,
+                                keep_order='credential_set_ids' in target, host_id=target.get('host_id')))
+                            continue
                         pending.add(executor.submit(
-                            execute_ssh_commands, ip, username, password, private_key,
+                            execute_ssh_commands, target, username, password, private_key,
                             sudo_password, commands, do_collect, collect_detailed_info,
                             scan_session_id, None, port, cred_ids,
                             private_key_passphrase=private_key_passphrase,

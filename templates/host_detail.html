@@ -1,0 +1,131 @@
+{% extends 'base.html' %}
+{% from '_hosts.html' import tag_badge, nav with context %}
+{% block title %}Host {{ host.name }}{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+    <h1 class="me-2"><i class="fas fa-server me-2"></i> {{ host.name }}</h1>
+    {% if host.enabled %}<span class="badge bg-success fs-6">enabled</span>{% else %}<span class="badge bg-secondary fs-6">disabled</span>{% endif %}
+    <a class="btn btn-outline-secondary ms-auto" href="{{ url_for('hosts_list') }}">Back to hosts</a>
+</div>
+{{ nav('hosts', nav) }}
+{% if blocked_creds %}
+<div class="alert alert-warning"><i class="fas fa-triangle-exclamation me-1"></i> Credential set{{ 's' if blocked_creds|length != 1 }}
+    <strong>{{ blocked_creds|join(', ') }}</strong> {{ 'are' if blocked_creds|length != 1 else 'is' }} limited to tags this host does not have, so
+    scans and agents will not use {{ 'them' if blocked_creds|length != 1 else 'it' }} here. Add one of the tags, or change the host's credential sets.</div>
+{% endif %}
+<div class="row">
+<div class="col-lg-7 mb-4">
+    <div class="card mb-4">
+        <div class="card-header">Details</div>
+        <div class="card-body">
+            <dl class="row mb-0">
+                <dt class="col-sm-4">Address</dt><dd class="col-sm-8">{{ host.address }}, SSH port {{ host.port }}</dd>
+                <dt class="col-sm-4">Operating system</dt><dd class="col-sm-8">{{ host.os_name or 'unknown (discover the host to fill it in)' }}</dd>
+                {% if host.discovered_hostname %}<dt class="col-sm-4">Hostname</dt><dd class="col-sm-8">{{ host.discovered_hostname }}</dd>{% endif %}
+                <dt class="col-sm-4">Last seen (UTC)</dt><dd class="col-sm-8">{{ host.last_seen_at.strftime('%Y-%m-%d %H:%M') if host.last_seen_at else '—' }}</dd>
+                {% if current_user.is_admin %}<dt class="col-sm-4">Credential sets</dt><dd class="col-sm-8">{% for c in host_cred_objs %}{{ loop.index }}. {{ c.username }}{% if c.description %} ({{ c.description }}){% endif %}{% if c.id == host.last_credential_set_id %} <span class="badge bg-success">worked last</span>{% endif %}{{ '<br>'|safe if not loop.last }}{% endfor %}</dd>{% endif %}
+                <dt class="col-sm-4">Description</dt><dd class="col-sm-8">{{ host.description or '—' }}</dd>
+                <dt class="col-sm-4">Added (UTC)</dt><dd class="col-sm-8">{{ host.created_at.strftime('%Y-%m-%d %H:%M') if host.created_at else '—' }}</dd>
+            </dl>
+        </div>
+    </div>
+
+    <div class="card mb-4">
+        <div class="card-header">Tags</div>
+        <div class="card-body">
+            {% for t, source in host_tag_list %}
+            <span class="d-inline-flex align-items-center me-2 mb-2">{{ tag_badge(t, source) }}
+                {% if current_user.is_admin %}
+                <form method="POST" action="{{ url_for('host_tag_remove', host_id=host.id, tag_id=t.id) }}" class="d-inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button class="btn btn-link btn-sm p-0 text-danger" title="Remove tag {{ t.name }}" aria-label="Remove tag {{ t.name }}"><i class="fas fa-xmark"></i></button>
+                </form>{% endif %}</span>
+            {% else %}<p class="text-muted">No tags.</p>{% endfor %}
+            {% if current_user.is_admin %}
+            <form method="POST" action="{{ url_for('host_tag_add', host_id=host.id) }}" class="d-flex gap-2 mt-2" style="max-width: 420px">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input class="form-control form-control-sm" name="tag_name" list="all-tags" placeholder="add a tag, e.g. web" aria-label="Tag name" required>
+                <datalist id="all-tags">{% for t in all_tags %}<option value="{{ t.name }}">{% endfor %}</datalist>
+                <button class="btn btn-sm btn-outline-primary text-nowrap">Add tag</button>
+            </form>
+            <div class="form-text">Outlined tags are set automatically (from a network or the OS). A new name creates the tag.</div>
+            {% endif %}
+        </div>
+    </div>
+
+    {% if current_user.is_admin %}
+    <div class="card mb-4">
+        <div class="card-header">Edit</div>
+        <div class="card-body">
+            <form method="POST" action="{{ url_for('agent_host_edit', host_id=host.id) }}" class="row g-3">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="keep_tags" value="1">
+                <div class="col-md-4"><label class="form-label" for="hname">Name</label>
+                    <input class="form-control" id="hname" name="name" required maxlength="64" value="{{ host.name }}"></div>
+                <div class="col-md-5"><label class="form-label" for="haddr">IP address</label>
+                    <input class="form-control" id="haddr" name="address" required value="{{ host.address }}"></div>
+                <div class="col-md-3"><label class="form-label" for="hport">SSH port</label>
+                    <input class="form-control" id="hport" name="port" type="number" min="1" max="65535" value="{{ host.port }}"></div>
+                <div class="col-12"><span class="form-label d-block">Credential sets, in the order to try</span>
+                    <div class="row g-2">
+                    {% for n in range(4) %}
+                    <div class="col-md-3">
+                        <select class="form-select form-select-sm" name="credential_set_ids" aria-label="Credential set {{ n + 1 }}" {{ 'required' if n == 0 }}>
+                            {% if n > 0 %}<option value="">{{ ['', '2nd: none', '3rd: none', '4th: none'][n] }}</option>{% endif %}
+                            {% for c in credential_sets %}<option value="{{ c.id }}" {{ 'selected' if host_creds|length > n and host_creds[n] == c.id }}>{{ n + 1 }}. {{ c.username }}{% if c.description %} ({{ c.description }}){% endif %}</option>{% endfor %}
+                        </select>
+                    </div>
+                    {% endfor %}
+                    </div>
+                    <div class="form-text">Scans and agents try them in this order, starting with the one that worked last time{% if last_cred %} (now: {{ last_cred }}){% endif %}. Useful for a personal account plus a break-glass account.</div></div>
+                <div class="col-md-6"><div class="form-check mt-md-4">
+                    <input class="form-check-input" type="checkbox" name="enabled" id="henabled" {{ 'checked' if host.enabled }}>
+                    <label class="form-check-label" for="henabled">Enabled</label></div></div>
+                <div class="col-12"><label class="form-label" for="hdesc">Description (shown to AI agents)</label>
+                    <input class="form-control" id="hdesc" name="description" maxlength="255" value="{{ host.description or '' }}"></div>
+                <div class="col-12 d-flex gap-2"><button class="btn btn-primary">Save</button></div>
+            </form>
+            <form method="POST" action="{{ url_for('agent_host_delete', host_id=host.id) }}" class="mt-3" onsubmit="return confirm('Delete host {{ host.name }}? Its past runs stay in the activity log.');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button class="btn btn-outline-danger btn-sm">Delete host</button>
+            </form>
+        </div>
+    </div>
+    {% endif %}
+</div>
+
+{% if current_user.is_admin %}
+<div class="col-lg-5 mb-4">
+    <div class="card mb-4">
+        <div class="card-header">Which AI agents can reach it</div>
+        <div class="card-body">
+            {% for agent, items in reach %}
+            <p class="mb-1"><strong>{{ agent }}</strong></p>
+            <p class="small mb-3">{% for action, tag in items %}<code>{{ action }}</code> <span class="text-muted">(via {{ tag }})</span>{{ ', ' if not loop.last }}{% endfor %}</p>
+            {% else %}<p class="text-muted mb-0">No agent has a grant on any of this host's tags.</p>{% endfor %}
+        </div>
+    </div>
+    <div class="card mb-4">
+        <div class="card-header">Recent agent runs</div>
+        <ul class="list-group list-group-flush">
+            {% for r in runs %}
+            <li class="list-group-item small"><a href="{{ url_for('agent_run_detail', run_id=r.id) }}">{{ r.action_name }}</a> by {{ r.agent_name }}
+                <span class="badge bg-{{ 'success' if r.status == 'succeeded' else 'secondary' }}">{{ r.status }}</span>
+                <span class="text-muted">{{ r.requested_at.strftime('%Y-%m-%d %H:%M') if r.requested_at }}</span></li>
+            {% else %}<li class="list-group-item text-muted small">None yet.</li>{% endfor %}
+        </ul>
+    </div>
+    <div class="card">
+        <div class="card-header">Recent scans of its address</div>
+        <ul class="list-group list-group-flush">
+            {% for result, scan in scans %}
+            <li class="list-group-item small"><a href="{{ url_for('scan_results', scan_id=scan.id) }}">Scan {{ scan.id }}</a>
+                <span class="badge bg-{{ 'success' if result.status_code == 'success' else 'secondary' }}">{{ result.status_code }}</span>
+                <span class="text-muted">{{ result.created_at.strftime('%Y-%m-%d %H:%M') if result.created_at }}</span></li>
+            {% else %}<li class="list-group-item text-muted small">None yet.</li>{% endfor %}
+        </ul>
+    </div>
+</div>
+{% endif %}
+</div>
+{% endblock %}

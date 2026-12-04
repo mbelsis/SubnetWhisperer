@@ -1,0 +1,87 @@
+{% extends 'base.html' %}
+{% from '_hosts.html' import nav with context %}
+{% block title %}Sync {{ run.id }}{% endblock %}
+{% block content %}
+<h1><i class="fas fa-rotate me-2"></i> Sync {{ run.id }}</h1>
+{{ nav('sync', nav) }}
+<p class="text-muted">
+    {{ 'Scheduled' if run.trigger == 'schedule' else 'Started by ' ~ (run.created_by.username if run.created_by else '?') }},
+    {{ run.created_at.strftime('%Y-%m-%d %H:%M') if run.created_at }} UTC:
+    {{ run.host_count }} host(s) checked{% if run.address_count %}, {{ run.address_count }} network address(es) searched{% endif %}.
+    {% if session %}<a href="{{ url_for('scan_results', scan_id=session.id) }}">Full scan results</a>.{% endif %}
+</p>
+{% if run.note %}<div class="alert alert-secondary small">{{ run.note }}</div>{% endif %}
+
+{% if run.status == 'running' %}
+<div class="alert alert-info"><i class="fas fa-spinner fa-spin me-1"></i> Still running: {{ done }} of {{ session.total_ips if session else '?' }} checked. This page refreshes every 5 seconds.</div>
+{% elif run.status == 'failed' %}
+<div class="alert alert-danger">The sync scan failed. See the full scan results, then try again.</div>
+{% elif run.status == 'done' and not run.reviewed_at %}
+<div class="alert alert-success">Nothing to review: every host answered, no new hosts, no OS changes.</div>
+{% elif run.status in ('done', 'dismissed') %}
+<div class="alert alert-secondary">{{ 'Applied' if run.status == 'done' else 'Dismissed' }} by {{ run.reviewed_by.username if run.reviewed_by else '?' }} at {{ run.reviewed_at.strftime('%Y-%m-%d %H:%M') }} UTC. The findings are kept below for reference.</div>
+{% elif run.status == 'superseded' %}
+<div class="alert alert-secondary">A newer sync replaced this review. <a href="{{ url_for('hosts_sync') }}">See the latest</a>.</div>
+{% endif %}
+
+{% set open = run.status == 'review' %}
+{% if found.new or found.os or found.unreachable %}
+<form method="POST">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+    {% if found.unreachable %}
+    <h2 class="h5 mt-3">Not answering <span class="badge bg-secondary">{{ found.unreachable|length }}</span></h2>
+    <p class="small text-muted mb-2">Tick hosts to <strong>disable</strong> them (they stay in the repository; scans, schedules and agents skip them until enabled again).</p>
+    <div class="card mb-3"><div class="table-responsive"><table class="table table-sm table-striped mb-0 align-middle">
+        <thead><tr><th style="width:2rem"></th><th>Host</th><th>Address</th><th>Problem</th><th>Last seen (UTC)</th></tr></thead>
+        <tbody>{% for u in found.unreachable %}
+        <tr><td><input class="form-check-input" type="checkbox" name="disable" value="{{ u.host_id }}" {{ 'disabled' if not open }} aria-label="Disable {{ u.name }}"></td>
+            <td><a href="{{ url_for('host_detail', host_id=u.host_id) }}">{{ u.name }}</a></td><td>{{ u.address }}</td>
+            <td><span class="badge bg-{{ 'danger' if u.kind == 'no answer' else 'warning text-dark' }}">{{ u.kind }}</span> <small class="text-muted">{{ u.error }}</small></td>
+            <td><small>{{ u.last_seen[:16]|replace('T', ' ') if u.last_seen else 'never' }}</small></td></tr>
+        {% endfor %}</tbody>
+    </table></div></div>
+    {% endif %}
+
+    {% if found.os %}
+    <h2 class="h5 mt-3">OS changes <span class="badge bg-secondary">{{ found.os|length }}</span></h2>
+    <p class="small text-muted mb-2">Tick to update the host's OS and its OS tag (agent grants on OS tags follow).</p>
+    <div class="card mb-3"><div class="table-responsive"><table class="table table-sm table-striped mb-0 align-middle">
+        <thead><tr><th style="width:2rem"></th><th>Host</th><th>Saved OS</th><th>Found</th></tr></thead>
+        <tbody>{% for o in found.os %}
+        <tr><td><input class="form-check-input" type="checkbox" name="os" value="{{ o.host_id }}" {{ 'checked' if open else 'disabled' }} aria-label="Update OS of {{ o.name }}"></td>
+            <td><a href="{{ url_for('host_detail', host_id=o.host_id) }}">{{ o.name }}</a></td>
+            <td><small>{{ o.old or 'unknown' }}</small></td>
+            <td><small>{{ o.new }}</small>{% if o.os_tag %} <span class="badge tag-badge tag-os">{{ o.os_tag }}</span>{% endif %}</td></tr>
+        {% endfor %}</tbody>
+    </table></div></div>
+    {% endif %}
+
+    {% if found.new %}
+    <h2 class="h5 mt-3">New hosts <span class="badge bg-secondary">{{ found.new|length }}</span></h2>
+    <p class="small text-muted mb-2">Tick to add them to the repository, with the credential set that logged in. New hosts get no agent grants unless a tag gives them some.</p>
+    <div class="card mb-2"><div class="table-responsive"><table class="table table-sm table-striped mb-0 align-middle">
+        <thead><tr><th style="width:2rem"></th><th>Name</th><th>Address</th><th>Hostname</th><th>OS</th><th>Credential set</th><th>root</th></tr></thead>
+        <tbody>{% for r in found.new %}
+        <tr><td><input class="form-check-input" type="checkbox" name="new" value="{{ r.address }}" {{ 'checked' if open else 'disabled' }} aria-label="Add {{ r.address }}"></td>
+            <td>{{ r.name }}</td><td>{{ r.address }}{% if r.port != 22 %}:{{ r.port }}{% endif %}</td><td><small>{{ r.hostname or '' }}</small></td>
+            <td><small>{{ r.os_name or '?' }}</small>{% if r.os_tag %} <span class="badge tag-badge tag-os">{{ r.os_tag }}</span>{% endif %}</td>
+            <td><small>{{ r.credential_label or '' }}</small></td><td>{{ 'yes' if r.sudo else 'no' }}</td></tr>
+        {% endfor %}</tbody>
+    </table></div></div>
+    {% if open %}<div class="mb-3" style="max-width: 30rem"><label class="form-label" for="extra">Also tag the new hosts with</label>
+        <input class="form-control" id="extra" name="extra_tags" placeholder="e.g. new web"></div>{% endif %}
+    {% endif %}
+
+    {% if open %}
+    <div class="d-flex gap-2">
+        <button class="btn btn-primary" onclick="return confirm('Apply the ticked changes?');">Apply ticked changes</button>
+        <button class="btn btn-outline-secondary" name="dismiss" value="1" onclick="return confirm('Dismiss this review without changing anything?');">Dismiss all</button>
+    </div>
+    {% endif %}
+</form>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+{% if run.status == 'running' %}<script>setTimeout(() => window.location.reload(), 5000);</script>{% endif %}
+{% endblock %}

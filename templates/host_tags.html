@@ -1,0 +1,79 @@
+{% extends 'base.html' %}
+{% from '_hosts.html' import tag_badge, nav with context %}
+{% block title %}Tags{% endblock %}
+{% block content %}
+<h1><i class="fas fa-tags me-2"></i> Tags</h1>
+{{ nav('tags', nav) }}
+<div class="card mb-4"><div class="card-body">
+    <p class="mb-2">Tags organise hosts, and say <strong>which hosts</strong> a permission covers: AI agent grants and
+    deny-policy rules are given on tags. There are three kinds:</p>
+    <ul class="mb-0">
+        <li>{{ tag_badge({'name': 'web', 'kind': 'custom', 'colour': None, 'description': None}, link=False) }} <strong>your tags</strong>: you create them and put them on hosts (one by one or in bulk from the Hosts list), e.g. <code>web</code>, <code>db</code>, <code>pci</code>, <code>dont-touch</code>.</li>
+        <li>{{ tag_badge({'name': 'office-vlan', 'kind': 'network', 'colour': None, 'description': None}, 'network', link=False) }} <strong>network tags</strong>: set automatically on every host whose address is inside a <a href="{{ url_for('host_networks') if current_user.is_admin else '#' }}">network</a>.</li>
+        <li>{{ tag_badge({'name': 'ubuntu-24.04', 'kind': 'os', 'colour': None, 'description': None}, 'os', link=False) }} <strong>OS tags</strong>: set automatically from the operating system that discovery finds.</li>
+    </ul>
+    <p class="mb-0 mt-2"><i class="fas fa-shield-halved me-1"></i> Any tag can be <strong>protected</strong> (shield button): its hosts are then out of reach of scans, schedules and AI agents.</p>
+</div></div>
+
+{% if current_user.is_admin %}
+<div class="card mb-4"><div class="card-header">New tag</div><div class="card-body">
+    <form method="POST" action="{{ url_for('host_tags') }}" class="row g-2 align-items-end">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="col-md-3"><label class="form-label" for="tname">Name</label>
+            <input class="form-control" id="tname" name="name" required maxlength="64" placeholder="e.g. web"></div>
+        <div class="col-md-5"><label class="form-label" for="tdesc">Description</label>
+            <input class="form-control" id="tdesc" name="description" maxlength="255" placeholder="e.g. Public web servers"></div>
+        <div class="col-md-2"><label class="form-label" for="tcol">Colour</label>
+            <select class="form-select" id="tcol" name="colour"><option value="">default</option>
+                {% for c in colours %}<option value="{{ c }}" style="background-color: {{ c }}; color: #fff">{{ c }}</option>{% endfor %}</select></div>
+        <div class="col-md-2 d-grid"><button class="btn btn-primary">Add tag</button></div>
+        <div class="col-12 form-text">Lowercase letters, digits, ".", "-" and "_". You can also create a tag just by typing a new name when tagging hosts.</div>
+    </form>
+</div></div>
+{% endif %}
+
+{% for kind, label in (('custom', 'Your tags'), ('network', 'Network tags'), ('os', 'OS tags')) %}
+{% set group = tags|selectattr('kind', 'equalto', kind)|list %}
+<h2 class="h5 mt-4">{{ label }} <span class="badge bg-secondary">{{ group|length }}</span></h2>
+{% if group %}
+<div class="card"><div class="table-responsive"><table class="table table-sm table-striped mb-0 align-middle">
+    <thead><tr><th>Tag</th><th>Hosts</th><th>Description</th>{% if current_user.is_admin %}<th>Used by</th><th></th>{% endif %}</tr></thead>
+    <tbody>
+    {% for t in group %}
+    <tr>
+        <td>{{ tag_badge(t, 'manual' if kind == 'custom' else kind) }}</td>
+        <td><a href="{{ url_for('hosts_list', tag=t.name) }}">{{ counts.get(t.id, 0) }}</a></td>
+        <td>{% if current_user.is_admin and kind != 'network' %}
+            <form method="POST" action="{{ url_for('host_tag_edit', tag_id=t.id) }}" class="d-flex gap-1">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input class="form-control form-control-sm" name="description" maxlength="255" value="{{ t.description or '' }}" aria-label="Description of {{ t.name }}">
+                <select class="form-select form-select-sm w-auto" name="colour" aria-label="Colour of {{ t.name }}"><option value="">default</option>
+                    {% for c in colours %}<option value="{{ c }}" {{ 'selected' if t.colour == c }}>{{ c }}</option>{% endfor %}</select>
+                <button class="btn btn-sm btn-outline-primary">Save</button>
+            </form>{% else %}<small>{{ t.description or '' }}</small>{% endif %}</td>
+        {% if current_user.is_admin %}
+        {% set u = usage[t.id] %}
+        <td><small>{% for agent, n in u.grants.items() %}agent <strong>{{ agent }}</strong> ({{ n }} action{{ 's' if n != 1 }}){{ ', ' if not loop.last }}{% endfor %}
+            {% if u.rules %}{{ '; ' if u.grants }}{{ u.rules }} deny rule{{ 's' if u.rules != 1 }}{% endif %}
+            {% if u.credentials %}{{ '; ' if u.grants or u.rules }}credential set{{ 's' if u.credentials|length != 1 }} {{ u.credentials|join(', ') }}{% endif %}
+            {% if not u.grants and not u.rules and not u.credentials %}<span class="text-muted">nothing</span>{% endif %}</small></td>
+        <td class="text-nowrap">
+            <form method="POST" action="{{ url_for('host_tag_protect', tag_id=t.id) }}" class="d-inline"
+                  onsubmit="return confirm('{{ 'Stop protecting' if t.protected else 'Protect' }} tag {{ t.name }}? {{ 'Its hosts can then be scanned and reached by agents with grants again.' if t.protected else 'Its hosts will be out of reach of scans, schedules and agents.' }}');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="protected" value="{{ '' if t.protected else 'on' }}">
+                <button class="btn btn-sm {{ 'btn-warning' if t.protected else 'btn-outline-secondary' }}" title="{{ 'Protected: click to stop protecting' if t.protected else 'Protect: keep scans and agents away from these hosts' }}" aria-label="{{ 'Stop protecting' if t.protected else 'Protect' }} tag {{ t.name }}"><i class="fas fa-shield-halved"></i></button>
+            </form>
+            {% if kind != 'network' %}
+            <form method="POST" action="{{ url_for('host_tag_delete', tag_id=t.id) }}" onsubmit="return confirm('Delete tag {{ t.name }}?{% if u.grants or u.rules %} Agent grants and deny rules on it are deleted too.{% endif %}');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button class="btn btn-sm btn-outline-danger" aria-label="Delete tag {{ t.name }}"><i class="fas fa-trash"></i></button>
+            </form>{% else %}<a class="small" href="{{ url_for('host_networks') }}">edit network</a>{% endif %}</td>
+        {% endif %}
+    </tr>
+    {% endfor %}
+    </tbody>
+</table></div></div>
+{% else %}<p class="text-muted">None yet.</p>{% endif %}
+{% endfor %}
+{% endblock %}

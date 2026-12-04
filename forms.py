@@ -92,7 +92,7 @@ class ScheduledScanForm(FlaskForm):
     description = TextAreaField('Description', validators=[Optional()])
     
     # Scan configuration - reuse fields from ScanForm
-    subnets = TextAreaField('Subnets', validators=[DataRequired()], 
+    subnets = TextAreaField('Subnets', validators=[Optional()], 
                            description='Enter subnets in CIDR notation (e.g., 192.168.1.0/24) or IP ranges (e.g., 192.168.1.1-192.168.1.10), one per line or comma-separated')
     
     username = StringField('SSH Username', validators=[Optional()])
@@ -218,6 +218,11 @@ class CredentialSetForm(FlaskForm):
     private_key_passphrase = PasswordField('Key Passphrase', validators=[Optional()],
                                            description='Only if the private key is passphrase-protected')
     
+    privilege_method = SelectField('Root access', default='sudo', choices=[
+        ('sudo', 'sudo'), ('dzdo', 'dzdo (Centrify)'), ('doas', 'doas (passwordless rules only)'),
+        ('su', 'su with the root password'), ('none', 'none: no root access')],
+        description='How commands that need root are run on hosts this set logs in to')
+
     sudo_password = PasswordField('Sudo Password', validators=[Optional()],
                                 description='Password for sudo commands (optional)')
     

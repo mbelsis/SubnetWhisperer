@@ -1,13 +1,14 @@
 """
 Scheduler service for running scans on schedule
 """
+import json
 import threading
 import logging
 import time
 from datetime import datetime
 from sqlalchemy import update
 from app import db, app
-from models import ScheduledScan, ScanSession, scheduled_scan_sessions
+from models import CredentialSet, ScheduledScan, ScanSession, scheduled_scan_sessions
 from ssh_utils import start_scan_session
 from models import fail_stale_scan_sessions
 from subnet_utils import parse_subnet_input, disallowed_targets
@@ -75,6 +76,7 @@ class SchedulerService:
                             db.session.rollback()
                             logger.exception("Could not clean up interrupted scans")
                         self._check_scheduled_scans()
+                        self._run_host_sync()
                         self._maybe_run_retention()
                     finally:
                         db.session.remove()
@@ -83,6 +85,15 @@ class SchedulerService:
 
             # Wait for the next check interval or until stop_event is set
             self.stop_event.wait(self.check_interval)
+
+    def _run_host_sync(self):
+        """Store the findings of finished Host Repository syncs; start the scheduled one when due."""
+        try:
+            import host_sync
+            host_sync.scheduler_tick()
+        except Exception:
+            db.session.rollback()
+            logger.exception("Host sync check failed")
 
     def _maybe_run_retention(self):
         now = time.monotonic()
@@ -151,14 +162,39 @@ class SchedulerService:
 
     def _execute_scheduled_scan(self, scheduled_scan):
         """Execute a scheduled scan"""
-        # Parse subnets to get IP addresses
-        errors = []
-        ip_addresses = parse_subnet_input(scheduled_scan.subnets, errors=errors)
-        for error in errors:
-            logger.warning(f"Scheduled scan {scheduled_scan.id}: {error}")
-        if not ip_addresses:
-            logger.warning(f"No valid IP addresses found for scheduled scan {scheduled_scan.id}")
-            return None
+        targets = None
+        selection = None
+        use_host_credentials = False
+        if scheduled_scan.target_source == 'hosts':
+            # Resolve the stored selection now: hosts tagged since the last run are included
+            import host_repository
+            selection, problem = host_repository.normalize_selection(
+                json.loads(scheduled_scan.target_selection or '{}'))
+            if problem:
+                logger.warning(f"Scheduled scan {scheduled_scan.id}: {problem}")
+                return None
+            hosts, info = host_repository.resolve_selection(selection)
+            if info['unknown']:
+                logger.warning(f"Scheduled scan {scheduled_scan.id}: hosts no longer in the repository: "
+                               f"{', '.join(info['unknown'][:10])}")
+            if not hosts:
+                logger.warning(f"Scheduled scan {scheduled_scan.id}: no enabled host matches its selection")
+                return None
+            use_host_credentials = bool(scheduled_scan.use_host_credentials)
+            extra = []
+            if use_host_credentials and scheduled_scan.try_other_credentials:
+                extra = [c.id for c in CredentialSet.query.order_by(CredentialSet.priority.desc()).all()]
+            targets = host_repository.scan_targets(hosts, use_host_credentials, extra)
+            ip_addresses = [t['address'] for t in targets]
+        else:
+            # Parse subnets to get IP addresses
+            errors = []
+            ip_addresses = parse_subnet_input(scheduled_scan.subnets, errors=errors)
+            for error in errors:
+                logger.warning(f"Scheduled scan {scheduled_scan.id}: {error}")
+            if not ip_addresses:
+                logger.warning(f"No valid IP addresses found for scheduled scan {scheduled_scan.id}")
+                return None
 
         # ALLOWED_SCAN_NETWORKS may have changed since the schedule was saved
         rejected = set(disallowed_targets(ip_addresses))
@@ -166,6 +202,8 @@ class SchedulerService:
             logger.warning(f"Scheduled scan {scheduled_scan.id}: skipping {len(rejected)} address(es) "
                            f"outside ALLOWED_SCAN_NETWORKS")
             ip_addresses = [ip for ip in ip_addresses if ip not in rejected]
+            if targets is not None:
+                targets = [t for t in targets if t['address'] not in rejected]
             if not ip_addresses:
                 return None
 
@@ -184,7 +222,9 @@ class SchedulerService:
         sudo_password = None
         credential_set_ids = None
 
-        if scheduled_scan.credential_set_id:
+        if use_host_credentials:
+            pass  # each target carries its own credential sets
+        elif scheduled_scan.credential_set_id:
             credential_set_ids = [scheduled_scan.credential_set_id]
         elif scheduled_scan.auth_type == 'password' and scheduled_scan.password_encrypted:
             password = decrypt_data(scheduled_scan.password_encrypted)
@@ -205,7 +245,8 @@ class SchedulerService:
             auth_type=scheduled_scan.auth_type,
             collect_server_info=scheduled_scan.collect_server_info,
             collect_detailed_info=scheduled_scan.collect_detailed_info,
-            total_ips=len(ip_addresses)
+            total_ips=len(ip_addresses),
+            target_selection=json.dumps(selection) if selection else None,
         )
         db.session.add(scan_session)
         db.session.flush()
@@ -214,13 +255,14 @@ class SchedulerService:
         db.session.commit()
         audit.record('schedule.run', 'schedule', scheduled_scan.id, actor='scheduler',
                      name=scheduled_scan.name, scan_id=scan_session.id, ip_count=len(ip_addresses),
-                     skipped_addresses=len(rejected) or None)
+                     skipped_addresses=len(rejected) or None, target_selection=selection,
+                     host_credentials=use_host_credentials or None)
 
         # Start scan in background
         start_scan_session(
             scan_session_id=scan_session.id,
-            ip_addresses=ip_addresses,
-            username=username,
+            ip_addresses=targets if targets is not None else ip_addresses,
+            username=None if use_host_credentials else username,
             password=password,
             private_key=private_key,
             commands=commands,

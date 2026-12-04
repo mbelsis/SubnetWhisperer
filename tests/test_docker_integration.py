@@ -62,6 +62,13 @@ def load_app_for_integration(db_name):
         "scheduler",
         "migrations",
         "migrations.schema",
+        "agent_actions",
+        "agent_service",
+        "agent_admin",
+        "host_repository",
+        "host_admin",
+        "host_sync",
+        "mcp_server",
     ]:
         sys.modules.pop(module_name, None)
 

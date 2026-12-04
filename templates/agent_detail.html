@@ -31,7 +31,7 @@
     <div class="card-header">Grants: which actions this agent may run on which host groups</div>
     <div class="card-body">
         {% if not groups or not actions %}
-        <p class="text-muted mb-0">Add <a href="{{ url_for('agent_hosts') }}">host groups</a> and <a href="{{ url_for('agent_actions') }}">actions</a> first.</p>
+        <p class="text-muted mb-0">Add <a href="{{ url_for('host_tags') }}">tags</a> and <a href="{{ url_for('agent_actions') }}">actions</a> first.</p>
         {% else %}
         <form method="POST" action="{{ url_for('agent_grants', agent_id=agent.id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

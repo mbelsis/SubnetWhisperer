@@ -10,9 +10,19 @@
 # Encryption key: if ENCRYPTION_KEY is not set, the app creates
 # instance/.encryption_key in the bind-mounted ./instance folder on first start.
 # Keep and back up that file: without it stored credentials cannot be decrypted.
+#
+# Protecting the inventory (SQLite): set DATABASE_KEY (or DATABASE_KEY_FILE) to encrypt the
+# whole database file with SQLCipher, and keep both keys out of ./instance, e.g. as Docker
+# secrets mounted under /run/secrets with ENCRYPTION_KEY_FILE / DATABASE_KEY_FILE pointing
+# at them. Encrypt an existing database once, with the app stopped:
+#   docker compose run --rm -e DATABASE_KEY_FILE=/run/secrets/db_key web python db_crypto.py encrypt
+# See "Protecting the inventory" in README.md.
 
 x-app-environment: &app-environment
   ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+  ENCRYPTION_KEY_FILE: ${ENCRYPTION_KEY_FILE:-}
+  DATABASE_KEY: ${DATABASE_KEY:-}
+  DATABASE_KEY_FILE: ${DATABASE_KEY_FILE:-}
   # Legacy key derivation only (no default). See "Upgrading" in README.md.
   FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:-}
   SESSION_SECRET: ${SESSION_SECRET:-}

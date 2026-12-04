@@ -3,6 +3,21 @@
 {% block content %}
 <h1><i class="fas fa-terminal me-2"></i> {{ 'Edit action ' ~ action.name if action else 'New action' }}</h1>
 
+{% if builtin_changed %}
+<div class="alert alert-info d-flex align-items-start">
+    <div class="me-3">
+        <strong>This built-in action differs from the version in this release</strong> in:
+        {{ builtin_changed|join(', ') }}. Either this release improved it, or someone here edited it.
+        <em>Reset to built-in version</em> puts this release's version back and discards local edits; enabled state
+        and grants stay as they are.
+    </div>
+    <form method="POST" action="{{ url_for('agent_action_reset', action_id=action.id) }}" class="ms-auto"
+          onsubmit="return confirm('Reset {{ action.name }} to the built-in version? Local edits are lost.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-info text-nowrap">Reset to built-in version</button>
+    </form>
+</div>
+{% endif %}
 {% if errors %}
 <div class="alert alert-danger"><ul class="mb-0">{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
 {% endif %}
@@ -13,60 +28,150 @@
 <div class="alert alert-info mb-3"><strong>Example of the command sent</strong> (with sample values{% if form.use_sudo %}, run through <code>sudo sh -c</code>{% endif %}):<br><code>{{ preview }}</code></div>
 {% endif %}
 
-<form method="POST" class="card">
+{% if not action %}
+<div class="card mb-3">
+    <div class="card-body">
+        <h5 class="card-title"><i class="fas fa-circle-info me-2"></i>What is an action?</h5>
+        <p class="mb-2">An action is <strong>one fixed command that AI agents may run on your servers</strong>. You write the
+        command once. The agent can only choose the action and fill in the values you allow (for example which log file and
+        how many lines). It can never change the command or add its own.</p>
+        <p class="mb-2">Example: the command <code>tail -n {lines} -- {file}</code> with two parameters, <em>lines</em> (a
+        number from 1 to 500) and <em>file</em> (a path under <code>/var/log/</code>), lets an agent read the end of any log
+        file, and nothing else.</p>
+        <p class="mb-0">After saving, the action does nothing until you <strong>enable</strong> it and <strong>grant</strong>
+        it to an agent for a host group, on the agent's page.
+        <button type="button" class="btn btn-sm btn-outline-primary ms-2" id="load-example">Fill in this example</button></p>
+    </div>
+</div>
+{% endif %}
+
+<form method="POST" class="card" id="action-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="card-body row g-3">
-        <div class="col-md-4"><label class="form-label" for="name">Name (used by agents)</label>
-            <input class="form-control" id="name" name="name" required maxlength="64" pattern="{{ name_pattern[1:-1] }}" value="{{ form.name }}" placeholder="e.g. tail_log">
-            <div class="form-text">Lowercase letters, digits and _.</div></div>
+        <h5 class="col-12 mb-0">1. What it is</h5>
+        <div class="col-md-4"><label class="form-label" for="name">Name</label>
+            <input class="form-control font-monospace" id="name" name="name" required maxlength="64" pattern="{{ name_pattern[1:-1] }}" value="{{ form.name }}" placeholder="e.g. tail_log">
+            <div class="form-text">The short name agents use to call it. Lowercase letters, digits and <code>_</code>, starting with a letter, e.g. <code>tail_log</code>.</div></div>
         <div class="col-md-5"><label class="form-label" for="title">Title</label>
-            <input class="form-control" id="title" name="title" required maxlength="120" value="{{ form.title }}"></div>
+            <input class="form-control" id="title" name="title" required maxlength="120" value="{{ form.title }}" placeholder="e.g. Read the end of a log file">
+            <div class="form-text">A readable name, shown in lists here and to agents.</div></div>
         <div class="col-md-3"><label class="form-label" for="category">Category</label>
-            <input class="form-control" id="category" name="category" maxlength="64" list="categories" value="{{ form.category }}" placeholder="e.g. Docker">
-            <datalist id="categories">{% for c in categories %}<option value="{{ c }}">{% endfor %}</datalist></div>
-        <div class="col-12"><label class="form-label" for="description">Description (shown to the agent)</label>
-            <textarea class="form-control" id="description" name="description" rows="2" maxlength="2000">{{ form.description }}</textarea></div>
+            <input class="form-control" id="category" name="category" maxlength="64" list="categories" value="{{ form.category }}" placeholder="e.g. Logs">
+            <datalist id="categories">{% for c in categories %}<option value="{{ c }}">{% endfor %}</datalist>
+            <div class="form-text">Groups actions on the Actions page. Pick one or type a new one.</div></div>
+        <div class="col-12"><label class="form-label" for="description">Description for the agent</label>
+            <textarea class="form-control" id="description" name="description" rows="2" maxlength="2000" placeholder="e.g. The last lines of a log file under /var/log/. Use it to look for errors after a failure.">{{ form.description }}</textarea>
+            <div class="form-text">The agent reads this to decide <strong>when</strong> to use the action. Say what it does, what the output looks like, and when it is useful.</div></div>
+
+        <h5 class="col-12 mb-0 mt-4">2. The command</h5>
         <div class="col-12"><label class="form-label" for="command_template">Command template</label>
-            <input class="form-control font-monospace" id="command_template" name="command_template" required maxlength="4000" value="{{ form.command_template }}" placeholder="tail -n {lines} -- {file}">
-            <div class="form-text">Write <code>{name}</code> where a parameter goes, as a separate word and not inside quotes; the value is quoted automatically. Use <code>--</code> before parameters so they cannot be read as options. Write <code>{{ '{{' }}</code> / <code>{{ '}}' }}</code> for literal braces.</div></div>
-        <div class="col-12"><label class="form-label" for="parameters">Parameters (JSON)</label>
+            <textarea class="form-control font-monospace" id="command_template" name="command_template" rows="3" required maxlength="4000" placeholder="tail -n {lines} -- {file}">{{ form.command_template }}</textarea>
+            <div class="form-text">The exact shell command run on the server. Where the agent's value goes, write the parameter name in
+                braces, like <code>{file}</code>, as a word of its own and not inside quotes: the value is quoted safely for you.
+                Put <code>--</code> before values so they cannot be taken as options. For a literal brace write
+                <code>{{ '{{' }}</code> or <code>{{ '}}' }}</code>. The box above the form shows an example of the command that would be
+                sent, once you save or when there are warnings.</div></div>
+
+        <h5 class="col-12 mb-0 mt-4">3. What the agent may fill in (parameters)</h5>
+        <div class="col-12">
+            <p class="form-text mt-0 mb-2">Every <code>{name}</code> in the command needs a parameter here, which says what values
+            are allowed. Anything else is refused before the command runs. Leave <code>[]</code> for a command without
+            parameters. Add one with these buttons, then adjust it:</p>
+            <div class="d-flex flex-wrap gap-2 mb-2">
+                <button type="button" class="btn btn-sm btn-outline-secondary add-param" data-param='{"name": "lines", "type": "int", "min": 1, "max": 500, "default": 100, "description": "How many lines"}'>+ Number</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary add-param" data-param='{"name": "service", "type": "enum", "values": ["nginx", "cron"], "description": "Which service"}'>+ Choice from a list</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary add-param" data-param='{"name": "file", "type": "path", "allowed_prefixes": ["/var/log/"], "description": "A log file"}'>+ File path</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary add-param" data-param='{"name": "unit", "type": "pattern", "regex": "[a-z0-9@._-]+", "max_length": 64, "description": "A unit name"}'>+ Text matching a pattern</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary add-param" data-param='{"name": "content", "type": "text", "max_length": 65536, "description": "The new file content"}'>+ Free text (sent on stdin)</button>
+            </div>
+            <label class="form-label" for="parameters">Parameters (JSON list)</label>
             <textarea class="form-control font-monospace" id="parameters" name="parameters" rows="8">{{ form.parameters }}</textarea>
-            <div class="form-text">A list of parameter definitions. Types:
-                <code>{"name": "service", "type": "enum", "values": ["nginx", "cron"]}</code>,
-                <code>{"name": "lines", "type": "int", "min": 1, "max": 500, "default": 100}</code>,
-                <code>{"name": "file", "type": "path", "allowed_prefixes": ["/var/log/"]}</code>,
-                <code>{"name": "unit", "type": "pattern", "regex": "[a-z0-9@._-]+", "max_length": 64}</code>.
-                Optional keys: <code>description</code>, <code>default</code>; a path can also have <code>name_pattern</code> (a regular expression for the file name).
-                Free text (e.g. a file's new content) is only possible as <code>{"name": "content", "type": "text", "max_length": 65536}</code>: it is sent on stdin, never on the command line, so it cannot appear in the template (read it with e.g. <code>cat &gt; file</code>). Add <code>"check": "compose"</code> to refuse compose files that add host access.</div></div>
-        <div class="col-md-3"><label class="form-label" for="timeout_seconds">Timeout (seconds)</label>
-            <input class="form-control" id="timeout_seconds" name="timeout_seconds" type="number" min="1" max="3600" value="{{ form.timeout_seconds }}"></div>
-        <div class="col-md-3"><label class="form-label" for="max_output_bytes">Max output (bytes)</label>
-            <input class="form-control" id="max_output_bytes" name="max_output_bytes" type="number" min="0" value="{{ form.max_output_bytes }}" placeholder="default">
-            <div class="form-text">Per stream; empty = AGENT_MAX_OUTPUT_BYTES.</div></div>
-        <div class="col-12"><label class="form-label" for="exempt_paths">Policy exemptions (read actions only)</label>
-            <textarea class="form-control font-monospace" id="exempt_paths" name="exempt_paths" rows="3" placeholder="/root/.ssh/authorized_keys&#10;/home/*/.ssh/authorized_keys">{{ form.exempt_paths }}</textarea>
-            <div class="form-text">Paths the <a href="{{ url_for('agent_policy') }}">deny policy</a> protects that this action may still read, one per line (same syntax as path rules; a folder ends with /). Use it for investigation actions that must look at protected places. Name exactly what the action reads, and prefer actions that print metadata (fingerprints, dates, sizes) rather than contents. Ignored for write actions.</div></div>
-        <div class="col-md-2"><label class="form-label" for="risk">Risk</label>
+            <div class="form-text">
+                <table class="table table-sm mt-2 mb-0 small">
+                    <thead><tr><th style="width: 14%">Type</th><th>Allows</th><th style="width: 36%">Settings</th></tr></thead>
+                    <tbody>
+                    <tr><td><code>int</code></td><td>A whole number</td><td><code>min</code>, <code>max</code></td></tr>
+                    <tr><td><code>enum</code></td><td>One of a fixed list of values</td><td><code>values</code></td></tr>
+                    <tr><td><code>path</code></td><td>A file or folder under the folders you list, never with <code>..</code></td><td><code>allowed_prefixes</code>, optional <code>name_pattern</code> (a regular expression for the file name)</td></tr>
+                    <tr><td><code>pattern</code></td><td>Text that fully matches a regular expression</td><td><code>regex</code>, <code>max_length</code></td></tr>
+                    <tr><td><code>text</code></td><td>Free text, e.g. a file's new content. It is sent on standard input, never on the command line, so it has no <code>{name}</code> in the command: read it with e.g. <code>cat &gt; file</code></td><td><code>max_length</code>; <code>"check": "compose"</code> refuses compose files that add host access</td></tr>
+                    </tbody>
+                </table>
+                Every type also takes <code>description</code> (shown to the agent) and <code>default</code> (used when the agent leaves it out).</div></div>
+
+        <h5 class="col-12 mb-0 mt-4">4. Safety and limits</h5>
+        <div class="col-md-4"><label class="form-label" for="risk">Risk</label>
             <select class="form-select" id="risk" name="risk">
                 <option value="read" {% if form.risk == 'read' %}selected{% endif %}>read: only looks</option>
                 <option value="write" {% if form.risk == 'write' %}selected{% endif %}>write: changes things</option>
-            </select></div>
-        <div class="col-md-2"><div class="form-check mt-4">
+            </select>
+            <div class="form-text">Choose <strong>write</strong> if the command changes anything on the server. Write actions run
+                on many servers in stages (a few first, the rest only if those worked) and are paused for an agent when they
+                keep failing. Agents are told to check before and after.</div></div>
+        <div class="col-md-4"><div class="form-check mt-md-4">
             <input class="form-check-input" type="checkbox" id="use_sudo" name="use_sudo" {% if form.use_sudo %}checked{% endif %}>
-            <label class="form-check-label" for="use_sudo">Run as root (sudo)</label></div></div>
-        <div class="col-md-2"><div class="form-check mt-4">
+            <label class="form-check-label" for="use_sudo">Run as root (sudo)</label></div>
+            <div class="form-text">Only if the command needs it. The sudo password comes from the host's credential set; agents never see it.</div></div>
+        <div class="col-md-4"><div class="form-check mt-md-4">
             <input class="form-check-input" type="checkbox" id="enabled" name="enabled" {% if form.enabled %}checked{% endif %}>
-            <label class="form-check-label" for="enabled">Enabled</label></div></div>
+            <label class="form-check-label" for="enabled">Enabled</label></div>
+            <div class="form-text">Disabled actions cannot run, even when granted. Enable it when you are happy with it.</div></div>
+        <div class="col-md-4"><label class="form-label" for="timeout_seconds">Timeout (seconds)</label>
+            <input class="form-control" id="timeout_seconds" name="timeout_seconds" type="number" min="1" max="3600" value="{{ form.timeout_seconds }}">
+            <div class="form-text">The command is stopped after this long and the run is marked <em>timed out</em>.</div></div>
+        <div class="col-md-4"><label class="form-label" for="max_output_bytes">Max output (bytes)</label>
+            <input class="form-control" id="max_output_bytes" name="max_output_bytes" type="number" min="0" value="{{ form.max_output_bytes }}" placeholder="default">
+            <div class="form-text">How much output is kept, for stdout and stderr each. Empty uses the server default
+                (<code>AGENT_MAX_OUTPUT_BYTES</code>).</div></div>
+        <div class="col-12"><label class="form-label" for="exempt_paths">Policy exemptions (read actions only, rarely needed)</label>
+            <textarea class="form-control font-monospace" id="exempt_paths" name="exempt_paths" rows="3" placeholder="/root/.ssh/authorized_keys&#10;/home/*/.ssh/authorized_keys">{{ form.exempt_paths }}</textarea>
+            <div class="form-text">The <a href="{{ url_for('agent_policy') }}">deny policy</a> keeps agents away from sensitive
+                places. List here, one per line, protected paths this action may still <strong>read</strong>, for example an
+                investigation action that checks SSH keys. Name exactly what it reads, and prefer printing fingerprints, dates or
+                sizes over contents. A folder ends with <code>/</code>. Ignored for write actions.</div></div>
         {% if warnings %}
         <div class="col-12"><div class="form-check">
             <input class="form-check-input" type="checkbox" id="acknowledge" name="acknowledge">
             <label class="form-check-label" for="acknowledge">I understand the warnings above</label></div></div>
         {% endif %}
-        <p class="text-muted mb-0">Commands on the always-blocked list (e.g. <code>rm -rf /</code>) are refused even in actions, and the action cannot use commands or paths the <a href="{{ url_for('agent_policy') }}">deny policy</a> forbids on all hosts. Rules for a group or a host are checked when the action runs there. Risk is shown to agents; it does not change what the action may do.</p>
+        <div class="col-12"><div class="alert alert-secondary mb-0 small">
+            <i class="fas fa-shield-halved me-1"></i> Always checked when saving and when running: commands on the always-blocked
+            list (e.g. <code>rm -rf /</code>) are refused, and the action cannot use commands or paths that the
+            <a href="{{ url_for('agent_policy') }}">deny policy</a> forbids on all hosts. Rules for one group or host are checked
+            when the action runs there.</div></div>
     </div>
     <div class="card-footer">
         <button class="btn btn-primary">Save action</button>
         <a class="btn btn-outline-secondary" href="{{ url_for('agent_actions') }}">Cancel</a>
     </div>
 </form>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+    const params = document.getElementById('parameters');
+    document.querySelectorAll('.add-param').forEach(btn => btn.addEventListener('click', () => {
+        let list;
+        try { list = JSON.parse(params.value.trim() || '[]'); } catch (e) { list = null; }
+        if (!Array.isArray(list)) { alert('The parameters are not a valid JSON list yet; fix them first.'); return; }
+        list.push(JSON.parse(btn.dataset.param));
+        params.value = JSON.stringify(list, null, 2);
+    }));
+    const example = document.getElementById('load-example');
+    if (example) example.addEventListener('click', () => {
+        const set = (id, v) => { document.getElementById(id).value = v; };
+        set('name', 'tail_log_example');
+        set('title', 'Read the end of a log file');
+        set('category', 'Logs');
+        set('description', 'The last lines of a log file under /var/log/. Use it to look for errors after a failure.');
+        set('command_template', 'tail -n {lines} -- {file}');
+        set('parameters', JSON.stringify([
+            {name: 'file', type: 'path', allowed_prefixes: ['/var/log/'], description: 'A log file under /var/log/'},
+            {name: 'lines', type: 'int', min: 1, max: 500, default: 100, description: 'How many lines'}], null, 2));
+        set('risk', 'read');
+        document.getElementById('use_sudo').checked = true;
+    });
+})();
+</script>
 {% endblock %}

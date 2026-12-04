@@ -9,15 +9,15 @@ It works like a privileged access management (PAM) broker for agents:
 
 - the agent gets a **token**, not credentials;
 - it can only run **actions** (commands an admin wrote, with typed parameters);
-- it can only use them on the **host groups** an admin granted;
+- it can only use them on the hosts with the **tags** an admin granted;
 - a **deny policy** refuses dangerous commands and paths on top of that;
 - every call is **logged and audited**, and a **kill switch** stops all agents at once.
 
 There is **no per-run approval**. An agent working on 1000 servers is controlled by rules you
 decide in advance, not by someone clicking "approve" thousands of times.
 
-All agent pages are in the admin menu (top right, under **Agent access (MCP)**) and only
-admins can use them.
+All agent pages are under **AI Agents** in the main menu. Only admins see that menu and can use
+them.
 
 **Not technical?** Read [What you can ask your AI agent to do](docs/what-you-can-ask.md): the same capabilities in plain words, with example requests.
 
@@ -28,7 +28,7 @@ admins can use them.
 1. [How it fits together](#1-how-it-fits-together)
 2. [Quick start](#2-quick-start)
 3. [Start the MCP server](#3-start-the-mcp-server)
-4. [Hosts and host groups](#4-hosts-and-host-groups)
+4. [Hosts and tags](#4-hosts-and-tags)
 5. [Actions: the commands agents can run](#5-actions-the-commands-agents-can-run)
 6. [Allowing write commands](#6-allowing-write-commands)
 7. [The deny policy](#7-the-deny-policy)
@@ -63,13 +63,13 @@ admins can use them.
 
 | Concept | Where | What it is |
 |---|---|---|
-| **Host** | Admin › Hosts | A named server: address, port, one saved credential set. Agents see only the name and description. |
-| **Host group** | Admin › Hosts | A set of hosts, for example `web`, `db`, `docker-prod`. Grants and policy rules use groups. |
-| **Action** | Admin › Actions | A command template with typed parameters. This is the only thing an agent can run. |
-| **Agent token** | Admin › Agents | The agent's identity. Only its hash is stored. |
-| **Grant** | An agent's page | "This agent may run this action on this host group." |
-| **Deny policy** | Admin › Deny Policy | Commands and paths no agent may use, for all hosts, a group or one host. |
-| **Agent Skill** | Admin › Agent Setup | Instructions that teach the agent how to work with all of the above. |
+| **Host** | Hosts (main menu) | A named server in the Host Repository: address, port, one saved credential set. Agents see only the name and description. |
+| **Tag** (host group) | Hosts › Tags | A label on hosts, for example `web`, `db`, `docker-prod`. Grants and policy rules use tags. Network and OS tags are set automatically. |
+| **Action** | AI Agents › Actions | A command template with typed parameters. This is the only thing an agent can run. |
+| **Agent token** | AI Agents › Agents and tokens | The agent's identity. Only its hash is stored. |
+| **Grant** | An agent's page | "This agent may run this action on the hosts with this tag." |
+| **Deny policy** | AI Agents › Deny policy | Commands and paths no agent (or scan) may use, for all hosts, a tag, one host or a list of hosts. Protected tags keep hosts out of reach entirely. |
+| **Agent Skill** | AI Agents › Connect an agent | Instructions that teach the agent how to work with all of the above. |
 
 The MCP server is a separate process. It uses the same database and the same encryption key as
 the web app, so whatever you configure in the web UI applies straight away, without a restart.
@@ -80,15 +80,18 @@ the web app, so whatever you configure in the web UI applies straight away, with
 
 1. **Start the MCP server**: `docker compose --profile mcp up -d web mcp` (see [section 3](#3-start-the-mcp-server)).
 2. **Add a credential set** (menu **Credentials**) that can log in to your servers, with its
-   sudo password if actions need root.
-3. **Create a host group and hosts** under **Admin › Hosts** (for example group `web`, hosts `web-01`, `web-02`).
-4. **Enable actions** under **Admin › Actions**. For example, open `server_health`, tick
+   sudo password if actions need root. Without sudo, set **Root access** to `su` (root password),
+   `doas`, `dzdo` or `none`; `list_hosts` then tells agents which hosts have root access, and
+   actions that need root are left out on hosts without it.
+3. **Add hosts and tag them** under **Hosts** in the main menu (for example tag `web` on hosts `web-01`, `web-02`).
+   Add them by hand, import a CSV file, or discover them in your networks.
+4. **Enable actions** under **AI Agents › Actions**. For example, open `server_health`, tick
    **Enabled** and save.
-5. **Review the deny policy** under **Admin › Deny Policy**. The defaults are a reasonable start.
-6. **Create a token** under **Admin › Agents** and copy it. It is shown only once.
-7. **Grant actions**: on the agent's page, tick the actions it may run on each host group and
+5. **Review the deny policy** under **AI Agents › Deny policy**. The defaults are a reasonable start.
+6. **Create a token** under **AI Agents › Agents and tokens** and copy it. It is shown only once.
+7. **Grant actions**: on the agent's page, tick the actions it may run on each tag and
    save.
-8. **Connect the agent and install the skill** (**Admin › Agent Setup**):
+8. **Connect the agent and install the skill** (**AI Agents › Connect an agent**):
    ```bash
    claude mcp add --transport http subnet-whisperer http://127.0.0.1:8765/mcp \
      --header "Authorization: Bearer swa_..."
@@ -121,26 +124,51 @@ It listens on `MCP_HOST:MCP_PORT`, by default `127.0.0.1:8765`. The endpoint is
 
 ---
 
-## 4. Hosts and host groups
+## 4. Hosts and tags
 
-Agents never work on IP addresses directly. They work on hosts an admin registered.
+Agents never work on IP addresses directly. They work on hosts in the **Host Repository**
+(**Hosts** in the main menu). The same list will be used by scans and schedules.
 
-1. **Admin › Hosts › Add group**: give it a name (for example `docker-prod`) and a description.
-   Agents see both, so a useful description helps them.
-2. **Admin › Hosts › Add host** needs:
-   - **Name**: what the agent uses, for example `web-01`;
-   - **Address** and **Port**;
-   - **Credential set**: the SSH login, from **Credentials**;
-   - **Groups**: one or more;
-   - **Enabled**.
+**Adding hosts**, three ways:
+- **Add host**: name, address, SSH port, credential set, description, tags.
+- **Import CSV**: a file with a header line; only `address` is needed
+  (`address,name,port,tags,credential_set,description`, tags separated by `;`).
+  You see a preview first; hosts already in the list (same address and port) are updated, not duplicated.
+- **Discover**: give subnets or ranges and the credential sets to try. Discovery logs in, reads the
+  hostname and operating system and runs **no other commands**. You then tick which servers to add.
+  Any earlier scan with "collect server info" can be imported the same way.
+
+**Keeping the list current: Sync** (**Hosts › Sync**). A sync logs in to every enabled host with its own
+credential sets and searches your Networks for new hosts with the credential sets you choose. It runs no
+other commands and **changes nothing by itself**: it lists new hosts, hosts not answering (or refusing the
+login) and OS changes, and you tick which to apply (add, disable, update the OS tag). Run it with
+**Sync now** or on a schedule (daily or weekly at an hour, UTC); a pending review shows on the Hosts page.
+Protected and disabled hosts are not checked.
+
+**Tags** say which hosts a permission covers. There are three kinds:
+- **your tags**, created by you and put on hosts one by one or in bulk (for example `web`, `pci`, `dont-touch`);
+- **network tags**: name a VLAN or subnet under **Hosts › Networks** and every host inside it gets the tag,
+  including hosts added later;
+- **OS tags** such as `ubuntu-24.04` or `rocky-9`, set by discovery.
+
+The Hosts list filters by text and by tags ("any" or "all" of them), and applies a change to the ticked hosts
+or to **all hosts matching the filter**: add or remove a tag, set the credential set, enable, disable or delete.
 
 Notes:
-- A host can be in several groups. It gets the actions granted on any of its groups.
+- A host can have many tags. It gets the actions granted on any of its tags. Adding a tag to hosts can give
+  agents access to them, so only admins change tags, and every change is in the audit log.
+- Non-admins can view the hosts and tags, without credentials.
+- Deleting a tag deletes the agent grants and deny rules on it.
 - Disabled hosts are invisible to agents.
 - Host addresses must be inside `ALLOWED_SCAN_NETWORKS`, if you set it.
-- A credential set that hosts use cannot be deleted until no host uses it.
+- A host has an ordered list of credential sets. Agent runs (and scans) try them in that order, starting
+  with the one that worked last time. A credential set cannot be deleted while it is the only one of a host.
+- A credential set can be limited to tags (**Credentials › Usable on**). Agent runs then use it only on hosts
+  with one of those tags; on other hosts it is skipped and the run reports why.
 - Agents never see the address, user name or any secret. They see only host names,
-  descriptions, groups and the allowed actions.
+  descriptions, tags and the allowed actions.
+- Earlier versions called tags "host groups"; existing groups became tags with the same name, and grants and
+  rules on them keep working. Scripts that post to `/agents/hosts` and `/agents/groups` still work.
 
 ---
 
@@ -153,6 +181,19 @@ its parameters. They never write commands themselves.
 
 On first start, 107 actions are created **disabled**. Review them and enable the ones you want.
 After an upgrade, new starter actions are added once; actions you deleted are not re-created.
+
+**Updating built-in actions after an upgrade.** Starter actions are copied into your database
+once. A new release that improves one (a fix, a better check) does not change your copy, because
+you may have edited it. The **Actions** page shows a blue box with how many built-in actions
+differ from the current release, and marks each one *update*. Open an action to see which
+fields differ, then:
+
+- **Reset to built-in version** (on the action's page) puts this release's version back;
+- **Update all** (on the Actions page) does it for every marked action.
+
+Both discard local edits to those actions. The name, enabled state, output limit and grants
+stay as they are. An update is refused if the new version conflicts with your deny policy for
+all hosts. Each reset is audited as `action.reset_builtin`, with the fields that changed.
 
 | Category | Actions |
 |---|---|
@@ -393,7 +434,7 @@ SSH keys and `sshd` settings are not offered: they live under `/etc/ssh/` and
 
 ### 5.5 Creating your own action
 
-Go to **Admin › Actions › New action** and fill in:
+Go to **AI Agents › Actions › New action** and fill in:
 
 | Field | Meaning |
 |---|---|
@@ -403,7 +444,7 @@ Go to **Admin › Actions › New action** and fill in:
 | **Command template** | The command, with `{parameter}` placeholders. One line, at most 8000 characters. |
 | **Parameters (JSON)** | The parameter definitions, see below. |
 | **Risk** | `read` (only looks) or `write` (changes something). Shown to admins and agents. |
-| **Run as root (sudo)** | The whole command runs through `sudo sh -c`. The sudo password comes from the host's credential set and is sent on stdin. |
+| **Run as root (sudo)** | The whole command runs as root, the way the credential set's **Root access** says: `sudo sh -c` (password on stdin), `dzdo`, `doas -n`, or `su root -c` with the root password typed into a terminal. Refused with "no root access" when the set's method is `none`. |
 | **Timeout**, **Max output** | Per run. |
 | **Enabled** | New actions start disabled. |
 
@@ -465,7 +506,7 @@ asking anyone** once an agent is granted them. You control them with four layers
 
 1. **What exists.** An agent can only run actions an admin wrote. There is no "run any
    command" tool.
-2. **Who and where.** A grant gives one agent one action on one host group.
+2. **Who and where.** A grant gives one agent one action on one tag (all hosts that have it).
 3. **What is never allowed.** The [deny policy](#7-the-deny-policy) refuses commands and paths
    for all hosts, a group or a single host, even inside a granted action.
 4. **What the account can do.** The SSH account on the server: least privilege, sudo rules
@@ -477,12 +518,12 @@ is paused for that agent. See [6.5 Staged rollout on many servers](#65-staged-ro
 
 ### 6.1 Recipe: let an agent fix Docker on the Docker servers only
 
-1. **Admin › Hosts**: create a group `docker-prod` and put the Docker hosts in it.
-2. **Admin › Actions**: enable `docker_containers`, `docker_health`, `docker_logs`,
+1. **Hosts**: tick the Docker hosts and add the tag `docker-prod` (or name their subnet as a network).
+2. **AI Agents › Actions**: enable `docker_containers`, `docker_health`, `docker_logs`,
    `docker_log_errors` (read) and `docker_restart_failed` (write).
-3. **Admin › Agents** › the agent: tick these five actions in the `docker-prod` column only,
+3. **AI Agents › Agents and tokens** › the agent: tick these five actions in the `docker-prod` column only,
    then save.
-4. Optional: **Admin › Deny Policy**, add the command `docker restart` scoped to the host
+4. Optional: **AI Agents › Deny policy**, add the command `docker restart` scoped to the host
    `db-primary`, so even this agent can never restart containers there.
 
 Read and write actions together form your **command group** for a job. Grant the read actions
@@ -614,7 +655,7 @@ calls, in a sliding window. After 5 failures in 60 minutes (the defaults):
 
 Other agents, and the same agent's other actions, are not affected.
 
-**Resuming.** The agent's page (**Admin › Agents ›** the agent) shows a yellow box with the
+**Resuming.** The agent's page (**AI Agents › Agents and tokens ›** the agent) shows a yellow box with the
 paused actions and how many changes failed. Look at the failed runs in Agent Activity first.
 When the cause is fixed, press **Resume**. The earlier failures of that agent are forgotten
 and its paused actions can run again. Resuming is audited as `agent.resume_writes`. Without a
@@ -655,14 +696,23 @@ still stops everything at once.
 
 ## 7. The deny policy
 
-**Admin › Deny Policy** lists what agents may **never** do, whatever action they run.
+**AI Agents › Deny policy** lists what agents (and, if you choose, scans) may **never** do, whatever action they run.
 
 | Field | Values |
 |---|---|
 | Type | `command` or `path` |
 | Value | See below |
-| Applies to | All hosts, one host group, or one host |
+| Who | AI agents (default), scans, or both |
+| Where | All hosts, hosts with a tag, one host, or a list of hosts |
 | Why | Optional note |
+
+Rules for **scans** are checked against each scan command (template or custom) per host before it
+runs; a match shows as blocked in the results. A typed scan address that is a Host Repository host
+gets the rules of that host; other addresses get only the rules for all hosts.
+
+**Protected tags** need no rule. A host with a protected tag (shield button on **Hosts › Tags**, for
+example a tag `dont-touch`) is out of reach: agents don't see it and can't run anything on it, scans
+and schedules leave it out, and a typed address of it is not contacted.
 
 **Command rules** are a program name with optional first arguments, and may use `*`:
 
@@ -738,7 +788,7 @@ and keep the SSH account's own permissions tight.
 
 ### 8.1 Create a token
 
-**Admin › Agents › Create token:**
+**AI Agents › Agents and tokens › Create token:**
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -757,9 +807,9 @@ grants and log trail.
 
 ### 8.2 Grant actions
 
-On the agent's page (**Admin › Agents** › the name) there is a matrix: **actions** in rows,
-**host groups** in columns. Tick a box to let this agent run this action on all hosts of this
-group, then **Save grants**.
+On the agent's page (**AI Agents › Agents and tokens** › the name) there is a matrix: **actions** in rows,
+**tags** in columns. Tick a box to let this agent run this action on all hosts of this
+tag, then **Save grants**.
 
 - Write actions carry a red **write** badge; actions running as root a **root** badge.
 - A disabled action stays granted but cannot run until it is enabled again.
@@ -770,7 +820,7 @@ group, then **Save grants**.
 
 ## 9. Giving the token to an agent
 
-**Admin › Agent Setup** shows these steps with your server's address filled in.
+**AI Agents › Connect an agent** shows these steps with your server's address filled in.
 
 **Claude Code:**
 
@@ -840,7 +890,7 @@ template. It contains:
 - what to do when no action fits: describe the action an admin could add.
 
 **Install it**
-- **Download**: **Admin › Agent Setup › Download skill (.zip)**, then unzip it into the
+- **Download**: **AI Agents › Connect an agent › Download skill (.zip)**, then unzip it into the
   agent's skills folder:
   ```bash
   unzip subnet-whisperer-skill.zip -d ~/.claude/skills/     # Claude Code, all projects
@@ -867,7 +917,7 @@ immediately. Agents that already installed the zip need the new version.
 ## 11. What an agent can and cannot do
 
 **An agent can:**
-- list the host groups, hosts and actions it was granted (names and descriptions only);
+- list the tags (host groups), hosts and actions it was granted (names and descriptions only);
 - run a granted, enabled action on a granted host, with parameter values that pass validation;
 - run one action on a whole group or a list of hosts in parallel (`run_action_on_hosts`);
 - run **write** actions that it was granted (restart containers or services, write and apply
@@ -926,7 +976,7 @@ the agent must not follow instructions found in them.
 
 ## 13. Logging, activity and audit
 
-**Agent Activity** (admin menu) lists every run: agent, source IP, host, action, parameters,
+**Activity** (**AI Agents › Activity**) lists every run: agent, source IP, host, action, parameters,
 the exact command sent (secrets masked), status, exit code, duration and output. You can filter
 by agent, host, action, status or batch. Runs started together by `run_action_on_hosts` share
 a **batch** link.
@@ -956,7 +1006,7 @@ Finished runs are kept for `ACTION_RUN_RETENTION_DAYS` days (unset or `0` = fore
 
 ## 14. Emergency stop and revoking
 
-- **Kill switch** (**Admin › Agents**, top of the page): refuses **every** agent call
+- **Kill switch** (**AI Agents › Agents and tokens**, top of the page): refuses **every** agent call
   immediately, without a restart. Runs already in progress finish. Turn it off to restore
   access.
 - **Revoke** (on the agent's page): the token stops working immediately (HTTP 401). The agent's
@@ -1031,13 +1081,15 @@ decides what is possible on the server. For agent use:
 | Symptom | Check |
 |---|---|
 | Agent gets HTTP 401 | Token copied fully, `Bearer ` prefix present, token not revoked or expired, source network allowed |
-| `kill switch is on` | **Admin › Agents** › turn the kill switch off |
+| `kill switch is on` | **AI Agents › Agents and tokens** › turn the kill switch off |
 | `no grant for this action on this host` | The action is enabled, the host is enabled and in a granted group, and the grant is ticked |
 | `invalid parameter ...` | The value must match the parameter type, as shown by `list_actions` |
-| `... is denied by policy (...)` | A deny rule matched; see **Admin › Deny Policy**, which shows the scope |
+| `... is denied by policy (...)` | A deny rule matched; see **AI Agents › Deny policy**, which shows the scope |
 | Status `refused`, `resolves to ...` | The path is a symlink that leads into a denied or disallowed folder |
 | Compose edit `adds host access` | The new file adds privileged mode, host mounts or similar. Change it by hand if it is intended. |
-| `sudo is not available` | The credential set needs the sudo password, or the account has no sudo |
+| `sudo is not available` | The credential set needs the sudo password, or the account has no sudo (choose another **Root access** method) |
+| `su refused the root password` | The root password in the credential set is wrong |
+| `... have no root access (privilege method: none)` | The host's credential sets have **Root access: none**; the action needs root |
 | Action status `failed` with output | The command's exit code was not 0; read stderr in Agent Activity |
 | Hosts with status `skipped` | A staged rollout stopped before reaching them: read `rollout.reason`. They were not changed ([6.5](#65-staged-rollout-on-many-servers)) |
 | `<action> is paused for this agent` | The action failed too often for this agent. Look at its failed runs, fix the cause, then **Resume** on the agent's page |

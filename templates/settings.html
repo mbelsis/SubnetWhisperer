@@ -10,6 +10,21 @@
     </div>
 </div>
 
+<div class="card mb-4 {{ 'border-success' if protection.encrypted and not protection.warnings else 'border-warning' }}">
+    <div class="card-header"><h5 class="mb-0"><i class="fas fa-lock me-2"></i> Data protection</h5></div>
+    <div class="card-body">
+        <p class="mb-2">The host inventory, tags and scan results are a map of your network.
+        {% if protection.engine == 'sqlite' %}
+            Database file: <strong>{{ 'encrypted (SQLCipher, key from ' ~ protection.database_key_source ~ ')' if protection.encrypted else 'not encrypted' }}</strong>.
+        {% else %}Database: <strong>PostgreSQL</strong>.{% endif %}
+        Credential key: <strong>{{ protection.credential_key_source }}</strong>.</p>
+        {% if protection.warnings %}
+        <ul class="mb-2">{% for w in protection.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+        {% else %}<p class="text-success mb-2"><i class="fas fa-check me-1"></i> Both keys come from outside the data folder and the database file is encrypted.</p>{% endif %}
+        <small class="text-muted">Anyone who controls this server can still use the keys: treat it as a tier-0 system (see the README, "Protecting the inventory").</small>
+    </div>
+</div>
+
 <div class="row">
     <div class="col-lg-8 mb-4">
         <div class="card">
@@ -17,7 +32,7 @@
                 <h5 class="mb-0"><i class="fas fa-sliders-h me-2"></i> Configuration</h5>
             </div>
             <div class="card-body p-0">
-                <table class="table table-striped mb-0">
+                <table class="table table-striped mb-0 table-wrap-anywhere">
                     <tbody>
                         {% for name, value in config %}
                         <tr>

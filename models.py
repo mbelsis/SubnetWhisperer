@@ -138,6 +138,9 @@ class CredentialSet(db.Model):
     # Optional networks (CIDR/ranges, like the scan input) this credential set may be
     # sent to. Empty means any host. Limits which hosts ever receive these secrets.
     allowed_networks = db.Column(db.Text)
+    # How root is obtained: sudo | dzdo | doas | su | none (see privilege.py). The stored
+    # sudo password is the method's password (the root password for su).
+    privilege_method = db.Column(db.String(10), default='sudo')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
@@ -154,6 +157,7 @@ class CredentialSet(db.Model):
             'has_private_key': bool(self.private_key_encrypted),
             'has_private_key_passphrase': bool(self.private_key_passphrase_encrypted),
             'has_sudo_password': bool(self.sudo_password_encrypted),
+            'privilege_method': self.privilege_method or 'sudo',
             'description': self.description,
             'priority': self.priority,
             'allowed_networks': self.allowed_networks or '',
@@ -186,6 +190,7 @@ class ScanSession(db.Model):
     collect_server_info = db.Column(db.Boolean, default=False)
     collect_detailed_info = db.Column(db.Boolean, default=False)  # For detailed server profiling
     total_ips = db.Column(db.Integer, default=0)  # Expected number of IPs to scan
+    target_selection = db.Column(db.Text)  # JSON, when the scan targeted Host Repository hosts
     status = db.Column(db.String(20), default='running')  # running, completed, failed
     started_at = db.Column(db.DateTime, default=datetime.utcnow)
     completed_at = db.Column(db.DateTime)
@@ -229,6 +234,9 @@ class ScanResult(db.Model):
     server_info = db.Column(db.Text)
     error_message = db.Column(db.Text)
     execution_time = db.Column(db.Float)  # in seconds
+    port = db.Column(db.Integer)  # SSH port used
+    credential_set_id = db.Column(db.Integer)  # saved credential set that logged in (None: typed in)
+    host_id = db.Column(db.Integer, index=True)  # Host Repository host, when the scan targeted hosts
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     
     def to_dict(self):
@@ -284,6 +292,12 @@ class ScheduledScan(db.Model):
     port = db.Column(db.Integer, default=22)
     # Optional saved credential set; when set it overrides username/password/key above
     credential_set_id = db.Column(db.Integer, db.ForeignKey('credential_sets.id'))
+    # Targets: 'addresses' (the subnets field) or 'hosts' (a Host Repository selection, resolved
+    # at every run, so hosts tagged later are included)
+    target_source = db.Column(db.String(10), default='addresses')
+    target_selection = db.Column(db.Text)  # JSON
+    use_host_credentials = db.Column(db.Boolean, default=False)  # each host's own credential sets
+    try_other_credentials = db.Column(db.Boolean, default=False)  # then the other saved sets
     
     # Command options
     command_template_id = db.Column(db.Integer, db.ForeignKey('command_templates.id'))
@@ -398,24 +412,67 @@ class ScheduledScan(db.Model):
 host_group_members = db.Table(
     'host_group_members',
     db.Column('host_id', db.Integer, db.ForeignKey('hosts.id'), primary_key=True),
+    db.Column('host_group_id', db.Integer, db.ForeignKey('host_groups.id'), primary_key=True),
+    # manual: put there by a person; network / os: set automatically (Host Repository)
+    db.Column('source', db.String(10), default='manual', server_default='manual', nullable=False)
+)
+
+TAG_KINDS = ('custom', 'network', 'os')
+
+# Tags a credential set is limited to. No rows: usable on all hosts. With rows: only sent to
+# Host Repository hosts that have at least one of these tags.
+credential_set_tags = db.Table(
+    'credential_set_tags',
+    db.Column('credential_set_id', db.Integer, db.ForeignKey('credential_sets.id'), primary_key=True),
     db.Column('host_group_id', db.Integer, db.ForeignKey('host_groups.id'), primary_key=True)
+)
+
+# A host's credential sets, tried in `position` order (the first is also hosts.credential_set_id)
+host_credential_sets = db.Table(
+    'host_credential_sets',
+    db.Column('host_id', db.Integer, db.ForeignKey('hosts.id'), primary_key=True),
+    db.Column('credential_set_id', db.Integer, db.ForeignKey('credential_sets.id'), primary_key=True),
+    db.Column('position', db.Integer, default=0, server_default='0', nullable=False)
 )
 
 
 class HostGroup(db.Model):
+    """A tag on hosts (called a host group before the Host Repository). Agent grants and
+    policy rules are given on tags."""
     __tablename__ = 'host_groups'
 
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(64), unique=True, nullable=False)
     description = db.Column(db.String(255))
+    kind = db.Column(db.String(10), default='custom', nullable=False)  # custom | network | os
+    colour = db.Column(db.String(7))  # optional #rrggbb for the UI
+    # Protected: hosts with this tag are out of reach of scans, schedules and agents entirely
+    protected = db.Column(db.Boolean, default=False, nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     hosts = db.relationship('Host', secondary=host_group_members, back_populates='groups',
                             order_by='Host.name')
 
 
+Tag = HostGroup
+
+
+class Network(db.Model):
+    """A named set of address ranges. Hosts inside it get its tag automatically."""
+    __tablename__ = 'networks'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(64), unique=True, nullable=False)
+    ranges = db.Column(db.Text, nullable=False)  # CIDR / ranges, one per line or comma separated
+    description = db.Column(db.String(255))
+    tag_id = db.Column(db.Integer, db.ForeignKey('host_groups.id'), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    tag = db.relationship('HostGroup')
+
+
 class Host(db.Model):
-    """A named server agents can act on. Uses exactly one saved credential set."""
+    """A server in the Host Repository, used by agents (and by scans in a later phase)."""
     __tablename__ = 'hosts'
 
     id = db.Column(db.Integer, primary_key=True)
@@ -426,6 +483,13 @@ class Host(db.Model):
     description = db.Column(db.String(255))
     enabled = db.Column(db.Boolean, default=True, nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    # Filled in by discovery / import
+    os_name = db.Column(db.String(120))  # e.g. "Ubuntu 24.04.1 LTS"
+    os_id = db.Column(db.String(40))  # os-release ID, e.g. ubuntu, rocky
+    os_version = db.Column(db.String(40))  # os-release VERSION_ID
+    discovered_hostname = db.Column(db.String(255))
+    last_seen_at = db.Column(db.DateTime)
+    last_credential_set_id = db.Column(db.Integer)  # the set that logged in last time; tried first
 
     credential_set = db.relationship('CredentialSet')
     groups = db.relationship('HostGroup', secondary=host_group_members, back_populates='hosts',
@@ -564,28 +628,80 @@ class ActionRun(db.Model):
         return data
 
 
+policy_rule_hosts = db.Table(
+    'policy_rule_hosts',
+    db.Column('policy_rule_id', db.Integer, db.ForeignKey('policy_rules.id'), primary_key=True),
+    db.Column('host_id', db.Integer, db.ForeignKey('hosts.id'), primary_key=True)
+)
+
+POLICY_AUDIENCES = ('agents', 'scans', 'both')
+
+
 class PolicyRule(db.Model):
-    """Deny policy: a command or path agents may never use, everywhere, in a host group or on one host."""
+    """Deny policy: a command or path that may never be used, on all hosts, hosts with a tag,
+    one host or a list of hosts; by agents, by scans, or both."""
     __tablename__ = 'policy_rules'
 
     id = db.Column(db.Integer, primary_key=True)
     kind = db.Column(db.String(10), nullable=False)  # command | path
     value = db.Column(db.String(255), nullable=False)
-    scope = db.Column(db.String(10), default='global', nullable=False)  # global | group | host
+    scope = db.Column(db.String(10), default='global', nullable=False)  # global | group (tag) | host | hosts
     host_group_id = db.Column(db.Integer, db.ForeignKey('host_groups.id'))
     host_id = db.Column(db.Integer, db.ForeignKey('hosts.id'))
+    applies_to = db.Column(db.String(10), default='agents')  # agents | scans | both
     description = db.Column(db.String(255))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     host_group = db.relationship('HostGroup')
     host = db.relationship('Host')
+    hosts = db.relationship('Host', secondary=policy_rule_hosts, order_by='Host.name')
 
     def scope_label(self):
         if self.scope == 'group':
-            return f"group {self.host_group.name}" if self.host_group else 'group ?'
+            return f"tag {self.host_group.name}" if self.host_group else 'tag ?'
         if self.scope == 'host':
             return f"host {self.host.name}" if self.host else 'host ?'
+        if self.scope == 'hosts':
+            names = [h.name for h in self.hosts]
+            return f"{len(names)} hosts: " + ', '.join(names[:5]) + (', …' if len(names) > 5 else '')
         return 'all hosts'
+
+    def audience_label(self):
+        return {'scans': 'scans', 'both': 'agents and scans'}.get(self.applies_to or 'agents', 'agents')
+
+
+class SyncRun(db.Model):
+    """One Host Repository sync: a scan of the repository hosts (and the saved networks for new
+    hosts) whose findings wait for an admin's review. A sync never changes hosts by itself."""
+    __tablename__ = 'sync_runs'
+
+    id = db.Column(db.Integer, primary_key=True)
+    scan_session_id = db.Column(db.Integer, db.ForeignKey('scan_sessions.id'))
+    trigger = db.Column(db.String(10), nullable=False, default='button')  # button | schedule
+    # running -> review (findings to look at) | done (nothing found or applied) | dismissed |
+    # superseded (a newer sync replaced the review) | failed
+    status = db.Column(db.String(12), nullable=False, default='running', index=True)
+    created_by_id = db.Column(db.Integer, db.ForeignKey('users.id'))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    finished_at = db.Column(db.DateTime)
+    reviewed_by_id = db.Column(db.Integer, db.ForeignKey('users.id'))
+    reviewed_at = db.Column(db.DateTime)
+    host_count = db.Column(db.Integer, default=0)      # repository hosts checked
+    address_count = db.Column(db.Integer, default=0)   # network addresses tried for new hosts
+    findings = db.Column(db.Text)  # JSON {'new': [...], 'os': [...], 'unreachable': [...]}
+    note = db.Column(db.Text)
+
+    scan_session = db.relationship('ScanSession')
+    created_by = db.relationship('User', foreign_keys=[created_by_id])
+    reviewed_by = db.relationship('User', foreign_keys=[reviewed_by_id])
+
+    def finding_counts(self):
+        import json
+        try:
+            data = json.loads(self.findings) if self.findings else {}
+        except ValueError:
+            data = {}
+        return {k: len(data.get(k) or []) for k in ('new', 'os', 'unreachable')}
 
 
 class AppSetting(db.Model):

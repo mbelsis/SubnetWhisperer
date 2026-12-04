@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% from '_targets.html' import target_picker with context %}
 
 {% block title %}
   {% if schedule %}Edit Scheduled Scan{% else %}Create Scheduled Scan{% endif %}
@@ -121,6 +122,30 @@
               </div>
               
               <div class="col-md-12 mb-3">
+                <span class="form-label d-block fw-semibold">Scan</span>
+                <div class="form-check form-check-inline">
+                  <input class="form-check-input" type="radio" name="target_source" id="source_hosts" value="hosts" {{ 'checked' if target_source == 'hosts' }} {{ 'disabled' if not repository_hosts and target_source != 'hosts' }}>
+                  <label class="form-check-label" for="source_hosts"><i class="fas fa-server me-1"></i> hosts from the Host Repository{% if not repository_hosts %} <span class="text-muted">(none yet)</span>{% endif %}</label>
+                </div>
+                <div class="form-check form-check-inline">
+                  <input class="form-check-input" type="radio" name="target_source" id="source_addresses" value="addresses" {{ 'checked' if target_source != 'hosts' }}>
+                  <label class="form-check-label" for="source_addresses"><i class="fas fa-network-wired me-1"></i> addresses (subnets, ranges)</label>
+                </div>
+              </div>
+              <div class="col-md-12 mb-3" id="scheduleHostsBox">
+                {{ target_picker(host_tags, target_selection, verb='Each run will scan') }}
+                <div class="form-text">The schedule keeps the <strong>selection</strong>, not a fixed list: a host tagged later is included in the next run. Each host is reached on its own SSH port.</div>
+                <div class="form-check form-switch mt-3">
+                  <input class="form-check-input" type="checkbox" id="use_host_credentials" name="use_host_credentials" {{ 'checked' if use_host_credentials }}>
+                  <label class="form-check-label" for="use_host_credentials"><strong>Use each host's own credential sets</strong> (in the order set on the host)</label>
+                </div>
+                <div class="form-check ms-4 mt-1" id="tryOtherBox">
+                  <input class="form-check-input" type="checkbox" id="try_other_credentials" name="try_other_credentials" {{ 'checked' if try_other_credentials }}>
+                  <label class="form-check-label" for="try_other_credentials">If they fail, also try the other saved credential sets (by priority)</label>
+                </div>
+              </div>
+
+              <div class="col-md-12 mb-3" id="scheduleAddressesBox">
                 <label for="{{ form.subnets.id }}" class="form-label">{{ form.subnets.label.text }}</label>
                 {{ form.subnets(class="form-control", rows=4) }}
                 <small class="text-muted">{{ form.subnets.description }}</small>
@@ -134,7 +159,7 @@
               </div>
               
               {% if form.credential_set_id is defined %}
-              <div class="col-md-8 mb-3">
+              <div class="col-md-8 mb-3" id="credSetContainer">
                 <label for="{{ form.credential_set_id.id }}" class="form-label">{{ form.credential_set_id.label.text if form.credential_set_id.label else 'Credential Set' }}</label>
                 {{ form.credential_set_id(class="form-control") }}
                 <small class="text-muted">Choose a saved credential set, or "None" to use the username and password/key below.</small>
@@ -149,7 +174,7 @@
               {% endif %}
               
               {% if form.port is defined %}
-              <div class="col-md-4 mb-3">
+              <div class="col-md-4 mb-3" id="portContainer">
                 <label for="{{ form.port.id }}" class="form-label">{{ form.port.label.text if form.port.label else 'SSH Port' }}</label>
                 {{ form.port(class="form-control", type="number", min=1, max=65535) }}
                 <small class="text-muted">Default 22</small>
@@ -163,7 +188,7 @@
               </div>
               {% endif %}
               
-              <div class="col-md-6 mb-3">
+              <div class="col-md-6 mb-3" id="usernameContainer">
                 <label for="{{ form.username.id }}" class="form-label">{{ form.username.label.text }}</label>
                 {{ form.username(class="form-control") }}
                 {% if form.username.errors %}
@@ -345,6 +370,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='js/targets.js') }}"></script>
 <script>
 document.addEventListener('DOMContentLoaded', function() {
   const authTypeSelect = document.getElementById('{{ form.auth_type.id }}');
@@ -362,9 +388,37 @@ document.addEventListener('DOMContentLoaded', function() {
     return !!(credentialSetSelect && credentialSetSelect.value && credentialSetSelect.value !== '0');
   }
 
+  const hostsBox = document.getElementById('scheduleHostsBox');
+  const addressesBox = document.getElementById('scheduleAddressesBox');
+  const useHostCreds = document.getElementById('use_host_credentials');
+  const tryOtherBox = document.getElementById('tryOtherBox');
+  function fromRepository() {
+    const checked = document.querySelector('input[name="target_source"]:checked');
+    return !!(checked && checked.value === 'hosts');
+  }
+  function usingHostCredentials() {
+    return fromRepository() && useHostCreds && useHostCreds.checked;
+  }
+  function toggleTargets() {
+    const hosts = fromRepository();
+    hostsBox.style.display = hosts ? '' : 'none';
+    addressesBox.style.display = hosts ? 'none' : '';
+    tryOtherBox.style.display = usingHostCredentials() ? '' : 'none';
+    const own = usingHostCredentials();
+    ['credSetContainer', 'usernameContainer', 'sudoPasswordContainer'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.style.display = own ? 'none' : '';
+    });
+    const port = document.getElementById('portContainer');
+    if (port) port.style.display = hosts ? 'none' : '';
+    toggleAuthFields();
+  }
+  document.querySelectorAll('input[name="target_source"]').forEach(r => r.addEventListener('change', toggleTargets));
+  if (useHostCreds) useHostCreds.addEventListener('change', toggleTargets);
+
   // Toggle password/key fields based on auth type (hidden when a credential set is used)
   function toggleAuthFields() {
-    if (usingCredentialSet()) {
+    if (usingCredentialSet() || usingHostCredentials()) {
       passwordContainer.style.display = 'none';
       privateKeyContainer.style.display = 'none';
       if (authTypeContainer) authTypeContainer.style.display = 'none';
@@ -464,7 +518,7 @@ document.addEventListener('DOMContentLoaded', function() {
   serverInfoCheckbox.addEventListener('change', toggleDetailedInfo);
   
   // Initialize fields
-  toggleAuthFields();
+  toggleTargets();
   toggleCustomInterval();
   toggleDetailedInfo();
   

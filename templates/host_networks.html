@@ -1,0 +1,41 @@
+{% extends 'base.html' %}
+{% from '_hosts.html' import nav with context %}
+{% block title %}Networks{% endblock %}
+{% block content %}
+<h1><i class="fas fa-network-wired me-2"></i> Networks</h1>
+{{ nav('networks', nav) }}
+<p class="text-muted">Name your VLANs and subnets. Every host whose address is inside a network gets the network's tag
+automatically, now and whenever hosts are added or change address. You can then pick "all hosts in office-vlan"
+when granting AI agents or (soon) when scanning.</p>
+
+<div class="card mb-4"><div class="card-header">New network</div><div class="card-body">
+    <form method="POST" class="row g-2">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="col-md-3"><label class="form-label" for="nname">Name (becomes the tag)</label>
+            <input class="form-control" id="nname" name="name" required maxlength="64" placeholder="e.g. vlan-20-web"></div>
+        <div class="col-md-5"><label class="form-label" for="nranges">Ranges</label>
+            <textarea class="form-control" id="nranges" name="ranges" rows="2" required placeholder="10.20.0.0/24&#10;10.21.0.10-10.21.0.50"></textarea>
+            <div class="form-text">Subnets (10.20.0.0/24), single addresses, or ranges (10.21.0.10-50); one per line or comma separated.</div></div>
+        <div class="col-md-4"><label class="form-label" for="ndesc">Description</label>
+            <input class="form-control" id="ndesc" name="description" maxlength="255" placeholder="e.g. DMZ web servers"></div>
+        <div class="col-12"><button class="btn btn-primary">Add network</button></div>
+    </form>
+</div></div>
+
+{% for n in networks %}
+<div class="card mb-3"><div class="card-body">
+    <form method="POST" action="{{ url_for('host_network_edit', network_id=n.id) }}" class="row g-2 align-items-start">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="col-md-3"><strong>{{ n.name }}</strong><br>
+            <a class="small" href="{{ url_for('hosts_list', tag=n.name) }}">{{ counts.get(n.tag_id, 0) }} host(s)</a></div>
+        <div class="col-md-4"><textarea class="form-control form-control-sm" name="ranges" rows="2" aria-label="Ranges of {{ n.name }}">{{ n.ranges }}</textarea></div>
+        <div class="col-md-3"><input class="form-control form-control-sm" name="description" maxlength="255" value="{{ n.description or '' }}" aria-label="Description of {{ n.name }}"></div>
+        <div class="col-md-2 d-flex gap-1"><button class="btn btn-sm btn-outline-primary">Save</button></div>
+    </form>
+    <form method="POST" action="{{ url_for('host_network_delete', network_id=n.id) }}" class="mt-2" onsubmit="return confirm('Delete network {{ n.name }}? Its tag is removed from the hosts.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-sm btn-outline-danger">Delete network</button>
+    </form>
+</div></div>
+{% else %}<p class="text-muted">No networks yet.</p>{% endfor %}
+{% endblock %}

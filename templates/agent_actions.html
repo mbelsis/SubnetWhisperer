@@ -5,20 +5,66 @@
     <h1><i class="fas fa-terminal me-2"></i> Actions</h1>
     <a class="btn btn-primary ms-auto" href="{{ url_for('agent_action_edit') }}"><i class="fas fa-plus me-1"></i> New action</a>
 </div>
+{% if changed %}
+<div class="alert alert-info d-flex align-items-start">
+    <div class="me-3">
+        <strong>{{ changed|length }} built-in action{{ 's' if changed|length != 1 }} differ{{ 's' if changed|length == 1 }} from the version in this release</strong>
+        (marked <span class="badge bg-info text-dark">update</span> below). Either this release improved them, or someone
+        here edited them. Updating puts the built-in version back and discards local edits; enabled state and grants
+        stay as they are. Open an action to see which fields differ.
+    </div>
+    <form method="POST" action="{{ url_for('agent_actions_reset_all') }}" class="ms-auto"
+          onsubmit="return confirm('Update {{ changed|length }} built-in actions to this release? Local edits to them are lost.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-info text-nowrap">Update all</button>
+    </form>
+</div>
+{% endif %}
 <p class="lead">The only commands agents can run. Agents choose an action and fill in its typed parameters; they never write commands. Write actions change servers: grant them with care. Every run is also checked against the <a href="{{ url_for('agent_policy') }}">deny policy</a>. New actions start disabled.</p>
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+    <input id="action-filter" type="search" class="form-control" style="max-width: 360px"
+           placeholder="Find an action (name, title or command)" aria-label="Find an action">
+    <div class="form-check ms-2">
+        <input class="form-check-input" type="checkbox" id="only-enabled">
+        <label class="form-check-label" for="only-enabled">Enabled only</label>
+    </div>
+    <div class="ms-auto">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="expand-all">Expand all</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="collapse-all">Collapse all</button>
+    </div>
+</div>
+<div class="accordion" id="action-categories">
 {% for category, actions in categories.items() %}
-<h5 class="mt-4">{{ category }}</h5>
-<div class="card"><div class="card-body p-0"><div class="table-responsive">
+{% set cid = 'cat-' ~ loop.index %}
+{% set n_enabled = actions|selectattr('enabled')|list|length %}
+{% set n_write = actions|selectattr('risk', 'equalto', 'write')|list|length %}
+{% set n_update = actions|selectattr('name', 'in', changed)|list|length %}
+<div class="accordion-item action-category" data-category="{{ category }}">
+    <h2 class="accordion-header">
+        <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#{{ cid }}"
+                aria-expanded="false" aria-controls="{{ cid }}">
+            <i class="fas fa-chevron-down category-arrow me-3" aria-hidden="true"></i>
+            <span class="fw-semibold me-3">{{ category }}</span>
+            <span class="badge bg-secondary me-1">{{ actions|length }} action{{ 's' if actions|length != 1 }}</span>
+            {% if n_enabled %}<span class="badge bg-success me-1">{{ n_enabled }} enabled</span>{% endif %}
+            {% if n_write %}<span class="badge bg-danger me-1">{{ n_write }} write</span>{% endif %}
+            {% if n_update %}<span class="badge bg-info me-1">{{ n_update }} update</span>{% endif %}
+            <span class="badge bg-primary me-1 match-count d-none"></span>
+        </button>
+    </h2>
+    <div id="{{ cid }}" class="accordion-collapse collapse">
+        <div class="accordion-body p-0"><div class="table-responsive">
 <table class="table table-striped table-sm mb-0 align-middle">
-    <thead><tr><th style="width: 18%">Name</th><th>Command template</th><th style="width: 16%">Parameters</th><th style="width: 12%"></th><th style="width: 8%">Enabled</th><th style="width: 12%"></th></tr></thead>
+    <thead><tr><th style="width: 22%">Name</th><th>What it runs</th><th style="width: 16%">Parameters</th><th style="width: 12%">Type</th><th style="width: 8%">Status</th><th style="width: 12%"></th></tr></thead>
     <tbody>
     {% for a in actions %}
-    <tr>
-        <td>{{ a.name }}<br><small class="text-muted">{{ a.title }}</small></td>
-        <td><code class="small">{{ a.command_template }}</code></td>
+    <tr class="action-row" data-enabled="{{ 'yes' if a.enabled else 'no' }}"
+        data-search="{{ (a.name ~ ' ' ~ a.title ~ ' ' ~ a.command_template)|lower }}">
+        <td><strong>{{ a.name }}</strong>{% if a.name in changed %} <span class="badge bg-info" title="Differs from the built-in version in this release">update</span>{% endif %}<br><small class="text-muted">{{ a.title }}</small></td>
+        <td><code class="small" title="Open the action to see the full command">{{ a.command_template|truncate(140, True, '…') }}</code></td>
         <td>{% for p in a.parameter_definitions() %}<span class="badge bg-secondary me-1">{{ p.name }}: {{ p.type }}</span>{% endfor %}</td>
-        <td>{% if a.risk == 'write' %}<span class="badge bg-danger">write</span>{% else %}<span class="badge bg-info text-dark">read</span>{% endif %}
-            {% if a.use_sudo %}<span class="badge bg-warning text-dark">sudo</span>{% endif %}
+        <td>{% if a.risk == 'write' %}<span class="badge bg-danger">write</span>{% else %}<span class="badge bg-info">read</span>{% endif %}
+            {% if a.use_sudo %}<span class="badge bg-warning">sudo</span>{% endif %}
             {% if a.exempt_paths() %}<span class="badge bg-primary" title="May read paths the deny policy protects: {{ a.exempt_paths()|join(', ') }}">policy exempt</span>{% endif %}</td>
         <td>{% if a.enabled %}<span class="badge bg-success">enabled</span>{% else %}<span class="badge bg-secondary">disabled</span>{% endif %}</td>
         <td class="text-end text-nowrap">
@@ -32,8 +78,56 @@
     {% endfor %}
     </tbody>
 </table>
-</div></div></div>
+        </div></div>
+    </div>
+</div>
 {% else %}
 <p class="text-muted">No actions.</p>
 {% endfor %}
+</div>
+<p class="text-muted small mt-2" id="no-match" hidden>No action matches.</p>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+    const KEY = 'actions-open-categories';
+    const items = [...document.querySelectorAll('.action-category')];
+    const filter = document.getElementById('action-filter');
+    const onlyEnabled = document.getElementById('only-enabled');
+    const panel = item => bootstrap.Collapse.getOrCreateInstance(item.querySelector('.accordion-collapse'), {toggle: false});
+    const saveOpen = () => sessionStorage.setItem(KEY, JSON.stringify(
+        items.filter(i => i.querySelector('.accordion-collapse').classList.contains('show')).map(i => i.dataset.category)));
+    // reopen the categories that were open before (e.g. after saving an action)
+    const wasOpen = JSON.parse(sessionStorage.getItem(KEY) || '[]');
+    items.forEach(i => { if (wasOpen.includes(i.dataset.category)) panel(i).show(); });
+    items.forEach(i => i.querySelector('.accordion-collapse').addEventListener('shown.bs.collapse', saveOpen));
+    items.forEach(i => i.querySelector('.accordion-collapse').addEventListener('hidden.bs.collapse', saveOpen));
+    document.getElementById('expand-all').addEventListener('click', () => items.forEach(i => i.hidden || panel(i).show()));
+    document.getElementById('collapse-all').addEventListener('click', () => items.forEach(i => panel(i).hide()));
+
+    function apply() {
+        const q = filter.value.trim().toLowerCase();
+        const active = q !== '' || onlyEnabled.checked;
+        let any = false;
+        items.forEach(item => {
+            let n = 0;
+            item.querySelectorAll('.action-row').forEach(row => {
+                const show = (!q || row.dataset.search.includes(q)) && (!onlyEnabled.checked || row.dataset.enabled === 'yes');
+                row.hidden = !show;
+                if (show) n++;
+            });
+            const badge = item.querySelector('.match-count');
+            badge.textContent = n + ' shown';
+            badge.classList.toggle('d-none', !active);
+            item.hidden = active && n === 0;
+            if (active && n) panel(item).show();
+            any = any || n > 0;
+        });
+        document.getElementById('no-match').hidden = any;
+    }
+    filter.addEventListener('input', apply);
+    onlyEnabled.addEventListener('change', apply);
+})();
+</script>
 {% endblock %}

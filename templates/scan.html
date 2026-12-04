@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% from '_targets.html' import target_picker with context %}
 
 {% block title %}Scan Subnets{% endblock %}
 
@@ -33,7 +34,22 @@
                     <div class="tab-pane fade show active" id="manual" role="tabpanel" aria-labelledby="manual-tab">
                         <div id="scanFormAlerts"></div>
                         <form id="scan_form" novalidate>
-                            <div class="row">
+                            <fieldset class="mb-3">
+                                <legend class="form-label fs-6 fw-semibold mb-2">Scan</legend>
+                                <div class="form-check form-check-inline">
+                                    <input class="form-check-input" type="radio" name="target_source" id="source_hosts" value="hosts" {{ 'checked' if repository_hosts else '' }} {{ 'disabled' if not repository_hosts }}>
+                                    <label class="form-check-label" for="source_hosts"><i class="fas fa-server me-1"></i> hosts from the Host Repository{% if not repository_hosts %} <span class="text-muted">(none yet: <a href="{{ url_for('hosts_list') }}">add hosts</a>)</span>{% endif %}</label>
+                                </div>
+                                <div class="form-check form-check-inline">
+                                    <input class="form-check-input" type="radio" name="target_source" id="source_addresses" value="addresses" {{ 'checked' if not repository_hosts }}>
+                                    <label class="form-check-label" for="source_addresses"><i class="fas fa-network-wired me-1"></i> addresses I type (subnets, ranges)</label>
+                                </div>
+                            </fieldset>
+                            <div id="hosts_box" class="mb-3 {{ 'd-none' if not repository_hosts }}">
+                                {{ target_picker(host_tags) }}
+                                <div class="form-text">Each host is reached on its own SSH port.</div>
+                            </div>
+                            <div class="row" id="addresses_box">
                                 <div class="col-md-6 mb-3">
                                     <label for="subnets" class="form-label">Subnets or IP Addresses</label>
                                     <textarea id="subnets" name="subnets" class="form-control" rows="5"
@@ -74,13 +90,27 @@
                                         <div class="card-header d-flex justify-content-between align-items-center">
                                             <span>Authentication Options</span>
                                             {% if current_user.is_admin %}
-                                            <div class="form-check form-switch">
+                                            <div class="form-check form-switch" id="cred_set_switch">
                                                 <input class="form-check-input" type="checkbox" id="use_credential_sets" name="use_credential_sets">
                                                 <label class="form-check-label" for="use_credential_sets">Use Saved Credential Sets</label>
                                             </div>
                                             {% endif %}
                                         </div>
                                         <div class="card-body">
+                                            {% if current_user.is_admin %}
+                                            <div id="host_credentials_box" class="mb-3">
+                                                <div class="form-check form-switch">
+                                                    <input class="form-check-input" type="checkbox" id="use_host_credentials" name="use_host_credentials" checked>
+                                                    <label class="form-check-label" for="use_host_credentials"><strong>Use each host's own credential sets</strong> (in the order set on the host; the one that worked last time first)</label>
+                                                </div>
+                                                <div class="form-check ms-4 mt-1" id="try_other_box">
+                                                    <input class="form-check-input" type="checkbox" id="try_other_credentials" name="try_other_credentials">
+                                                    <label class="form-check-label" for="try_other_credentials">If they fail, also try the other saved credential sets (by priority)</label>
+                                                    <div class="form-text">Off by default: extra failed logins can lock accounts.</div>
+                                                </div>
+                                            </div>
+                                            {% endif %}
+                                            <div id="other_credentials_box">
                                             {% if current_user.is_admin %}
                                             <!-- Credential Sets Section (admin only, initially hidden) -->
                                             <div id="credential_set_section" class="d-none">
@@ -171,6 +201,7 @@
                                                     </div>
                                                 </div>
                                             </div>
+                                            </div><!-- /other_credentials_box -->
                                         </div>
                                     </div>
                                 </div>
@@ -220,13 +251,13 @@
                                     <div class="form-text">Parallel SSH connections</div>
                                 </div>
                                 
-                                <div class="col-md-2 mb-3">
+                                <div class="col-md-2 mb-3" id="port_box">
                                     <label for="port" class="form-label">SSH Port</label>
                                     <input type="number" id="port" name="port" class="form-control" value="22" min="1" max="65535">
                                     <div class="form-text">Default 22</div>
                                 </div>
                                 
-                                <div class="col-md-4 mb-3 d-flex align-items-start pt-md-4">
+                                <div class="col-md-4 mb-3 d-flex align-items-start pt-md-4" id="validate_box">
                                     <button type="button" id="validateSubnets" class="btn btn-info me-2">
                                         <i class="fas fa-check-circle me-1"></i> Validate Subnets
                                     </button>
@@ -353,5 +384,6 @@ ip_address,location,notes
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='js/targets.js') }}"></script>
 <script src="{{ url_for('static', filename='js/scan.js') }}"></script>
 {% endblock %}

@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import logging
@@ -129,7 +130,8 @@ def _database_uri():
 app.secret_key = _get_or_create_secret()
 
 # Configure database
-app.config["SQLALCHEMY_DATABASE_URI"] = _database_uri()
+import db_crypto  # noqa: E402  (whole-database encryption with SQLCipher when DATABASE_KEY is set)
+app.config["SQLALCHEMY_DATABASE_URI"] = db_crypto.configure(_database_uri())
 app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
     "pool_recycle": 300,
     "pool_pre_ping": True,
@@ -137,15 +139,33 @@ app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
 if app.config["SQLALCHEMY_DATABASE_URI"].startswith("sqlite"):
     # Scan workers write from many threads; wait for locks instead of failing
     app.config["SQLALCHEMY_ENGINE_OPTIONS"]["connect_args"] = {"timeout": 30}
+if app.config["SQLALCHEMY_DATABASE_URI"].startswith("sqlite+pysqlcipher"):
+    # The SQLCipher dialect defaults to SingletonThreadPool, which closes connections that other
+    # threads are still using once there are more threads than its size (scan workers, parallel
+    # agent runs). Use the same pool as plain SQLite files, shared between threads.
+    from sqlalchemy.pool import QueuePool
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"]["poolclass"] = QueuePool
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"]["connect_args"]["check_same_thread"] = False
+
+
+try:
+    import sqlcipher3.dbapi2 as _sqlcipher
+    _SQLITE_CONNECTIONS = (sqlite3.Connection, _sqlcipher.Connection)
+except ImportError:  # pragma: no cover - sqlcipher3 is a dependency; plain SQLite still works
+    _SQLITE_CONNECTIONS = (sqlite3.Connection,)
 
 
 @event.listens_for(Engine, "connect")
 def _configure_sqlite(dbapi_connection, connection_record):
     """WAL lets readers work while a scan writes; busy_timeout waits for locks."""
-    if not isinstance(dbapi_connection, sqlite3.Connection):
+    if not isinstance(dbapi_connection, _SQLITE_CONNECTIONS):
         return
     cursor = dbapi_connection.cursor()
     try:
+        if not isinstance(dbapi_connection, sqlite3.Connection):
+            # SQLCipher: the key must come before any other statement. This hook runs before
+            # the dialect's own (which sends it again, harmlessly).
+            cursor.execute(f"PRAGMA key = {db_crypto._quote_key(db_crypto.database_key())}")
         cursor.execute("PRAGMA busy_timeout=30000")
         if _env_flag("SQLITE_WAL", default=True):
             cursor.execute("PRAGMA journal_mode=WAL")
@@ -581,7 +601,10 @@ def scan():
     # Populate form choices
     form.command_template.choices = [(t.id, t.name) for t in templates]
 
-    return render_template('scan.html', form=form, templates=templates, credential_sets=credential_sets)
+    from models import Host, HostGroup
+    return render_template('scan.html', form=form, templates=templates, credential_sets=credential_sets,
+                           host_tags=HostGroup.query.order_by(HostGroup.kind, HostGroup.name).all(),
+                           repository_hosts=Host.query.count())
 
 
 def _as_bool(value):
@@ -681,6 +704,12 @@ def start_scan():
     use_credential_sets = _as_bool(get('use_credential_sets'))
     multiple_credentials = _as_bool(get('multiple_credentials'))
     credential_set_id = get(credset_key)
+    # Targets: typed addresses, or hosts from the Host Repository (each on its own port)
+    from_repository = (get('target_source') or 'addresses') == 'hosts'
+    use_host_credentials = from_repository and _as_bool(get('use_host_credentials'))
+    try_other_credentials = use_host_credentials and _as_bool(get('try_other_credentials'))
+    if use_host_credentials and not current_user.is_admin:
+        return _json_error("Only admins can scan with the hosts' saved credential sets", 403)
 
     try:
         concurrency = _as_int(get('concurrency'), 10, 1, MAX_CONCURRENCY, 'Concurrency')
@@ -689,7 +718,7 @@ def start_scan():
         return _json_error(str(e))
 
     # Validate subnets early
-    if not subnets or not isinstance(subnets, str):
+    if not from_repository and (not subnets or not isinstance(subnets, str)):
         return _json_error("No subnets provided")
 
     # Authentication info initialization
@@ -701,7 +730,11 @@ def start_scan():
     credential_set_ids = None
 
     # Handle credential sets logic
-    if use_credential_sets:
+    if use_host_credentials:
+        username, auth_type = "(each host's credential sets)", 'password'
+        if try_other_credentials:
+            credential_set_ids = [c.id for c in CredentialSet.query.order_by(CredentialSet.priority.desc()).all()]
+    elif use_credential_sets:
         if not current_user.is_admin:
             return _json_error("Only admins can scan with saved credential sets", 403)
         if not credential_set_id and not multiple_credentials:
@@ -742,18 +775,39 @@ def start_scan():
         if auth_type == 'key' and not private_key:
             return _json_error("Private key is required")
 
-    # Parse subnets
     errors = []
-    try:
-        ip_addresses = parse_subnet_input(subnets, errors=errors)
-    except ValueError as e:
-        return _json_error(str(e))
-    except Exception:
-        logger.exception("Error parsing subnets")
-        return _json_error("Could not parse the subnet input")
-    if not ip_addresses:
-        detail = f": {'; '.join(errors[:5])}" if errors else ""
-        return _json_error(f"No valid IP addresses found{detail}")
+    selection = None
+    targets = None
+    if from_repository:
+        import host_repository
+        raw = data.get('targets') if request.is_json else None
+        selection, problem = (host_repository.normalize_selection(raw) if request.is_json
+                              else host_repository.selection_from_form(request.form))
+        if problem:
+            return _json_error(problem)
+        hosts, info = host_repository.resolve_selection(selection)
+        if info['unknown']:
+            return _json_error("These hosts are not in the Host Repository: " + ', '.join(info['unknown'][:10]))
+        if not hosts:
+            return _json_error("No enabled host matches the selection")
+        targets = host_repository.scan_targets(hosts, use_host_credentials,
+                                               credential_set_ids if try_other_credentials else ())
+        ip_addresses = [t['address'] for t in targets]
+        if use_host_credentials and not try_other_credentials:
+            credential_set_ids = sorted({i for t in targets for i in t['credential_set_ids']})
+        subnets = host_repository.describe_selection(selection)
+    else:
+        # Parse subnets
+        try:
+            ip_addresses = parse_subnet_input(subnets, errors=errors)
+        except ValueError as e:
+            return _json_error(str(e))
+        except Exception:
+            logger.exception("Error parsing subnets")
+            return _json_error("Could not parse the subnet input")
+        if not ip_addresses:
+            detail = f": {'; '.join(errors[:5])}" if errors else ""
+            return _json_error(f"No valid IP addresses found{detail}")
 
     restriction = _target_restriction_error(ip_addresses, block_special=not current_user.is_admin)
     if restriction:
@@ -778,7 +832,8 @@ def start_scan():
         collect_server_info=collect_server_info,
         collect_detailed_info=collect_detailed_info,
         total_ips=len(ip_addresses),
-        created_by_id=current_user.id
+        created_by_id=current_user.id,
+        target_selection=json.dumps(selection) if selection else None,
     )
     db.session.add(scan_session)
     db.session.commit()
@@ -791,8 +846,8 @@ def start_scan():
     try:
         start_scan_session(
             scan_session_id=scan_id,
-            ip_addresses=ip_addresses,
-            username=username,
+            ip_addresses=targets if targets is not None else ip_addresses,
+            username=None if use_host_credentials else username,
             password=password,
             private_key=private_key,
             commands=commands,
@@ -816,9 +871,12 @@ def start_scan():
                  credential_set_ids=credential_set_ids, template_id=template_id or None,
                  commands=[c[:200] for c in commands[:50]], command_count=len(commands),
                  collect_server_info=collect_server_info, collect_detailed_info=collect_detailed_info,
-                 concurrency=concurrency)
+                 concurrency=concurrency, target_selection=selection,
+                 host_credentials=use_host_credentials or None,
+                 try_other_credentials=try_other_credentials or None)
 
-    message = f"Scan started with {len(ip_addresses)} IP addresses"
+    message = (f"Scan started on {len(ip_addresses)} hosts" if from_repository
+               else f"Scan started with {len(ip_addresses)} IP addresses")
     if errors:
         message += f" ({len(errors)} invalid entries skipped)"
     return jsonify({
@@ -1260,18 +1318,40 @@ def _apply_schedule_form(scheduled_scan, form, is_new):
     from encryption_utils import encrypt_data
     from models import CredentialSet
 
+    import host_repository
+    from_repository = request.form.get('target_source') == 'hosts'
+    use_host_credentials = from_repository and request.form.get('use_host_credentials') == 'on'
+    scheduled_scan.target_source = 'hosts' if from_repository else 'addresses'
+    scheduled_scan.use_host_credentials = use_host_credentials
+    scheduled_scan.try_other_credentials = use_host_credentials and request.form.get('try_other_credentials') == 'on'
+    if from_repository:
+        selection, problem = host_repository.selection_from_form(request.form)
+        if problem:
+            return problem
+        _, info = host_repository.resolve_selection(selection)
+        if info['unknown']:
+            return 'These hosts are not in the Host Repository: ' + ', '.join(info['unknown'][:10])
+        scheduled_scan.target_selection = json.dumps(selection)
+    else:
+        scheduled_scan.target_selection = None
+
     credential_set = None
-    if form.credential_set_id.data:
+    if form.credential_set_id.data and not use_host_credentials:
         credential_set = db.session.get(CredentialSet, form.credential_set_id.data)
         if credential_set is None:
             return 'Selected credential set does not exist.'
 
     scheduled_scan.name = form.name.data
     scheduled_scan.description = form.description.data
-    scheduled_scan.subnets = form.subnets.data
+    scheduled_scan.subnets = '' if from_repository else (form.subnets.data or '')
     scheduled_scan.credential_set_id = credential_set.id if credential_set else None
-    scheduled_scan.username = credential_set.username if credential_set else form.username.data
-    scheduled_scan.auth_type = credential_set.auth_type if credential_set else form.auth_type.data
+    if use_host_credentials:
+        scheduled_scan.username, scheduled_scan.auth_type = "(each host's credential sets)", 'password'
+    else:
+        scheduled_scan.username = credential_set.username if credential_set else (form.username.data or '')
+        scheduled_scan.auth_type = credential_set.auth_type if credential_set else form.auth_type.data
+        if not scheduled_scan.username:
+            return 'Enter an SSH username or choose a credential set.'
     scheduled_scan.port = form.port.data or 22
     scheduled_scan.command_template_id = form.command_template.data or None
     scheduled_scan.custom_commands = form.custom_commands.data
@@ -1288,7 +1368,11 @@ def _apply_schedule_form(scheduled_scan, form, is_new):
     keep_key = not is_new and request.form.get('keep_existing_key') == 'on'
     keep_sudo = not is_new and request.form.get('keep_existing_sudo_password') == 'on'
 
-    if not credential_set:
+    if use_host_credentials:
+        scheduled_scan.password_encrypted = None
+        scheduled_scan.private_key_encrypted = None
+        scheduled_scan.private_key_passphrase_encrypted = None
+    elif not credential_set:
         if form.auth_type.data == 'password':
             if form.password.data and not keep_password:
                 scheduled_scan.password_encrypted = encrypt_data(form.password.data)
@@ -1317,16 +1401,17 @@ def _apply_schedule_form(scheduled_scan, form, is_new):
         scheduled_scan.sudo_password_encrypted = encrypt_data(form.sudo_password.data)
 
     # Validate the subnet list now rather than failing at run time
-    from subnet_utils import parse_subnet_input
-    try:
-        schedule_ips = parse_subnet_input(form.subnets.data or '')
-        if not schedule_ips:
-            return 'No valid IP addresses found in the subnets field.'
-    except ValueError as e:
-        return str(e)
-    restriction = _target_restriction_error(schedule_ips, block_special=False)
-    if restriction:
-        return restriction
+    if not from_repository:
+        from subnet_utils import parse_subnet_input
+        try:
+            schedule_ips = parse_subnet_input(form.subnets.data or '')
+            if not schedule_ips:
+                return 'No valid IP addresses found in the subnets field.'
+        except ValueError as e:
+            return str(e)
+        restriction = _target_restriction_error(schedule_ips, block_special=False)
+        if restriction:
+            return restriction
 
     if form.end_date.data and form.end_date.data <= datetime.utcnow() and form.is_active.data:
         return 'End date is in the past; the schedule would never run.'
@@ -1340,6 +1425,10 @@ def _schedule_audit_details(scheduled_scan, form):
     """Non-secret description of a schedule for the audit log."""
     return dict(
         name=scheduled_scan.name, subnets=(scheduled_scan.subnets or '')[:500],
+        target_source=scheduled_scan.target_source,
+        target_selection=json.loads(scheduled_scan.target_selection) if scheduled_scan.target_selection else None,
+        host_credentials=scheduled_scan.use_host_credentials or None,
+        try_other_credentials=scheduled_scan.try_other_credentials or None,
         ssh_username=scheduled_scan.username, auth_type=scheduled_scan.auth_type,
         credential_set_id=scheduled_scan.credential_set_id,
         template_id=scheduled_scan.command_template_id,
@@ -1349,6 +1438,27 @@ def _schedule_audit_details(scheduled_scan, form):
         private_key_changed=bool(form.private_key.data) or None,
         sudo_password_changed=bool(form.sudo_password.data) or None,
     )
+
+
+def _schedule_target_context(scheduled_scan):
+    """Template values for the schedule's target choice (posted values win after an error)."""
+    import host_repository
+    from models import Host, HostGroup
+    if request.method == 'POST':
+        source = request.form.get('target_source') or 'addresses'
+        selection, _ = host_repository.selection_from_form(request.form)
+        own = request.form.get('use_host_credentials') == 'on'
+        other = request.form.get('try_other_credentials') == 'on'
+    elif scheduled_scan is not None:
+        source = scheduled_scan.target_source or 'addresses'
+        selection = json.loads(scheduled_scan.target_selection) if scheduled_scan.target_selection else None
+        own, other = bool(scheduled_scan.use_host_credentials), bool(scheduled_scan.try_other_credentials)
+    else:
+        source = 'hosts' if Host.query.first() else 'addresses'
+        selection, own, other = None, True, False
+    return {'target_source': source, 'target_selection': selection, 'use_host_credentials': own,
+            'try_other_credentials': other, 'repository_hosts': Host.query.count(),
+            'host_tags': HostGroup.query.order_by(HostGroup.kind, HostGroup.name).all()}
 
 
 @app.route('/schedules/create', methods=['GET', 'POST'])
@@ -1378,7 +1488,7 @@ def create_schedule():
     if not form.start_date.data:
         form.start_date.data = datetime.utcnow()
 
-    return render_template('schedule_form.html', form=form, schedule=None)
+    return render_template('schedule_form.html', form=form, schedule=None, **_schedule_target_context(None))
 
 @app.route('/schedules/<int:schedule_id>', methods=['GET'])
 @admin_required
@@ -1421,7 +1531,8 @@ def edit_schedule(schedule_id):
     # Add property to check if private key exists
     scheduled_scan.has_private_key = bool(scheduled_scan.private_key_encrypted)
 
-    return render_template('schedule_form.html', form=form, schedule=scheduled_scan)
+    return render_template('schedule_form.html', form=form, schedule=scheduled_scan,
+                           **_schedule_target_context(scheduled_scan))
 
 @app.route('/schedules/<int:schedule_id>/activate', methods=['POST'])
 @admin_required
@@ -1522,9 +1633,44 @@ def _save_credential_set(credential_set, form, is_new):
             credential_set.private_key_passphrase_encrypted = encrypt_data(form.private_key_passphrase.data)
         credential_set.password_encrypted = None
 
-    if form.sudo_password.data:
+    # Root access: the stored "sudo password" is the method's password (root password for su)
+    import privilege
+    method = request.form.get('privilege_method') or 'sudo'
+    if method not in privilege.METHODS:
+        return 'Unknown root access method.'
+    previous = credential_set.privilege_method or 'sudo'
+    if form.sudo_password.data and method in privilege.PASSWORD_LABELS:
         credential_set.sudo_password_encrypted = encrypt_data(form.sudo_password.data)
+    elif method not in privilege.PASSWORD_LABELS:
+        credential_set.sudo_password_encrypted = None  # doas and none use no password: keep none stored
+    elif method == 'su' and (is_new or previous != 'su' or not credential_set.sudo_password_encrypted):
+        return 'su needs the root password: enter it in the Root password field.'
+    elif not is_new and previous == 'su' and method != 'su':
+        credential_set.sudo_password_encrypted = None  # never reuse a root password as a sudo password
+    credential_set.privilege_method = method
+
+    # Usable on: all hosts, or only Host Repository hosts with one of these tags
+    import host_repository
+    names = request.form.getlist('usable_tags') if request.form.get('usable_on') == 'tags' else []
+    if request.form.get('usable_on') == 'tags' and not names:
+        return 'Choose the tags this credential set may be used on, or "all hosts".'
+    if credential_set.id is None:
+        db.session.add(credential_set)
+        db.session.flush()
+    unknown = host_repository.set_credential_tags(credential_set, names)
+    if unknown:
+        return 'Unknown tags: ' + ', '.join(unknown)
     return None
+
+
+def _credential_hosts_not_allowed(credential_set):
+    """Names of hosts that list this credential set but are not allowed to receive it."""
+    import host_repository
+    from models import Host, host_credential_sets
+    hosts = Host.query.filter((Host.credential_set_id == credential_set.id) | Host.id.in_(
+        db.session.query(host_credential_sets.c.host_id)
+        .filter(host_credential_sets.c.credential_set_id == credential_set.id))).order_by(Host.name).all()
+    return [h.name for h in hosts if host_repository.disallowed_credentials(h.id, [credential_set.id])]
 
 
 def _credential_audit_details(credential_set, form):
@@ -1533,6 +1679,9 @@ def _credential_audit_details(credential_set, form):
         ssh_username=credential_set.username, auth_type=credential_set.auth_type,
         priority=credential_set.priority, description=credential_set.description,
         allowed_networks=credential_set.allowed_networks,
+        usable_on_tags=sorted(__import__('host_repository').credential_tags([credential_set.id])
+                              .get(credential_set.id, {}).values()) or 'all hosts',
+        root_access=credential_set.privilege_method or 'sudo',
         password_changed=bool(form.password.data) or None,
         private_key_changed=bool(form.private_key.data) or None,
         key_passphrase_changed=bool(form.private_key_passphrase.data) or None,
@@ -1552,6 +1701,7 @@ def credentials():
         credential_set = CredentialSet()
         error = _save_credential_set(credential_set, form, is_new=True)
         if error:
+            db.session.rollback()
             flash(error, 'danger')
         else:
             db.session.add(credential_set)
@@ -1562,7 +1712,11 @@ def credentials():
             return redirect(url_for('credentials'))
 
     credential_sets = CredentialSet.query.order_by(CredentialSet.priority.desc()).all()
-    return render_template('credentials.html', form=form, credential_sets=credential_sets)
+    import host_repository
+    from models import HostGroup
+    return render_template('credentials.html', form=form, credential_sets=credential_sets,
+                           usable_tags=host_repository.credential_tags([c.id for c in credential_sets]),
+                           host_tags=HostGroup.query.order_by(HostGroup.kind, HostGroup.name).all())
 
 
 def _form_error_text(form):
@@ -1582,6 +1736,7 @@ def add_credential():
         credential_set = CredentialSet()
         error = _save_credential_set(credential_set, form, is_new=True)
         if error:
+            db.session.rollback()
             flash(error, 'danger')
         else:
             db.session.add(credential_set)
@@ -1618,6 +1773,11 @@ def edit_credential():
             audit.record('credential.update', 'credential_set', credential_set.id,
                          **_credential_audit_details(credential_set, form))
             flash('Credential set updated successfully!', 'success')
+            blocked = _credential_hosts_not_allowed(credential_set)
+            if blocked:
+                flash(f'{len(blocked)} host(s) list this credential set but do not have its tags, so it will '
+                      f'not be used on them: ' + ', '.join(blocked[:20]) + (' …' if len(blocked) > 20 else ''),
+                      'warning')
     else:
         flash('Error updating credential set: ' + _form_error_text(form), 'danger')
 
@@ -1640,15 +1800,18 @@ def delete_credential():
     if in_use:
         flash(f'Credential set is used by {in_use} scheduled scan(s); change those schedules first.', 'danger')
         return redirect(url_for('credentials'))
-    from models import Host
-    hosts = [h.name for h in Host.query.filter_by(credential_set_id=credential_id).order_by(Host.name)]
-    if hosts:
-        flash('Credential set is used by agent host(s) ' + ', '.join(hosts)
-              + '; change or delete those hosts first.', 'danger')
+    import host_repository
+    stranded = host_repository.remove_credential_everywhere(credential_id)
+    if stranded:
+        db.session.rollback()
+        flash('Credential set is the only one of host(s) ' + ', '.join(stranded[:20])
+              + (' …' if len(stranded) > 20 else '') + '; give them another credential set first.', 'danger')
         return redirect(url_for('credentials'))
 
     db.session.execute(scan_session_credentials.delete().where(
         scan_session_credentials.c.credential_set_id == credential_id))
+    from models import credential_set_tags
+    db.session.execute(credential_set_tags.delete().where(credential_set_tags.c.credential_set_id == credential_id))
     cred_username = credential_set.username
     db.session.delete(credential_set)
     db.session.commit()
@@ -1663,7 +1826,10 @@ def get_credential(credential_id):
     from models import CredentialSet
 
     credential_set = CredentialSet.query.get_or_404(credential_id)
-    return jsonify(credential_set.to_dict())
+    import host_repository
+    data = credential_set.to_dict()
+    data['usable_tags'] = sorted(host_repository.credential_tags([credential_set.id]).get(credential_set.id, {}).values())
+    return jsonify(data)
 
 AUDIT_PAGE_SIZE = 100
 
@@ -1692,10 +1858,86 @@ def audit_log():
     events = (query.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
               .offset((page - 1) * AUDIT_PAGE_SIZE).limit(AUDIT_PAGE_SIZE).all())
     categories = ['auth', 'user', 'scan', 'credential', 'schedule', 'template', 'retention',
-                  'agent', 'run', 'host', 'host_group', 'action', 'policy']
+                  'agent', 'run', 'host', 'host_group', 'action', 'policy', 'backup']
     return render_template('audit.html', events=events, total=total, page=page,
                            pages=max((total + AUDIT_PAGE_SIZE - 1) // AUDIT_PAGE_SIZE, 1),
                            action=action, actor=actor, categories=categories)
+
+
+@app.route('/backup')
+@admin_required
+def backup_page():
+    """Backup and restore of the whole configuration (disaster recovery)."""
+    import backup
+    from sqlalchemy import func, select
+    counts = {name: db.session.execute(select(func.count()).select_from(db.metadata.tables[name])).scalar()
+              for name in ('hosts', 'host_groups', 'credential_sets', 'policy_rules', 'actions', 'agent_tokens',
+                           'scheduled_scans', 'command_templates')}
+    return render_template('backup.html', counts=counts, key_fingerprint=backup.key_fingerprint(),
+                           can_restore=_database_is_new())
+
+
+def _database_is_new():
+    import backup
+    from sqlalchemy import func, select
+    for table in db.metadata.sorted_tables:
+        if table.name in backup.SEEDED_TABLES:
+            continue
+        if db.session.execute(select(func.count()).select_from(table)).scalar():
+            return False
+    from models import User
+    return User.query.count() <= 1
+
+
+@app.route('/backup/export', methods=['POST'])
+@admin_required
+def backup_export():
+    import backup
+    passphrase = request.form.get('passphrase') or ''
+    if passphrase and len(passphrase) < 12:
+        flash('Use a passphrase of at least 12 characters, or none.', 'danger')
+        return redirect(url_for('backup_page'))
+    if passphrase != (request.form.get('passphrase_again') or ''):
+        flash('The two passphrases differ.', 'danger')
+        return redirect(url_for('backup_page'))
+    from flask import Response
+    import audit
+    from datetime import datetime
+    include_history = request.form.get('include_history') == '1'
+    data, manifest = backup.export_archive(include_history, passphrase or None)
+    audit.record('backup.export', 'backup', None, via='web', encrypted=bool(passphrase),
+                 include_history=include_history, rows=sum(manifest['tables'].values()))
+    stamp = datetime.utcnow().strftime('%Y%m%d-%H%M%S')
+    name = f"subnet-whisperer-backup-{stamp}.{'swbackup' if passphrase else 'zip'}"
+    return Response(data, mimetype='application/octet-stream',
+                    headers={'Content-Disposition': f'attachment; filename="{name}"', 'Cache-Control': 'no-store'})
+
+
+@app.route('/backup/restore', methods=['POST'])
+@admin_required
+def backup_restore():
+    """Restore into a new install only; overwriting a used database is a command-line step."""
+    import backup
+    if not _database_is_new():
+        flash('This database already holds a configuration. Restore into a new install, or use '
+              '"python backup.py restore FILE --replace" on the server.', 'danger')
+        return redirect(url_for('backup_page'))
+    upload = request.files.get('backup_file')
+    if not upload or not upload.filename:
+        flash('Choose a backup file.', 'danger')
+        return redirect(url_for('backup_page'))
+    try:
+        restored = backup.restore(upload.read(), request.form.get('passphrase') or None,
+                                  ignore_key_mismatch=request.form.get('ignore_key_mismatch') == '1')
+    except ValueError as e:
+        flash(f'Restore refused: {e}', 'danger')
+        return redirect(url_for('backup_page'))
+    # The user accounts were replaced by the backup's: sign in again with one of those
+    logout_user()
+    session.clear()
+    flash(f"Restored {sum(restored.values())} rows. Sign in with an account from the backup, then restart the "
+          "MCP server so it reads the restored configuration.", 'success')
+    return redirect(url_for('login'))
 
 
 @app.route('/settings')
@@ -1710,6 +1952,8 @@ def settings():
 
     if os.environ.get('ENCRYPTION_KEY'):
         key_source = 'ENCRYPTION_KEY environment variable'
+    elif os.environ.get('ENCRYPTION_KEY_FILE'):
+        key_source = 'ENCRYPTION_KEY_FILE (secrets file)'
     elif os.path.exists(encryption_utils.KEY_FILE_PATH):
         key_source = 'instance/.encryption_key file'
     else:
@@ -1747,11 +1991,16 @@ def settings():
         ('Agent output limit per stream (AGENT_MAX_OUTPUT_BYTES)', f'{agent_service.AGENT_MAX_OUTPUT_BYTES} bytes'),
         ('Agent access kill switch', 'ON (all agent calls refused)' if agent_service.kill_switch_on() else 'Off'),
         ('Scheduler (START_SCHEDULER)', 'Running' if scheduler_service.running else 'Stopped'),
-        ('Database', db.engine.dialect.name),
+        ('Database', db.engine.dialect.name + (' (encrypted with SQLCipher)'
+                                               if db.engine.dialect.driver == 'pysqlcipher' else '')),
         ('Encryption key source', key_source),
         ('Secure session cookie (SESSION_COOKIE_SECURE)', 'On' if app.config['SESSION_COOKIE_SECURE'] else 'Off'),
     ]
-    return render_template('settings.html', config=config)
+    protection = db_crypto.status(_database_uri())
+    protection['encrypted'] = db.engine.dialect.driver == 'pysqlcipher'
+    if protection['encrypted']:
+        protection['warnings'] = [w for w in protection['warnings'] if not w.startswith('The database file is not')]
+    return render_template('settings.html', config=config, protection=protection)
 
 @app.errorhandler(404)
 def page_not_found(e):
@@ -1764,6 +2013,9 @@ def server_error(e):
 
 # Admin pages for agent access through MCP (tokens, hosts, actions, activity)
 import agent_admin  # noqa: E402,F401
+
+# Host Repository: shared hosts, tags, networks, CSV import and discovery
+import host_admin  # noqa: E402,F401
 
 # Start the background scheduler for recurring scans (disable with START_SCHEDULER=false)
 if _env_flag('START_SCHEDULER', default=True):

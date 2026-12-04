@@ -1,0 +1,43 @@
+{% extends 'base.html' %}
+{% from '_hosts.html' import nav with context %}
+{% block title %}Add host{% endblock %}
+{% block content %}
+<h1><i class="fas fa-plus me-2"></i> Add host</h1>
+{{ nav('hosts', nav) }}
+<p class="text-muted">Add one server by hand. For many servers, <a href="{{ url_for('hosts_import') }}">import a CSV file</a>
+or <a href="{{ url_for('hosts_discover') }}">discover them</a> in your networks.</p>
+<div class="card"><div class="card-body">
+    {% if not credential_sets %}
+    <p class="mb-0">Add a <a href="{{ url_for('credentials') }}">credential set</a> first: every host needs one to log in.</p>
+    {% else %}
+    <form method="POST" action="{{ url_for('agent_hosts') }}" class="row g-3">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="col-md-4"><label class="form-label" for="hcred">Credential set</label>
+            <select class="form-select" id="hcred" name="credential_set_id" required>
+            {% for c in credential_sets %}
+            <option value="{{ c.id }}">{{ c.username }}{% if c.description %} ({{ c.description }}){% endif %}{% if c.sudo_password_encrypted %} [sudo]{% endif %}</option>
+            {% endfor %}
+            </select>
+            <div class="form-text">The account used to log in. You can add more, tried in order, on the host's page.</div></div>
+        <div class="col-md-3"><label class="form-label" for="hname">Name</label>
+            <input class="form-control" id="hname" name="name" required maxlength="64" placeholder="e.g. web-01">
+            <div class="form-text">Unique. AI agents see this name, never the address.</div></div>
+        <div class="col-md-3"><label class="form-label" for="haddr">IP address</label>
+            <input class="form-control" id="haddr" name="address" required placeholder="e.g. 10.20.0.15"></div>
+        <div class="col-md-2"><label class="form-label" for="hport">SSH port</label>
+            <input class="form-control" id="hport" name="port" type="number" min="1" max="65535" value="22"></div>
+        <div class="col-md-8"><label class="form-label" for="hdesc">Description</label>
+            <input class="form-control" id="hdesc" name="description" maxlength="255" placeholder="e.g. Shop front end, owned by the web team">
+            <div class="form-text">Shown to AI agents, so they know what the server is for.</div></div>
+        <div class="col-md-4"><div class="form-check mt-md-4">
+            <input class="form-check-input" type="checkbox" name="enabled" id="henabled" checked>
+            <label class="form-check-label" for="henabled">Enabled</label></div></div>
+        <div class="col-12"><label class="form-label">Tags</label>
+            <div>{% for g in tags %}<div class="form-check form-check-inline"><input class="form-check-input" type="checkbox" name="groups" value="{{ g.id }}" id="g{{ g.id }}"><label class="form-check-label" for="g{{ g.id }}">{{ g.name }}</label></div>{% else %}<span class="text-muted">No tags yet: <a href="{{ url_for('host_tags') }}">create one</a>, or add tags on the host's page later.</span>{% endfor %}</div>
+            <div class="form-text">Network tags are added automatically from the address; the OS tag comes from discovery.</div></div>
+        <div class="col-12"><button class="btn btn-primary">Add host</button>
+            <a class="btn btn-outline-secondary" href="{{ url_for('hosts_list') }}">Cancel</a></div>
+    </form>
+    {% endif %}
+</div></div>
+{% endblock %}

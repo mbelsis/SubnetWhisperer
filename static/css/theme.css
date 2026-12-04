@@ -82,3 +82,108 @@ body, .navbar, .card, .btn, .modal-content, .table, .form-control, .alert,
 [data-bs-theme="dark"] .card {
   box-shadow: 0 0.125rem 0.25rem rgba(0, 0, 0, 0.2);
 }
+/* ---------------------------------------------------------------------------
+   Readable text in both themes. The base Bootstrap theme is dark-only: it
+   hard-codes near-black table text and light grey / light purple text that
+   disappear on the other theme's backgrounds. These rules set them per theme.
+   --------------------------------------------------------------------------- */
+
+/* Tables follow the page text colour */
+[data-bs-theme] .table {
+  --bs-table-color: var(--bs-body-color);
+  --bs-table-bg: transparent;
+  --bs-table-striped-color: var(--bs-body-color);
+  --bs-table-hover-color: var(--bs-body-color);
+  --bs-table-active-color: var(--bs-body-color);
+  color: var(--bs-body-color);
+}
+[data-bs-theme="dark"] .table {
+  --bs-table-striped-bg: rgba(255, 255, 255, 0.04);
+  --bs-table-hover-bg: rgba(255, 255, 255, 0.07);
+}
+[data-bs-theme="light"] .table {
+  --bs-table-striped-bg: rgba(0, 0, 0, 0.035);
+  --bs-table-hover-bg: rgba(0, 0, 0, 0.06);
+}
+[data-bs-theme] .table th { color: var(--bs-body-color); }
+
+/* Long values (paths, commands) wrap instead of pushing the table over its neighbours.
+   "anywhere" only where a table has fixed columns: elsewhere it would squeeze columns to one letter. */
+.table td, .table th { overflow-wrap: break-word; }
+.table-wrap-anywhere { table-layout: fixed; }
+.table-wrap-anywhere td, .table-wrap-anywhere th { overflow-wrap: anywhere; }
+
+/* Secondary text: muted but readable */
+[data-bs-theme="dark"] { --bs-secondary-color: rgba(233, 236, 239, 0.72); }
+[data-bs-theme="light"] { --bs-secondary-color: #5c636a; }
+[data-bs-theme] .text-muted,
+[data-bs-theme] .form-text { color: var(--bs-secondary-color) !important; }
+
+/* Links and outline buttons on light backgrounds */
+[data-bs-theme="light"] {
+  --bs-link-color: #4f35c2;
+  --bs-link-hover-color: #3a2694;
+  --bs-link-color-rgb: 79, 53, 194;
+  --bs-link-hover-color-rgb: 58, 38, 148;
+}
+[data-bs-theme="light"] a:not(.btn):not(.nav-link):not(.navbar-brand):not(.dropdown-item):not(.page-link) { color: var(--bs-link-color); }
+[data-bs-theme="light"] .btn-outline-primary {
+  --bs-btn-color: #4f35c2; --bs-btn-border-color: #4f35c2;
+  --bs-btn-hover-bg: #4f35c2; --bs-btn-hover-border-color: #4f35c2; --bs-btn-hover-color: #fff;
+}
+[data-bs-theme="light"] .btn-outline-secondary {
+  --bs-btn-color: #495057; --bs-btn-border-color: #6c757d;
+  --bs-btn-hover-bg: #6c757d; --bs-btn-hover-border-color: #6c757d; --bs-btn-hover-color: #fff;
+}
+[data-bs-theme="light"] .btn-outline-danger {
+  --bs-btn-color: #b02a37; --bs-btn-border-color: #b02a37;
+  --bs-btn-hover-bg: #b02a37; --bs-btn-hover-border-color: #b02a37; --bs-btn-hover-color: #fff;
+}
+[data-bs-theme="light"] .page-link { color: #4f35c2; }
+[data-bs-theme="light"] .nav-tabs .nav-link:not(.active) { color: #4f35c2; }
+[data-bs-theme] .nav-tabs .nav-link.active { color: var(--bs-body-color); }
+
+/* Badges: darker fills so white labels are readable */
+.badge.bg-success { background-color: #157347 !important; }
+.badge.bg-danger { background-color: #b02a37 !important; }
+.badge.bg-secondary { background-color: #5c636a !important; }
+.badge.bg-primary { background-color: #4f35c2 !important; }
+.badge.bg-info { background-color: #0aa2c0 !important; color: #052c33 !important; }
+.badge.bg-warning { color: #3d2c00 !important; }
+
+/* Dark header bars keep light text in the light theme too */
+.bg-dark, .bg-dark h1, .bg-dark h2, .bg-dark h3, .bg-dark h4, .bg-dark h5, .bg-dark h6 { color: #f8f9fa; }
+
+/* Links inside alert boxes take the box's text colour */
+.alert a:not(.btn) { color: inherit !important; text-decoration: underline; font-weight: 600; }
+
+/* Collapsible sections (e.g. action categories) */
+[data-bs-theme="light"] .accordion-button,
+[data-bs-theme="light"] .accordion-button:not(.collapsed) { color: #212529; background-color: #fff; }
+[data-bs-theme="dark"] .accordion-button,
+[data-bs-theme="dark"] .accordion-button:not(.collapsed) { color: #f8f9fa; }
+[data-bs-theme="light"] .accordion-button:not(.collapsed) { background-color: #ece8ff; }
+[data-bs-theme="dark"] .accordion-button:not(.collapsed) { background-color: rgba(166, 148, 255, 0.14); }
+
+/* Menu section headings */
+[data-bs-theme="light"] .dropdown-header { color: #5c636a; }
+[data-bs-theme="dark"] .dropdown-header { color: #adb5bd; }
+
+/* Collapsible sections: a clear down arrow on the left that turns when open
+   (the theme's own arrow on the right is drawn for dark backgrounds only) */
+.accordion-button::after { display: none; }
+.accordion-button .category-arrow { transition: transform 0.2s ease; width: 1em; text-align: center; }
+.accordion-button:not(.collapsed) .category-arrow { transform: rotate(180deg); }
+[data-bs-theme="light"] .accordion-button .category-arrow { color: #4f35c2; }
+[data-bs-theme="dark"] .accordion-button .category-arrow { color: #c9bfff; }
+
+/* Command previews in the actions list wrap anywhere, so the table fits the page */
+.action-row code { overflow-wrap: anywhere; }
+
+/* Host Repository tags: custom tags purple, network tags blue, OS tags teal; automatic ones outlined */
+.tag-badge { font-weight: 500; }
+.tag-badge.tag-custom { background-color: #5b3fd6; color: #fff; }
+.tag-badge.tag-network { background-color: #0b5ed7; color: #fff; }
+.tag-badge.tag-os { background-color: #0f7b6c; color: #fff; }
+.tag-badge.tag-auto { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.55); }
+a.tag-badge:hover { filter: brightness(1.15); }

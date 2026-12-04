@@ -362,6 +362,17 @@ Every combination of login method and sudo is supported:
 
 - **Private keys**: Ed25519, RSA, ECDSA and DSA, in OpenSSH (`-----BEGIN OPENSSH PRIVATE KEY-----`) or PEM format. Paste the whole private key, including the BEGIN/END lines. If the key has a passphrase, enter it in **Key Passphrase**; if you forget, the scan fails with "Private key is passphrase-protected; enter the key passphrase".
 - **Sudo password**: used only when sudo actually asks for one. With `NOPASSWD` sudo it is never sent.
+- **Root access without sudo** (saved credential sets, **Root access** field): when the login account is not in sudoers, choose how commands that need root run:
+
+  | Root access | How | Password field |
+  |---|---|---|
+  | `sudo` (default) | `sudo -n`, or `sudo -S` with the password on stdin | sudo password (optional) |
+  | `dzdo` | Centrify DirectAuthorize, like sudo | dzdo password (optional) |
+  | `doas` | `doas -n`: needs a `permit nopass` rule (doas reads passwords only from a terminal) | none |
+  | `su` | `su root -c` with the **root password**, typed into a terminal after su's prompt and never logged | root password |
+  | `none` | never: agent actions that need root are refused on hosts that only have this set; scan lines starting with `sudo ` run as the user, marked "ran without root" | none |
+
+  In scans, write commands as `sudo …` as usual: with another method the rest of the line runs as root that way (`sudo` options such as `-u` need the sudo method). With `su`, a command's error output comes back mixed into its normal output (one terminal). Limit `su` sets to few hosts with **Usable on**: the root password is the most valuable secret here. PowerBroker (`pbrun`) is not supported: its prompts are site-specific.
 - **Port**: the SSH port (default 22).
 - The SSH, sudo and key passphrases are never shown in results, exports or logs.
 
@@ -372,7 +383,10 @@ On **Credentials**, click **Add New Credential Set** and enter: username; authen
 - Secrets are encrypted in the database (see [Where Credentials Are Stored](#where-credentials-are-stored)). They are never shown again: when you edit a set, leave the secret fields blank to keep the stored values. If you paste a new key, also enter its passphrase (blank means the new key has none).
 - A scan can use **one** set, or **all** sets: each host is then tried with every set in priority order until one logs in. This is useful when different servers use different accounts.
 - **Allowed networks** (optional): with password authentication, the password is sent to whichever SSH server answers, and a host seen for the first time is trusted automatically (TOFU). A rogue or compromised machine in a scanned range could therefore collect every password that is tried against it, and the sudo password. Limit each set to the networks where its account actually exists: the set is then never tried against other hosts. Prefer SSH keys, which are never revealed to the server.
-- A set that is used by a schedule can't be deleted until the schedule is changed.
+- A set that is used by a schedule can't be deleted until the schedule is changed. A set that is the only one of a host can't be deleted either; on hosts that have other sets, it is just taken off their list.
+- **Deny policy** (AI Agents › Deny policy): commands and paths that agents, scans or both may never use, on all hosts, hosts with a tag, one host or a list of hosts. Scan commands that match are blocked per host and shown as blocked. A tag can be **protected** (shield button on Hosts › Tags): its hosts are never scanned, scheduled or reached by agents, even when their address is typed.
+- **Usable on**: all hosts (default), or only Host Repository hosts with some tags. A set limited to tags is only sent to hosts that have one of them (and are inside its allowed networks), for scans and AI agents alike: a database password is then never tried on a web server. A typed address that is a repository host counts as that host; other addresses never get the set. A host can't be given a set its tags don't allow, and a tag that limits a set can't be deleted (that would let the set be used everywhere).
+- **Hosts** in the Host Repository have an ordered list of credential sets (for example a personal admin account, then a break-glass account). Scans and agents try them in that order, starting with the one that worked last time. Set the list on the host's page, or in bulk on the Hosts list.
 
 ### 4. Create Command Templates
 
@@ -382,7 +396,9 @@ On **Credentials**, click **Add New Credential Set** and enter: username; authen
 
 Open **Scan**:
 
-1. **Targets**: one per line or comma-separated. Single addresses (`192.168.1.10`, `2001:db8::5`), CIDR subnets (`192.168.1.0/24`, `2001:db8::/120`) or ranges (`192.168.1.1-192.168.1.10`, the short form `192.168.1.1-10`, or `2001:db8::1-2001:db8::20`). Click **Validate Subnets** to see how many addresses will be scanned, a sample, and any invalid entries. Or use the **CSV Import** tab: upload a CSV with a column named `ip`, `ip_address`, `subnet`, `address` or `network` (otherwise the first column is used); the addresses are loaded into the form for review, and invalid rows are reported.
+1. **Targets**: choose **hosts from the Host Repository** or **addresses I type**.
+   - **Hosts**: all hosts, hosts with some tags (any or all of them), or hosts by name (paste a list), optionally **except** hosts with some tags (for example `dont-touch`). A live line shows "These commands will run on N hosts", which hosts, how many disabled hosts were left out, and a link to the list. Each host is reached on its own SSH port. Admins can tick **Use each host's own credential sets** (and optionally "if they fail, also try the other saved sets"); other users type credentials as usual.
+   - **Addresses**: one per line or comma-separated. Single addresses (`192.168.1.10`, `2001:db8::5`), CIDR subnets (`192.168.1.0/24`, `2001:db8::/120`) or ranges (`192.168.1.1-192.168.1.10`, the short form `192.168.1.1-10`, or `2001:db8::1-2001:db8::20`). Click **Validate Subnets** to see how many addresses will be scanned, a sample, and any invalid entries. Or use the **CSV Import** tab: upload a CSV with a column named `ip`, `ip_address`, `subnet`, `address` or `network` (otherwise the first column is used); the addresses are loaded into the form for review, and invalid rows are reported.
 2. **Credentials**: enter them manually (see [SSH Authentication Options](#2-ssh-authentication-options)) or, as an admin, tick **Use Saved Credential Sets** and pick one set or all of them.
 3. **Commands**: pick a template and/or type custom commands, one per line. To run a command as root, start it with `sudo`, for example `sudo cat /var/log/syslog`. The [command filter](#command-filtering) rejects dangerous commands and, by default, pipes, redirects and chaining (`|`, `>`, `;`, `&&`); rejected commands are shown as **Blocked** in the results and are not run.
 4. **Server information**: tick **Collect Server Information** for the basic profile, and also **Collect Detailed Server Profile** for the detailed one (see below).
@@ -417,8 +433,8 @@ Times are stored in UTC and shown in your browser's local time.
 
 On **Schedules**, click **New Schedule** and fill in:
 
-- **Name and targets**: same format as on the scan page.
-- **Credentials**: username and password or key (with optional passphrase), **or** a saved credential set. Optionally a sudo password and the SSH port.
+- **Name and targets**: hosts from the Host Repository (all, by tag, or by name, with "except" tags) or addresses, as on the scan page. A schedule keeps the **selection**, not a list: a host tagged `web` today is included in tonight's run.
+- **Credentials**: each host's own credential sets (for Host Repository targets), username and password or key (with optional passphrase), **or** a saved credential set. Optionally a sudo password and the SSH port (addresses only: hosts use their own port).
 - **Commands**: a template and/or custom commands, plus the server-information options and concurrency.
 - **Frequency**: hourly, daily, weekly, monthly (same day each month) or every N minutes (custom, minimum 5).
 - **Start and end dates, in UTC.** The first run happens at the start date. The end date is optional, and a schedule whose end date has passed cannot be activated.
@@ -451,7 +467,7 @@ AI agents (Claude Code, Claude Desktop or any MCP client) can check and fix your
 
     For example: *"move all Linux servers to the new DNS servers 10.1.1.10 and 10.1.1.11"*. Then `analyze_batches` shows which servers still have the old setting.
   - **incident investigation** (read-only) to find break-ins across many servers: suspicious processes and network sockets, backdoor users and SSH keys, persistence, kernel modules, web shells, modified packages and binary hashes, log, audit and firewall tampering, logins, attacks in web server logs (SQL injection, traversal, Log4Shell, web shells, scanners, brute force), cryptominers, one process in depth; and `ir_preserve_evidence` saves volatile evidence with hashes before anything is cleaned up. The `analyze_batches` tool correlates the results: the same user or address logging in to many servers within minutes, one address attacking several web servers, brute forces that worked, binaries whose hash differs from the other servers, things found on only a few servers. The agent reports, people decide.
-- **Hosts and host groups** define where agents may work. **Tokens** identify each agent. **Grants** say which actions an agent may run on which groups, including write actions.
+- **Hosts** (one shared Host Repository, filled by hand, from CSV or by discovery, and kept current by **Sync**: a button or a daily/weekly schedule re-checks the hosts and the saved networks and proposes new hosts, hosts not answering and OS changes for an admin to apply) and **tags** define where agents may work. Network and OS tags are set automatically. **Tokens** identify each agent. **Grants** say which actions an agent may run on which tags, including write actions.
 - A **deny policy** lists commands and paths no agent may ever use, globally, per group or per host, for example `reboot`, `docker system prune`, `/etc/shadow` or `/root/`.
   - Paths are checked again on the server after following symlinks.
   - A read action can be given explicit **policy exemptions** for the protected paths it needs (for example `authorized_keys` for the investigation actions).
@@ -459,7 +475,7 @@ AI agents (Claude Code, Claude Desktop or any MCP client) can check and fix your
   - NGINX edits that reach outside the web server, such as a log file in `/etc/cron.d/` or a proxy to the Docker socket, are refused.
 - **Bulk runs**: one call can run an action on a whole group of servers in parallel. There is no per-run approval: control comes from the rules above.
 - **Staged rollout**, enforced by the server for write actions: a canary of the first hosts must succeed before the others start, then waves; a rollout stops when changes keep failing, and an action that fails repeatedly is paused for that agent until an admin resumes it. See [MCP.md, 6.5](MCP.md#65-staged-rollout-on-many-servers).
-- **Agent Skill**: [`agent_skill/subnet-whisperer/SKILL.md`](agent_skill/subnet-whisperer/SKILL.md) teaches agents the workflow, the safety rules and playbooks. Download it from **Admin › Agent Setup** or let agents read it from the MCP server.
+- **Agent Skill**: [`agent_skill/subnet-whisperer/SKILL.md`](agent_skill/subnet-whisperer/SKILL.md) teaches agents the workflow, the safety rules and playbooks. Download it from **AI Agents › Connect an agent** or let agents read it from the MCP server.
 - Every call and every refusal is logged (**Agent Activity**, the audit log, `logs/mcp_server.log`). A **kill switch** stops all agents at once.
 
 ```bash
@@ -505,7 +521,7 @@ Subnet Whisperer stores SSH credentials and runs commands on remote hosts. Run i
 
 SSH passwords, private keys, key passphrases and sudo passwords are encrypted with Fernet. The key is chosen in this order:
 
-1. **`ENCRYPTION_KEY`**. It must be a valid Fernet key; if it isn't, the app refuses to start with a clear error. Generate one with:
+1. **`ENCRYPTION_KEY`**, or **`ENCRYPTION_KEY_FILE`** (a file holding it, such as a Docker secret). It must be a valid Fernet key; if it isn't, the app refuses to start with a clear error. Generate one with:
    ```bash
    python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
    ```
@@ -515,7 +531,58 @@ SSH passwords, private keys, key passphrases and sudo passwords are encrypted wi
 
 **Keep and back up the key** (the `ENCRYPTION_KEY` value or `instance/.encryption_key`). If it is lost or changes, stored credentials can't be decrypted: decryption fails with an error and the credentials must be re-entered. Never commit the key or the `instance/` folder.
 
-Server information and command output are stored **unencrypted** (after masking), so be careful with commands that print secrets.
+Server information and command output are stored **unencrypted** (after masking), so be careful with commands that print secrets, unless the whole database is encrypted (next section).
+
+### Protecting the Inventory (database encryption)
+
+The Host Repository is a map of your network: addresses, hostnames, operating systems, tags such as `db` or `pci`, and scan output. With **SQLite**, the whole database file can be encrypted with **SQLCipher** (AES-256), so a copied database file, disk image or backup is useless without its key:
+
+1. Choose a key of at least 16 characters, **different from the credential key**:
+   `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+2. Give it to the app as **`DATABASE_KEY_FILE`** (a secrets file, preferred) or `DATABASE_KEY`.
+3. An existing database is encrypted once, with the app and MCP server stopped:
+   ```bash
+   DATABASE_KEY_FILE=/path/to/db_key python db_crypto.py encrypt
+   ```
+   The unencrypted original is kept as `instance/subnet_whisperer.db.plain-backup`: start the app, check it works, then delete that file securely (or pass `--delete-plain`). A new install with the key set is encrypted from the start.
+4. Other commands: `python db_crypto.py status`, `rekey` (current key in `DATABASE_KEY`, new one in `NEW_DATABASE_KEY`), `decrypt` (back to a plain file, for example before moving to PostgreSQL).
+
+The app refuses to start when the key and the file don't match: a key set but a plain file, an encrypted file without a key, or a wrong key. **Back up the database key separately from the database**: without it the database can't be opened.
+
+**Settings › Data protection** shows whether the file is encrypted and where both keys come from, with warnings such as a credential key stored in `instance/` next to the data, or keys passed as environment variables (visible to `docker inspect`; prefer the `_FILE` variants).
+
+What this does not do: anyone who controls the Subnet Whisperer server while it runs can use both keys, decrypt the credentials and read the inventory. Treat the server as a **tier-0 system** (like a domain controller or a password vault): few administrators, its own network segment, patched, monitored, encrypted backups. With **PostgreSQL**, use an encrypted volume, encrypted backups and TLS between the app and the database; `DATABASE_KEY` applies to SQLite only. Encrypting single columns (such as the addresses) is not offered: hostnames, tags and outputs reveal the same picture, and the key would sit next to the data.
+
+### Backup and Restore (disaster recovery)
+
+**Admin menu › Backup & Restore** downloads one file with the whole configuration: hosts with their tags and ordered credential sets, tags (including protected ones), networks, credential sets, deny policy, actions (custom ones and changes to built-in ones), agents and their grants, schedules, command templates, user accounts and settings. Tick *Include history* to add scan results, agent runs, syncs and the audit log.
+
+Inside the file:
+
+- `csv/`: readable copies for people (`hosts.csv`, `tags.csv`, `networks.csv`, `credential_sets.csv`, `deny_policy.csv`, `actions.csv`, `agents.csv`, `agent_grants.csv`, `schedules.csv`, `command_templates.csv`). `hosts.csv` starts with the *Hosts › Import CSV* columns, so it can be imported as is. Credential secrets never appear in the CSV files.
+- `data/`: every row of every table, used by the restore.
+
+**Passphrase.** With a passphrase (12+ characters, recommended) the whole file is encrypted (PBKDF2 + Fernet) and saved as `.swbackup`; without one it is a plain `.zip`. To read the CSV files of an encrypted backup: `python backup.py decrypt FILE --out plain.zip`.
+
+**Credential key.** Stored SSH passwords, keys and root passwords stay encrypted with the server's credential key (`ENCRYPTION_KEY`) inside the backup. The restore checks the key's fingerprint (shown on the page) and refuses a different key, unless you choose to restore anyway and enter the credential passwords again. **Back up the credential key separately from the backups**; agent tokens and user passwords keep working after a restore.
+
+**Regular backups** from the server, for cron or a systemd timer (`--keep N` deletes all but the newest N files in the folder):
+```bash
+BACKUP_PASSPHRASE_FILE=/run/secrets/backup_pass python backup.py export --out /backups --keep 14
+# in Docker:
+docker compose exec web python backup.py export --out /app/instance/backups --keep 14
+```
+Copy the backups off the server.
+
+**Restore:**
+
+- On a **new install**: sign in with the first admin, open *Backup & Restore*, upload the file. You are then signed out; sign in with an account from the backup and restart the MCP server.
+- Over an **existing** configuration (everything in it is replaced; the audit log is kept and records the restore), with the app and MCP server stopped:
+  ```bash
+  python backup.py restore subnet-whisperer-backup-20261204-020000.swbackup --replace
+  ```
+
+A backup can be restored into SQLite or PostgreSQL, whichever the new server uses. Every export and restore is in the audit log.
 
 ### SSH Host Key Verification
 
@@ -610,6 +677,7 @@ To run pipelines while keeping the filter enabled, put them in a script on the t
 - **Schedules** are interpreted in UTC. Check the start and end times of existing schedules.
 - **Scan visibility**: scans now record who started them. Non-admin users only see scans they started after this upgrade; older scans and scheduled scans are visible to admins only.
 - **Docker port**: compose now publishes on `127.0.0.1` by default. Set `HOST_BIND=0.0.0.0` to keep the old behaviour (preferably behind HTTPS).
+- **Built-in agent actions** are not changed by an upgrade, so fixes to them do not reach an existing installation by themselves. After upgrading, open **AI Agents › Actions**: built-in actions that differ from the new release are marked *update*. Use **Update all** or **Reset to built-in version** on an action ([MCP.md, 5.1](MCP.md#51-starter-actions)).
 - **Passwords** longer than 72 bytes can no longer be set (bcrypt ignores the rest). Existing longer passwords keep working.
 - **Logging**: the app now writes `logs/subnet_whisperer.log` (set `LOG_TO_FILE=false` to disable) and records an audit trail. On Linux hosts the bind-mounted `./logs` folder must be writable by uid 1000 (`docker-start.sh` and `make run` create it).
 - **Interrupted scans**: scans left in "running" by a restart are marked failed automatically (within 5 minutes of their last heartbeat) and can then be deleted.

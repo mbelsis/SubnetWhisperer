@@ -23,7 +23,9 @@ PY
 set -a; . ./.env; set +a
 
 "${C[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-rm -rf run; mkdir -p run/instance run/logs
+rm -rf run; mkdir -p run/instance run/logs run/secrets
+# Per-run database key, read by the app from a secrets file (readable by the app's uid 1000)
+"$PY" -c 'import secrets; print(secrets.token_urlsafe(32))' > run/secrets/db_key && chmod 644 run/secrets/db_key
 # the app runs as uid 1000 in its container; on Linux the bind mounts keep host permissions
 chmod 777 run/instance run/logs
 "${C[@]}" build

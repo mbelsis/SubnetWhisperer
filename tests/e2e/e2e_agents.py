@@ -47,24 +47,161 @@ def post(path, data, page=None):
     return web.post(path, data=data)
 
 
+def lab_cells(detail_page):
+    """{action name: grant checkbox value} in the `lab` tag column of an agent's grant matrix."""
+    return {a: v for v, a, g in re.findall(r'name="grant" value="(\d+:\d+)"[^>]*aria-label="([a-z_0-9]+) on ([^"]+)"',
+                                           detail_page) if g == 'lab'}
+
+
 # --- admin setup through the web UI -----------------------------------------
 post('/login', {'username': 'admin', 'password': INITIAL_ADMIN_PW}, '/login')
 r = post('/change_password', {'current_password': INITIAL_ADMIN_PW, 'new_password': ADMIN_PW,
                                'confirm_password': ADMIN_PW})
 check('admin logged in and changed password', 'Agents' in web.get('/agents').text)
+with open('run/instance/subnet_whisperer.db', 'rb') as f:
+    check('the database file is encrypted (SQLCipher)', f.read(16) != b'SQLite format 3\x00')
+check('settings show the encrypted database', 'encrypted (SQLCipher, key from DATABASE_KEY_FILE)'
+      in web.get('/settings').text)
 
 post('/credentials', {'username': 'ops', 'auth_type': 'password', 'password': 'Ops-Login-Pw1',
                       'sudo_password': 'Ops-Login-Pw1', 'description': 'lab ops'})
-cred_id = re.search(r'<option value="(\d+)"', web.get('/agents/hosts').text).group(1)
+cred_id = re.search(r'<option value="(\d+)"', web.get('/hosts/new').text).group(1)
 post('/agents/groups', {'name': 'lab', 'description': 'lab servers'}, '/agents/hosts')
-group_id = re.search(r'name="groups" value="(\d+)"', web.get('/agents/hosts').text).group(1)
+group_id = re.search(r'name="groups" value="(\d+)"', web.get('/hosts/new').text).group(1)
 post('/agents/hosts', {'name': 'target1', 'address': '172.30.98.10', 'port': '22',
                        'credential_set_id': cred_id, 'groups': group_id, 'enabled': 'on',
                        'description': 'Alpine lab box'})
 check('host added', 'target1' in web.get('/agents/hosts').text)
 
+# Host Repository: discovery logs in, reads the OS and updates the existing host (no duplicate)
+r = post('/hosts/discover', {'targets': '172.30.98.10', 'credential_set': cred_id, 'port': '22',
+                             'concurrency': '2'}, '/hosts/discover')
+m = re.search(r'/hosts/discover/(\d+)', str(r.url))
+disc_page = ''
+for _ in range(60):
+    disc_page = web.get(f'/hosts/discover/{m.group(1)}').text if m else ''
+    if 'Still running' not in disc_page:
+        break
+    time.sleep(1)
+check('discovery found the lab host as an update', m and 'target1' in disc_page and '>update<' in disc_page, disc_page[-300:])
+if m:
+    post(f'/hosts/discover/{m.group(1)}', {'address': '172.30.98.10', 'extra_tags': 'discovered'})
+hosts_page = web.get('/hosts?q=target1').text
+check('discovery set the OS tag', re.search(r'tag-os[^>]*>[^<]*<i[^>]*></i>alpine-', hosts_page), hosts_page[-500:])
+check('no duplicate host after discovery', 'Showing 1–1 of 1' in web.get('/hosts?q=172.30.98.10').text)
+
+# Scan by tag: hosts from the repository, each with its own port and credential sets
+count = web.post('/hosts/selection', json={'mode': 'tags', 'tags': ['lab']},
+                 headers={'X-CSRFToken': csrf('/scan')}).json()
+check('selection counts the lab hosts', count.get('count') == 1 and count.get('sample') == ['target1'], count)
+r = post('/start_scan', {'target_source': 'hosts', 'tsel_mode': 'tags', 'tsel_tags': 'lab', 'tsel_tag_mode': 'any',
+                         'use_host_credentials': 'on', 'customCommands': 'hostname', 'concurrency': '2'}, '/scan')
+scan_json = r.json() if r.headers.get('content-type', '').startswith('application/json') else {}
+status = {}
+for _ in range(60):
+    status = web.get(f"/scan_status/{scan_json.get('scan_id', 0)}").json() if scan_json.get('scan_id') else {}
+    if status.get('status') in ('completed', 'failed'):
+        break
+    time.sleep(1)
+check('scan by tag with the hosts\' own credential sets', status.get('status') == 'completed'
+      and status.get('completed') == 1, [scan_json, status])
+host_page = web.get('/hosts?q=target1').text
+target1_id = re.search(r'href="/hosts/(\d+)"><strong>target1<', host_page)
+check('the host remembers the credential set that worked',
+      target1_id and 'worked last' in web.get(f'/hosts/{target1_id.group(1)}').text)
+
+
+def typed_scan(commands, cred=None, address='172.30.98.10'):
+    """Scan a lab host by typed address (default: the ops set on target1); returns the JSON export text."""
+    r = post('/start_scan', {'target_source': 'addresses', 'subnets': address, 'use_credential_sets': 'on',
+                             'credentialSet': cred or cred_id, 'customCommands': commands, 'concurrency': '1'}, '/scan')
+    scan_id = r.json().get('scan_id') if r.headers.get('content-type', '').startswith('application/json') else None
+    for _ in range(60):
+        if not scan_id or web.get(f'/scan_status/{scan_id}').json().get('status') in ('completed', 'failed'):
+            break
+        time.sleep(1)
+    return web.get(f'/scan_results/{scan_id}/export/json').text if scan_id else ''
+
+
+# Deny policy for scans on a list of hosts; a typed address counts as its repository host
+post('/agents/policy', {'kind': 'command', 'value': 'hostname', 'applies_to': 'scans', 'scope': 'hosts',
+                        'host_names': 'target1'})
+export = typed_scan('hostname\nuname -s')
+check('scan deny rule blocks the command on the listed host', 'deny policy' in export and 'Linux' in export,
+      export[-600:])
+rows = [row for row in web.get('/agents/policy').text.split('<tr>') if 'target1' in row and 'hostname' in row]
+rule_id = re.search(r'/agents/policy/(\d+)/delete', rows[0]) if rows else None
+check('the rule is listed as a scans rule', rows and '<td>scans</td>' in rows[0], rows)
+if rule_id:
+    post(f'/agents/policy/{rule_id.group(1)}/delete', {}, '/agents/policy')
+
+# Protected tag: the host is never contacted, even by typed address
+post(f'/hosts/{target1_id.group(1)}/tags', {'tag_name': 'dont-touch'}, f'/hosts/{target1_id.group(1)}')
+protect_forms = re.findall(r'action="/hosts/tags/(\d+)/protect"([\s\S]*?)</form>', web.get('/hosts/tags').text)
+dt = [tid for tid, body in protect_forms if 'Protect tag dont-touch' in body]
+check('protect button shown for the new tag', bool(dt), protect_forms[-1:])
+if dt:
+    post(f'/hosts/tags/{dt[0]}/protect', {'protected': 'on'}, '/hosts/tags')
+    export = typed_scan('hostname')
+    check('protected host is not contacted by a typed scan', 'the host is protected (tag dont-touch)' in export,
+          export[-600:])
+    post(f'/hosts/tags/{dt[0]}/protect', {}, '/hosts/tags')
+    post(f'/hosts/{target1_id.group(1)}/tags/{dt[0]}/remove', {}, f'/hosts/{target1_id.group(1)}')
+
+# Root without sudo: the 'plain' account is not in sudoers; root comes from su (root password),
+# doas (passwordless rule) or not at all. Reading /etc/sudoers.d/ops needs root on both images.
+def add_plain(description, method, password=''):
+    post('/credentials', {'username': 'plain', 'auth_type': 'password', 'password': 'Plain-Login-Pw1',
+                          'privilege_method': method, 'sudo_password': password, 'description': description,
+                          'priority': '0'})
+    rows = [row for row in web.get('/credentials').text.split('<tr>') if description in row]
+    found = re.search(r'data-id="(\d+)"', rows[0]) if rows else None
+    return found.group(1) if found else None
+
+
+root_cmd = 'sudo cat /etc/sudoers.d/ops'
+plain_su = add_plain('lab su', 'su', 'Root-Lab-Pw1')
+plain_doas = add_plain('lab doas', 'doas')
+plain_none = add_plain('lab no root', 'none')
+plain_bad = add_plain('lab su wrong', 'su', 'Not-The-Root-Pw')
+check('credential sets with root access methods saved', all((plain_su, plain_doas, plain_none, plain_bad)))
+for label, address in (('Alpine (BusyBox su)', '172.30.98.10'), ('Debian (util-linux su)', '172.30.98.12')):
+    export = typed_scan(root_cmd, plain_su, address)
+    check(f'su with the root password gives root on {label}', 'ops ALL=(ALL) ALL' in export
+          and 'Root-Lab-Pw1' not in export, export[-600:])
+    export = typed_scan(root_cmd, plain_doas, address)
+    check(f"doas gives root on {label.split(' (')[0]}", 'ops ALL=(ALL) ALL' in export, export[-600:])
+export = typed_scan(root_cmd, plain_none)
+check('no root access: sudo lines run as the user, marked', 'ran without root' in export
+      and 'ops ALL=(ALL) ALL' not in export, export[-600:])
+export = typed_scan(root_cmd, plain_bad)
+check('su with a wrong root password is reported, not retried', 'su refused the root password' in export
+      and 'Not-The-Root-Pw' not in export, export[-600:])
+
+# Sync: re-checks the hosts, finds the Debian box in a network, and changes nothing until reviewed
+post('/hosts/networks', {'name': 'sync-lab', 'ranges': '172.30.98.10-172.30.98.12'}, '/hosts/networks')
+post('/hosts/sync', {'frequency': 'off', 'hour': '2', 'weekday': '0', 'networks_mode': 'all',
+                     'credential_set': cred_id, 'port': '22', 'concurrency': '4'}, '/hosts/sync')
+r = post('/hosts/sync/run', {}, '/hosts/sync')
+sync_id = re.search(r'/hosts/sync/(\d+)', str(r.url))
+review = ''
+for _ in range(90):
+    review = web.get(f'/hosts/sync/{sync_id.group(1)}').text if sync_id else ''
+    if 'Still running' not in review:
+        break
+    time.sleep(1)
+new_part = review.split('New hosts')[-1] if 'New hosts' in review else ''
+check('sync finds the Debian box as a new host', '172.30.98.12' in new_part and 'Debian' in new_part, review[-800:])
+check('sync: the lab host answered', 'Not answering' not in review, review[-800:])
+check('sync changed nothing before review', 'No host matches' in web.get('/hosts?q=172.30.98.12').text)
+if sync_id:
+    post(f'/hosts/sync/{sync_id.group(1)}', {'dismiss': '1'}, f'/hosts/sync/{sync_id.group(1)}')
+net = re.search(r'/hosts/networks/(\d+)/delete', web.get('/hosts/networks').text)
+if net:
+    post(f'/hosts/networks/{net.group(1)}/delete', {}, '/hosts/networks')
+
 actions_page = web.get('/agents/actions').text
-ids = {name: aid for name, aid in re.findall(r'<td>([a-z_]+)<br>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)}
+ids = {name: aid for name, aid in re.findall(r'<td><strong>([a-z_0-9]+)</strong>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)}
 check('starter actions present and disabled', {'disk_usage', 'tail_log', 'service_status'} <= set(ids)
       and 'badge bg-success">enabled' not in actions_page)
 
@@ -75,7 +212,7 @@ def enable(name):
         'name': name,
         'title': html.unescape(re.search(r'id="title" name="title"[^>]*value="([^"]*)"', page).group(1)),
         'description': html.unescape(re.search(r'name="description"[^>]*>([^<]*)</textarea>', page).group(1)),
-        'command_template': html.unescape(re.search(r'name="command_template"[^>]*value="([^"]*)"', page).group(1)),
+        'command_template': html.unescape(re.search(r'name="command_template"[^>]*>([\s\S]*?)</textarea>', page).group(1)),
         'parameters': html.unescape(re.search(r'name="parameters"[^>]*>([\s\S]*?)</textarea>', page).group(1)),
         'timeout_seconds': re.search(r'name="timeout_seconds"[^>]*value="(\d+)"', page).group(1),
         'enabled': 'on', 'acknowledge': 'on',
@@ -100,9 +237,7 @@ check('token created and shown once', token and token not in web.get('/agents').
 
 detail = web.get(f'/agents/{agent_id}').text
 grants = [g for g in re.findall(r'name="grant" value="([\d:]+)"', detail)]
-by_action = {}
-for row in re.findall(r'<td>([a-z_]+) [\s\S]*?name="grant" value="([\d:]+)"', detail):
-    by_action[row[0]] = row[1]
+by_action = lab_cells(detail)
 wanted = [by_action['disk_usage'], by_action['tail_log']]  # uptime_load enabled but NOT granted
 r = web.post(f'/agents/{agent_id}/grants', data={'csrf_token': csrf(f'/agents/{agent_id}'), 'grant': wanted})
 check('grants saved', 'Grants saved (2 added' in r.text, r.text[-300:])
@@ -171,9 +306,9 @@ for name in P2:
     enable(name)
 actions_page = web.get('/agents/actions').text
 check('phase 2 actions enabled, risk kept', actions_page.count('badge bg-success">enabled') == 3 + len(P2)
-      and actions_page.count('badge bg-danger">write') >= 5 and '<h5 class="mt-4">Docker Compose</h5>' in actions_page)
+      and actions_page.count('badge bg-danger">write') >= 5 and 'data-category="Docker Compose"' in actions_page)
 detail = web.get(f'/agents/{agent_id}').text
-by_action = dict(re.findall(r'<td>([a-z_]+) [\s\S]*?name="grant" value="([\d:]+)"', detail))
+by_action = lab_cells(detail)
 r = web.post(f'/agents/{agent_id}/grants', data={'csrf_token': csrf(f'/agents/{agent_id}'),
              'grant': [by_action[n] for n in ['disk_usage', 'tail_log'] + P2]})
 check('phase 2 grants saved', 'Grants saved' in r.text)
@@ -191,7 +326,7 @@ page = post('/agents/new', {'name': 'ops-agent', 'expires_days': '1', 'rate_limi
 token2 = re.search(r'value="(swa_[A-Za-z0-9_-]+)"', page).group(1)
 agent2 = re.search(r'/agents/(\d+)"', page).group(1)
 detail = web.get(f'/agents/{agent2}').text
-by_action = dict(re.findall(r'<td>([a-z_]+) [\s\S]*?name="grant" value="([\d:]+)"', detail))
+by_action = lab_cells(detail)
 web.post(f'/agents/{agent2}/grants', data={'csrf_token': csrf(f'/agents/{agent2}'),
          'grant': [by_action[n] for n in ['disk_usage', 'tail_log'] + P2]})
 
@@ -299,12 +434,12 @@ SEC = ['security_audit', 'security_users', 'security_password_policy', 'security
        'security_insecure_services', 'security_ssh', 'security_firewall', 'security_updates', 'security_suid_files',
        'security_mac', 'security_kernel', 'security_failed_logins', 'security_cron']
 actions_page = web.get('/agents/actions').text
-ids.update({name: aid for name, aid in re.findall(r'<td>([a-z_]+)<br>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
+ids.update({name: aid for name, aid in re.findall(r'<td><strong>([a-z_0-9]+)</strong>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
 for name in SEC:
     enable(name)
 check('security actions enabled', web.get('/agents/actions').text.count('badge bg-success">enabled') == 3 + len(P2) + len(SEC))
 detail = web.get(f'/agents/{agent2}').text
-by_action = dict(re.findall(r'<td>([a-z_]+) [\s\S]*?name="grant" value="([\d:]+)"', detail))
+by_action = lab_cells(detail)
 web.post(f'/agents/{agent2}/grants', data={'csrf_token': csrf(f'/agents/{agent2}'),
          'grant': [by_action[n] for n in ['disk_usage', 'tail_log'] + P2 + SEC]})
 
@@ -357,8 +492,8 @@ for name in SEC[1:]:
 
 # --- incident investigation --------------------------------------------------------
 post('/agents/groups', {'name': 'ir', 'description': 'incident investigation hosts'}, '/agents/hosts')
-ir_group = re.search(r'name="groups" value="(\d+)"[^>]*>\s*<label[^>]*>\s*ir\b', web.get('/agents/hosts').text)
-ir_group = ir_group.group(1) if ir_group else re.findall(r'name="groups" value="(\d+)"', web.get('/agents/hosts').text)[-1]
+ir_group = re.search(r'name="groups" value="(\d+)"[^>]*>\s*<label[^>]*>\s*ir\b', web.get('/hosts/new').text)
+ir_group = ir_group.group(1) if ir_group else re.findall(r'name="groups" value="(\d+)"', web.get('/hosts/new').text)[-1]
 for n, ip in (('deb2', '172.30.98.13'), ('deb3', '172.30.98.14'), ('deb4', '172.30.98.15')):
     post('/agents/hosts', {'name': n, 'address': ip, 'port': '22', 'credential_set_id': cred_id, 'groups': ir_group,
                            'enabled': 'on', 'description': 'IR lab host'})
@@ -366,7 +501,7 @@ IR = ['ir_triage', 'ir_processes', 'ir_network', 'ir_sessions', 'ir_users', 'ir_
       'ir_kernel_modules', 'ir_web_shells', 'ir_package_integrity', 'ir_binary_hashes', 'ir_recent_changes',
       'ir_log_tampering', 'ir_audit_tampering', 'ir_firewall_tampering', 'ir_auth_events', 'ir_containers']
 actions_page = web.get('/agents/actions').text
-ids.update({name: aid for name, aid in re.findall(r'<td>([a-z_]+)<br>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
+ids.update({name: aid for name, aid in re.findall(r'<td><strong>([a-z_0-9]+)</strong>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
 for name in IR:
     enable(name)
 check('IR actions enabled with their exemptions kept', 'policy exempt' in web.get('/agents/actions').text
@@ -433,7 +568,7 @@ OPS = ['agent_status', 'agent_update', 'agent_set_manager', 'security_defender',
        'sysctl_set', 'sysctl_unset', 'logrotate_config', 'logrotate_set', 'logrotate_tune', 'logrotate_run',
        'banner_show', 'banner_set']
 actions_page = web.get('/agents/actions').text
-ids.update({name: aid for name, aid in re.findall(r'<td>([a-z_]+)<br>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
+ids.update({name: aid for name, aid in re.findall(r'<td><strong>([a-z_0-9]+)</strong>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
 check('all 35 operations actions seeded', set(OPS) <= set(ids), sorted(set(OPS) - set(ids)))
 for name in OPS:
     r = enable(name)
@@ -745,7 +880,7 @@ def sh_in(service, cmd):
 
 
 post('/agents/groups', {'name': 'rhel', 'description': 'Red Hat family hosts'}, '/agents/hosts')
-hp = web.get('/agents/hosts').text
+hp = web.get('/hosts/new').text
 m = re.search(r'name="groups" value="(\d+)"[^>]*>\s*<label[^>]*>\s*rhel\b', hp)
 rhel_group = m.group(1) if m else re.findall(r'name="groups" value="(\d+)"', hp)[-1]
 for n, ip in (('rocky', '172.30.98.16'), ('centos7', '172.30.98.17')):
@@ -857,7 +992,7 @@ CHK = ['net_check', 'http_check', 'kernel_errors', 'resource_hogs', 'disk_hogs',
        'security_nginx', 'security_apache', 'security_tls_ports', 'security_docker', 'security_datastores',
        'security_file_permissions', 'ir_web_attacks', 'ir_cryptominer', 'ir_process_detail', 'ir_preserve_evidence']
 actions_page = web.get('/agents/actions').text
-ids.update({name: aid for name, aid in re.findall(r'<td>([a-z_]+)<br>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
+ids.update({name: aid for name, aid in re.findall(r'<td><strong>([a-z_0-9]+)</strong>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
 check('all 17 check actions seeded', set(CHK) <= set(ids), sorted(set(CHK) - set(ids)))
 for name in CHK:
     enable(name)
@@ -872,7 +1007,7 @@ if USE_VMS:
     VMS = {n: subprocess.run(['vagrant', 'port', n, '--guest', '22'], capture_output=True, text=True, cwd=VMDIR).stdout.strip()
            for n in ('ubu', 'rockyvm')}
     post('/agents/groups', {'name': 'vms', 'description': 'Ubuntu 24.04 and Rocky 9 VMs with systemd and SELinux'}, '/agents/hosts')
-    hp = web.get('/agents/hosts').text
+    hp = web.get('/hosts/new').text
     m = re.search(r'name="groups" value="(\d+)"[^>]*>\s*<label[^>]*>\s*vms\b', hp)
     vms_group = m.group(1) if m else re.findall(r'name="groups" value="(\d+)"', hp)[-1]
     for n, port in VMS.items():
@@ -1202,6 +1337,23 @@ post(f'/agents/{agent_id}/revoke', {}, f'/agents/{agent_id}')
 status = httpx2.post(MCP, json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
                      headers={'Authorization': f'Bearer {token}'}).status_code
 check('revoked token gets 401', status == 401, str(status))
+
+# backup of the whole configuration (from the encrypted database), with a passphrase
+import io as _io, zipfile as _zipfile, sys as _sys
+_sys.path.insert(0, os.path.abspath(f'{LAB}/../..'))
+import backup as _backup
+r = post('/backup/export', {'passphrase': 'Lab-Backup-Pass-1', 'passphrase_again': 'Lab-Backup-Pass-1'}, '/backup')
+ok = r.status_code == 200 and _backup.is_encrypted(r.content) and b'172.30.98' not in r.content
+check('backup download is encrypted with the passphrase', ok, r.status_code)
+if ok:
+    with _zipfile.ZipFile(_io.BytesIO(_backup.decrypt_bytes(r.content, 'Lab-Backup-Pass-1'))) as z:
+        manifest = json.loads(z.read('manifest.json'))
+        hosts_csv = z.read('csv/hosts.csv').decode()
+        policy_csv = z.read('csv/deny_policy.csv').decode()
+    check('backup has hosts with tags, grants and deny policy',
+          'deb1' in hosts_csv and manifest['tables'].get('agent_grants', 0) > 0
+          and manifest['tables'].get('policy_rules', 0) > 0 and 'Ops-Login-Pw1' not in hosts_csv + policy_csv,
+          manifest['tables'])
 
 # log files
 mcp_log = open(f'{RUN}/logs/mcp_server.log').read()

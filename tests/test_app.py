@@ -39,7 +39,7 @@ def load_app_with_temp_db():
         "migrations.schema",
         "agent_actions",
         "agent_service",
-        "agent_admin",
+        "agent_admin", "host_repository", "host_admin", "host_sync",
         "mcp_server",
     ]
     for module_name in modules_to_clear:

@@ -263,7 +263,9 @@ def visible_hosts(agent):
     if not grants:
         return []
     groups = HostGroup.query.filter(HostGroup.id.in_(list(grants))).all()
-    hosts = {h.id: h for g in groups for h in g.hosts if h.enabled}
+    protected = {g.id for g in HostGroup.query.filter_by(protected=True)}
+    hosts = {h.id: h for g in groups for h in g.hosts
+             if h.enabled and not any(t.id in protected for t in h.groups)}
     return sorted(hosts.values(), key=lambda h: h.name)
 
 
@@ -280,7 +282,7 @@ def authorize(agent, source_ip, host_name, action_name, tool='run_action'):
     host = Host.query.filter_by(name=host_name).first() if isinstance(host_name, str) else None
     action = Action.query.filter_by(name=action_name).first() if isinstance(action_name, str) else None
     if host is None or not host.enabled or action is None or not action.enabled \
-            or action not in actions_for_host(agent, host):
+            or any(g.protected for g in host.groups) or action not in actions_for_host(agent, host):
         deny(agent, source_ip, 'no grant for this action on this host (or the host or action '
              'does not exist or is disabled)', tool, host_name, action_name)
     return host, action
@@ -291,18 +293,15 @@ def authorize(agent, source_ip, host_name, action_name, tool='run_action'):
 # ---------------------------------------------------------------------------
 
 def load_policy_rules():
-    """All rules as plain tuples (safe to share between worker threads)."""
-    return [(r.kind, r.value, r.scope, r.host_group_id, r.host_id) for r in PolicyRule.query.all()]
+    """The rules that apply to agents, as plain tuples (safe to share between worker threads)."""
+    import host_repository
+    return host_repository.load_policy('agents')
 
 
 def policy_for(rules, host_id, group_ids):
     """(denied command rules, denied path rules) that apply to one host."""
-    commands, paths = [], []
-    for kind, value, scope, group_id, rule_host_id in rules:
-        if scope == 'global' or (scope == 'group' and group_id in group_ids) or \
-                (scope == 'host' and rule_host_id == host_id):
-            (commands if kind == 'command' else paths).append(value)
-    return commands, paths
+    import host_repository
+    return host_repository.policy_for(rules, host_id, group_ids)
 
 
 def seed_default_policy():
@@ -360,13 +359,17 @@ def tool_list_hosts(agent, source_ip, group=None, limit=200, offset=0):
     limit = max(1, min(int(limit or 200), 1000))
     offset = max(0, int(offset or 0))
     page = hosts[offset:offset + limit]
+    import host_repository
+    root = host_repository.root_access([h.id for h in page])
     return {
         'total': len(hosts), 'offset': offset,
         'hosts': [{
             'name': h.name,
             'description': h.description or '',
             'groups': [g.name for g in h.groups],
-            'actions': [a.name for a in actions_for_host(agent, h, grants)],
+            'root_access': root.get(h.id, True),
+            'actions': [a.name for a in actions_for_host(agent, h, grants)
+                        if root.get(h.id, True) or not a.use_sudo],
         } for h in page],
     }
 
@@ -473,7 +476,15 @@ def public_values(definitions, values):
 
 
 def host_refusal(host, plan, rules):
-    """Checks that need no connection: target networks and the host's deny policy."""
+    """Checks that need no connection: protection, target networks and the host's deny policy."""
+    protecting = [g.name for g in host.groups if g.protected]
+    if protecting:
+        return f"the host is protected (tag {', '.join(sorted(protecting))})"
+    if plan['use_sudo']:
+        import host_repository
+        if not host_repository.root_access([host.id]).get(host.id, True):
+            import privilege
+            return privilege.NO_ROOT
     try:
         if disallowed_targets([host.address]):
             return 'host address is outside ALLOWED_SCAN_NETWORKS'
@@ -607,7 +618,7 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
         group_row = HostGroup.query.filter_by(name=group).first() if isinstance(group, str) else None
         if group_row is None or group_row.id not in granted_groups:
             deny(agent, source_ip, f'no grant for this action on group {group}', tool, None, action_name)
-        names += [h.name for h in group_row.hosts if h.enabled]
+        names += [h.name for h in group_row.hosts if h.enabled and not any(g.protected for g in h.groups)]
     names = list(dict.fromkeys(names))
     if not names:
         deny(agent, source_ip, 'give hosts (a list of host names) or group', tool, None, action_name)
@@ -756,32 +767,37 @@ def run_on_host(agent, source_ip, host, plan, rules, batch_id=None, audit_each=T
     commands, paths = policy_for(rules, host.id, {g.id for g in host.groups})
     client = None
     try:
-        creds = ssh_utils.load_credential_sets([host.credential_set_id])
+        import host_repository
+        # The host's credential sets in order, the one that worked last time first
+        order = host_repository.credential_ids([host.id]).get(host.id) or [host.credential_set_id]
+        creds = ssh_utils.load_credential_sets(order, keep_order=True)
+        creds, skipped = host_repository.filter_credentials(creds, host_repository.target_tag_ids(host_id=host.id))
         if not creds:
-            raise RuntimeError('the host has no usable credential set')
-        cred = creds[0]
-        secrets_used.extend(v for v in (cred.get('password'), cred.get('private_key_passphrase'),
-                                        cred.get('sudo_password')) if v)
+            raise RuntimeError('; '.join(skipped) or 'the host has no usable credential set')
+        for c in creds:
+            secrets_used.extend(v for v in (c.get('password'), c.get('private_key_passphrase'),
+                                            c.get('sudo_password')) if v)
         errors = []
-        client, _ = ssh_utils._try_connect(host.address, host.port or 22, [cred], errors)
+        client, cred = ssh_utils._try_connect(host.address, host.port or 22, creds, errors)
         if client is None:
             raise RuntimeError('; '.join(errors) or 'could not connect')
+        if cred.get('id') and cred['id'] != host.last_credential_set_id:
+            Host.query.filter_by(id=host.id).update({'last_credential_set_id': cred['id']})
+            db.session.commit()
 
-        sudo_password = None
-        command = plan['command']
+        import privilege
+        root = privilege.Root(client, cred.get('privilege_method'), cred.get('sudo_password'))
         if plan['use_sudo']:
-            has_sudo, needs_password = ssh_utils.check_sudo(client, cred.get('sudo_password'))
-            if not has_sudo:
-                raise RuntimeError('sudo is not available for this account (or the sudo password is wrong)')
-            sudo_password = cred['sudo_password'] if needs_password else None
-            command = wrap_sudo(command, needs_password)
-            run.rendered_command = mask_sensitive_data(command)
+            if root.method == 'none':
+                raise _Refused(privilege.NO_ROOT)
+            if not root.check():
+                raise RuntimeError(root.reason)
+            run.rendered_command = mask_sensitive_data(root.wrap(plan['command']))
 
         def remote(cmd, stdin_text=None, timeout=SSH_CHECK_TIMEOUT, max_bytes=None):
             if plan['use_sudo']:
-                cmd = wrap_sudo(cmd, sudo_password is not None)
-            stdin = (sudo_password + "\n" if sudo_password is not None else '') + (stdin_text or '')
-            return ssh_utils.run_command(client, cmd, timeout=timeout, stdin_data=stdin or None,
+                return root.run(cmd, stdin_text, timeout=timeout, max_bytes=max_bytes)
+            return ssh_utils.run_command(client, cmd, timeout=timeout, stdin_data=stdin_text or None,
                                          max_bytes=max_bytes)
 
         # Paths are checked as written before connecting; check where they really point now
@@ -825,9 +841,7 @@ def run_on_host(agent, source_ip, host, plan, rules, batch_id=None, audit_each=T
                     raise _Refused("the new nginx configuration adds settings that reach outside the "
                                    "web server, which the current file does not have: " + '; '.join(added))
 
-        stdin = (sudo_password + "\n" if sudo_password is not None else '') + (plan['text'] or '')
-        res = ssh_utils.run_command(client, command, timeout=plan['timeout'], stdin_data=stdin or None,
-                                    max_bytes=plan['max_output'])
+        res = remote(plan['command'], plan['text'], timeout=plan['timeout'], max_bytes=plan['max_output'])
         run.stdout = scrub(res['stdout'])
         run.stderr = scrub(res['stderr'])
         run.exit_status = res['exit_status']
@@ -880,6 +894,50 @@ def refusals_since(agent, since):
 def runs_since(agent, since):
     return ActionRun.query.filter(ActionRun.agent_token_id == agent.id,
                                   ActionRun.requested_at >= since).count()
+
+
+BUILTIN_FIELDS = ('title', 'description', 'category', 'command_template', 'parameters', 'use_sudo', 'risk',
+                  'policy_exempt_paths', 'timeout_seconds')
+
+
+def builtin_spec(name):
+    """The built-in definition shipped with this version for an action name, or None."""
+    return next((s for s in STARTER_ACTIONS if s['name'] == name), None)
+
+
+def _builtin_values(spec):
+    return {'title': spec['title'], 'description': spec.get('description'), 'category': spec.get('category'),
+            'command_template': spec['command_template'], 'parameters': spec.get('parameters', []),
+            'use_sudo': spec.get('use_sudo', False), 'risk': spec.get('risk', 'read'),
+            'policy_exempt_paths': spec.get('policy_exempt_paths') or [],
+            'timeout_seconds': spec.get('timeout_seconds', 30)}
+
+
+def _current_values(action):
+    return {'title': action.title, 'description': action.description, 'category': action.category,
+            'command_template': action.command_template, 'parameters': json.loads(action.parameters or '[]'),
+            'use_sudo': bool(action.use_sudo), 'risk': action.risk,
+            'policy_exempt_paths': json.loads(action.policy_exempt_paths or '[]'),
+            'timeout_seconds': action.timeout_seconds}
+
+
+def builtin_differences(action):
+    """Fields where an action differs from the built-in version shipped now: [] when the same,
+    None when the action is not a built-in one."""
+    spec = builtin_spec(action.name)
+    if spec is None:
+        return None
+    new, old = _builtin_values(spec), _current_values(action)
+    return [f for f in BUILTIN_FIELDS if new[f] != old[f]]
+
+
+def reset_to_builtin(action):
+    """Put the built-in definition back. Keeps the name, enabled state, output limit and grants."""
+    values = _builtin_values(builtin_spec(action.name))
+    for field in ('title', 'description', 'category', 'command_template', 'use_sudo', 'risk', 'timeout_seconds'):
+        setattr(action, field, values[field])
+    action.parameters = json.dumps(values['parameters'], indent=2)
+    action.policy_exempt_paths = json.dumps(values['policy_exempt_paths']) if values['policy_exempt_paths'] else None
 
 
 def seed_starter_actions():

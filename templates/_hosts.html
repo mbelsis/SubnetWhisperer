@@ -1,0 +1,23 @@
+{# Shared pieces of the Host Repository pages #}
+{% macro tag_badge(tag, source='manual', link=True) -%}
+{%- set icon = {'network': 'fa-network-wired', 'os': 'fa-desktop'}.get(tag.kind, 'fa-tag') -%}
+{%- set auto = source in ('network', 'os') -%}
+<{{ 'a' if link else 'span' }} {% if link %}href="{{ url_for('hosts_list', tag=tag.name) }}"{% endif %}
+   class="badge tag-badge tag-{{ tag.kind }}{{ ' tag-auto' if auto }} text-decoration-none me-1"
+   {% if tag.colour %}style="background-color: {{ tag.colour }} !important"{% endif %}
+   title="{{ tag.kind }} tag{{ ' (set automatically)' if auto }}{{ ', protected' if tag.protected }}{{ ': ' ~ tag.description if tag.description }}"><i class="fas {{ icon }} me-1"></i>{{ tag.name }}{% if tag.protected %} <i class="fas fa-shield-halved ms-1" aria-label="protected"></i>{% endif %}</{{ 'a' if link else 'span' }}>
+{%- endmacro %}
+
+{% macro nav(active, counts) %}
+<ul class="nav nav-tabs mb-3">
+    <li class="nav-item"><a class="nav-link {{ 'active' if active == 'hosts' }}" href="{{ url_for('hosts_list') }}"><i class="fas fa-server me-1"></i> Hosts <span class="badge bg-secondary">{{ counts.hosts }}</span></a></li>
+    <li class="nav-item"><a class="nav-link {{ 'active' if active == 'tags' }}" href="{{ url_for('host_tags') }}"><i class="fas fa-tags me-1"></i> Tags <span class="badge bg-secondary">{{ counts.tags }}</span></a></li>
+    {% if current_user.is_admin %}
+    <li class="nav-item"><a class="nav-link {{ 'active' if active == 'networks' }}" href="{{ url_for('host_networks') }}"><i class="fas fa-network-wired me-1"></i> Networks <span class="badge bg-secondary">{{ counts.networks }}</span></a></li>
+    <li class="nav-item"><a class="nav-link {{ 'active' if active == 'import' }}" href="{{ url_for('hosts_import') }}"><i class="fas fa-file-csv me-1"></i> Import CSV</a></li>
+    <li class="nav-item"><a class="nav-link {{ 'active' if active == 'discover' }}" href="{{ url_for('hosts_discover') }}"><i class="fas fa-satellite-dish me-1"></i> Discover</a></li>
+    <li class="nav-item"><a class="nav-link {{ 'active' if active == 'sync' }}" href="{{ url_for('hosts_sync') }}"><i class="fas fa-rotate me-1"></i> Sync{% if counts.sync_reviews %} <span class="badge bg-warning text-dark" title="sync findings waiting for review">{{ counts.sync_reviews }}</span>{% endif %}</a></li>
+    <li class="nav-item"><a class="nav-link" href="{{ url_for('agent_policy') }}"><i class="fas fa-ban me-1"></i> Deny policy</a></li>
+    {% endif %}
+</ul>
+{% endmacro %}

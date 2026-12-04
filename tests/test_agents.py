@@ -1,6 +1,8 @@
 """Tests for agent access through MCP: actions, authorisation, limits, logging, MCP endpoint, admin pages."""
 import asyncio
+import io
 import json
+import re
 import logging
 import os
 import socket
@@ -821,9 +823,16 @@ class AgentAccessTestCase(unittest.TestCase):
         self.client = self.app.test_client()
         os.environ.pop('ALLOWED_SCAN_NETWORKS', None)
         with self.app.app_context():
-            for model in (m.ActionRun, m.AgentGrant, m.AgentToken, m.AuditEvent, m.AppSetting, m.PolicyRule):
+            for model in (m.ActionRun, m.AgentGrant, m.AgentToken, m.AuditEvent, m.AppSetting, m.PolicyRule,
+                          m.Network, m.ScanResult, m.ScanSession):
                 self.db.session.query(model).delete()
             self.db.session.execute(m.host_group_members.delete())
+            self.db.session.execute(m.host_credential_sets.delete())
+            self.db.session.execute(m.credential_set_tags.delete())
+            self.db.session.execute(m.policy_rule_hosts.delete())
+            m.SyncRun.query.delete()
+            self.db.session.execute(m.scheduled_scan_sessions.delete())
+            self.db.session.query(m.ScheduledScan).delete()
             for model in (m.Host, m.HostGroup, m.Action, m.CredentialSet, m.User):
                 self.db.session.query(model).delete()
             admin = m.User(username='admin', is_admin=True)
@@ -909,6 +918,10 @@ class AgentAccessTestCase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         return calls
+
+    def audit_events(self):
+        with self.app.app_context():
+            return [{'action': e.action, 'details': e.details} for e in self.models.AuditEvent.query]
 
     def audit_actions(self):
         with self.app.app_context():
@@ -1245,7 +1258,8 @@ class AgentAccessTestCase(unittest.TestCase):
     def test_agent_pages_are_admin_only(self):
         self.login('viewer', base.VIEWER_PASSWORD)
         for url in ('/agents', '/agents/hosts', '/agents/actions', '/agents/activity',
-                    f'/agents/{self.agent_id}', '/agents/actions/new'):
+                    f'/agents/{self.agent_id}', '/agents/actions/new', '/hosts/networks', '/hosts/import',
+                    '/hosts/discover', '/hosts/new'):
             with self.subTest(url=url):
                 self.assertEqual(self.client.get(url).status_code, 302)
         self.assertEqual(self.client.post('/agents/new', data={'name': 'evil'}).status_code, 302)
@@ -1258,7 +1272,8 @@ class AgentAccessTestCase(unittest.TestCase):
         self.fake_ssh()
         run_id = self.call('run_action', 'web1', 'disk_usage', {})['run_id']
         self.login()
-        for url in ('/agents', '/agents/hosts', '/agents/actions', '/agents/activity',
+        for url in ('/agents', '/hosts', '/hosts/tags', '/hosts/networks', '/hosts/import', '/hosts/discover',
+                    '/hosts/new', '/agents/actions', '/agents/activity',
                     '/agents/activity?agent=bot1&status=succeeded', f'/agents/{self.agent_id}',
                     '/agents/actions/new', f'/agents/runs/{run_id}', '/settings',
                     '/audit?action=agent'):
@@ -1269,7 +1284,8 @@ class AgentAccessTestCase(unittest.TestCase):
             action_id = self.models.Action.query.filter_by(name='tail_log').one().id
             host_id = self.models.Host.query.filter_by(name='web1').one().id
         self.assertEqual(self.client.get(f'/agents/actions/{action_id}/edit').status_code, 200)
-        self.assertEqual(self.client.get(f'/agents/hosts/{host_id}/edit').status_code, 200)
+        self.assertEqual(self.client.get(f'/hosts/{host_id}').status_code, 200)
+        self.assertEqual(self.client.get('/agents/hosts').status_code, 302)
         page = self.client.get(f'/agents/runs/{run_id}').get_data(as_text=True)
         self.assertIn('df -h', page)
 
@@ -1360,9 +1376,18 @@ class AgentAccessTestCase(unittest.TestCase):
         with self.app.app_context():
             cred_id = self.models.CredentialSet.query.one().id
         response = self.client.post('/delete_credential', data={'credential_id': cred_id}, follow_redirects=True)
-        self.assertIn('used by agent host(s) db1, web1', response.get_data(as_text=True))
+        self.assertIn('the only one of host(s) db1, web1', response.get_data(as_text=True))
         with self.app.app_context():
             self.assertIsNotNone(self.db.session.get(self.models.CredentialSet, cred_id))
+        # a set that is only a fallback on a host can be deleted: it leaves the host's list
+        spare = self.add_credential('spare')
+        self.set_host_credentials('web1', [cred_id, spare])
+        self.client.post('/delete_credential', data={'credential_id': spare})
+        with self.app.app_context():
+            import host_repository
+            web1 = self.models.Host.query.filter_by(name='web1').one()
+            self.assertIsNone(self.db.session.get(self.models.CredentialSet, spare))
+            self.assertEqual(host_repository.listed_credential_ids(web1), [cred_id])
 
     def test_host_form_validation(self):
         self.login()
@@ -1389,6 +1414,1007 @@ class AgentAccessTestCase(unittest.TestCase):
         self.assertIn('web2', [h['name'] for h in self.call('list_hosts')['hosts']])
         self.client.post(f'/agents/groups/{group_id}/delete')
         self.assertEqual([h['name'] for h in self.call('list_hosts')['hosts']], ['db1'])
+
+    # -- Host Repository ------------------------------------------------------------
+
+    def tags_of(self, name):
+        with self.app.app_context():
+            host = self.models.Host.query.filter_by(name=name).one()
+            import host_repository
+            return {t.name: source for t, source in host_repository.host_tags([host.id]).get(host.id, [])}
+
+    # -- backup and restore ------------------------------------------------
+
+    def _backup_fixture(self):
+        """Things an admin spends time on: a custom action, a host-list deny rule, a protected tag."""
+        m = self.models
+        with self.app.app_context():
+            self.db.session.add(m.Action(name='custom_check', title='Custom check', category='custom', risk='read',
+                                         command_template='uptime', parameters='[]', enabled=True))
+            db1 = m.Host.query.filter_by(name='db1').one()
+            rule = m.PolicyRule(scope='hosts', kind='command', value='reboot', applies_to='both',
+                                description='never reboot the database')
+            rule.hosts.append(db1)
+            self.db.session.add(rule)
+            m.HostGroup.query.filter_by(name='db').one().protected = True
+            self.db.session.commit()
+
+    def _zip_text(self, data, name, passphrase=None):
+        import backup
+        import io
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(backup.decrypt_bytes(data, passphrase))) as archive:
+            return archive.read(name).decode()
+
+    def test_backup_and_restore(self):
+        import backup
+        m = self.models
+        self._backup_fixture()
+        with self.app.app_context():
+            data, manifest = backup.export_archive(passphrase='Backup-Pass-0123')
+        self.assertTrue(backup.is_encrypted(data))
+        self.assertNotIn(b'10.0.0.11', data)
+        self.assertNotIn('scan_results', manifest['tables'])  # history only on request
+        with self.assertRaisesRegex(ValueError, 'Wrong passphrase'):
+            backup.read_archive(data, 'not-the-passphrase')
+        with self.assertRaisesRegex(ValueError, 'encrypted'):
+            backup.read_archive(data)
+
+        # Readable CSV files: hosts with tags and credential sets, deny policy, actions
+        hosts_csv = self._zip_text(data, 'csv/hosts.csv', 'Backup-Pass-0123')
+        self.assertIn('10.0.0.11,web1,22,web,ops,', hosts_csv)
+        self.assertNotIn('Ssh-Pa55word', hosts_csv)
+        self.assertIn('never reboot the database', self._zip_text(data, 'csv/deny_policy.csv', 'Backup-Pass-0123'))
+        actions_csv = self._zip_text(data, 'csv/actions.csv', 'Backup-Pass-0123')
+        self.assertIn('custom_check,Custom check,custom,read,no,yes,custom', actions_csv)
+        grants_csv = self._zip_text(data, 'csv/agent_grants.csv', 'Backup-Pass-0123')
+        self.assertIn('bot1,web,disk_usage', grants_csv)
+        creds_csv = self._zip_text(data, 'csv/credential_sets.csv', 'Backup-Pass-0123')
+        self.assertIn('has_password', creds_csv)
+        self.assertNotIn('gAAAA', creds_csv)  # no encrypted secrets in the readable copy
+        # hosts.csv loads on Hosts > Import CSV as it is
+        with self.app.app_context():
+            import host_repository
+            parsed = host_repository.parse_hosts_csv(hosts_csv)
+        self.assertEqual(parsed['errors'], [])
+        self.assertEqual({r['address'] for r in parsed['rows']}, {'10.0.0.11', '10.0.0.21'})
+
+        # Disaster: hosts, a tag, the rule and the custom action are gone
+        with self.app.app_context():
+            import host_repository
+            hosts = m.Host.query.all()
+            host_repository.delete_host_links([h.id for h in hosts])
+            for host in hosts:
+                self.db.session.delete(host)
+            m.PolicyRule.query.filter_by(scope='hosts').delete()
+            m.Action.query.filter_by(name='custom_check').delete()
+            self.db.session.commit()
+            events_before = m.AuditEvent.query.count()
+            with self.assertRaisesRegex(ValueError, 'not empty'):
+                backup.restore(data, 'Backup-Pass-0123')
+            with mock.patch.object(backup, 'key_fingerprint', return_value='0' * 16):
+                with self.assertRaisesRegex(ValueError, 'credential key'):
+                    backup.restore(data, 'Backup-Pass-0123', replace=True)
+            restored = backup.restore(data, 'Backup-Pass-0123', replace=True)
+            self.db.session.expire_all()
+            self.assertEqual(restored['hosts'], 2)
+            web1 = m.Host.query.filter_by(name='web1').one()
+            self.assertEqual({g.name for g in web1.groups}, {'web'})
+            self.assertTrue(m.HostGroup.query.filter_by(name='db').one().protected)
+            rule = m.PolicyRule.query.filter_by(scope='hosts').one()
+            self.assertEqual([h.name for h in rule.hosts], ['db1'])
+            self.assertIsNotNone(m.Action.query.filter_by(name='custom_check').first())
+            from encryption_utils import decrypt_data
+            self.assertEqual(decrypt_data(m.CredentialSet.query.one().password_encrypted), 'Ssh-Pa55word!')
+            self.assertEqual(m.AgentGrant.query.count(), 5)
+            # the audit log was kept, and the restore recorded in it
+            self.assertGreaterEqual(m.AuditEvent.query.count(), events_before + 1)
+            self.assertIsNotNone(m.AuditEvent.query.filter_by(action='backup.restore').first())
+            # new rows get new ids after a restore with ids
+            self.db.session.add(m.HostGroup(name='after-restore'))
+            self.db.session.commit()
+        # The agent token from before the restore still works
+        self.assertIn('web1', json.dumps(self.call('list_hosts')))
+        # With history, the audit log and scan results come back from the backup too
+        with self.app.app_context():
+            data, manifest = backup.export_archive(include_history=True)
+            self.assertIn('audit_events', manifest['tables'])
+            restored = backup.restore(data, replace=True)
+            self.assertEqual(restored['audit_events'], manifest['tables']['audit_events'])
+            self.assertEqual(m.AuditEvent.query.count(), manifest['tables']['audit_events'] + 1)
+
+    def test_backup_pages(self):
+        import backup
+        self._backup_fixture()
+        self.login('viewer', base.VIEWER_PASSWORD)
+        self.assertIn(self.client.get('/backup').status_code, (302, 403))
+        self.assertIn(self.client.post('/backup/export', data={}).status_code, (302, 403))
+        self.client.post('/logout')
+        self.login()
+        page = self.client.get('/backup').get_data(as_text=True)
+        self.assertIn('Download backup', page)
+        self.assertIn('backup.py restore FILE --replace', page)  # not a new install: no upload form
+        short = self.client.post('/backup/export', data={'passphrase': 'short', 'passphrase_again': 'short'})
+        self.assertEqual(short.status_code, 302)
+        response = self.client.post('/backup/export', data={'passphrase': 'Backup-Pass-0123',
+                                                            'passphrase_again': 'Backup-Pass-0123'})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('.swbackup', response.headers['Content-Disposition'])
+        data = response.data
+        self.assertTrue(backup.is_encrypted(data))
+        refused = self.client.post('/backup/restore', data={'passphrase': 'Backup-Pass-0123',
+                                                            'backup_file': (io.BytesIO(data), 'b.swbackup')},
+                                   content_type='multipart/form-data', follow_redirects=True)
+        self.assertIn('already holds a configuration', refused.get_data(as_text=True))
+        self.assertIn('backup.export', self.audit_actions())
+
+        # A new install: only what it creates by itself (its first admin, starter actions, default rules)
+        m = self.models
+        with self.app.app_context():
+            for table in reversed(self.db.metadata.sorted_tables):
+                if table.name not in backup.SEEDED_TABLES:
+                    self.db.session.execute(table.delete())
+            m.User.query.filter_by(username='viewer').delete()
+            self.db.session.commit()
+        self.assertIn('enctype="multipart/form-data"', self.client.get('/backup').get_data(as_text=True))
+        restored = self.client.post('/backup/restore', data={'passphrase': 'Backup-Pass-0123',
+                                                             'backup_file': (io.BytesIO(data), 'b.swbackup')},
+                                    content_type='multipart/form-data')
+        self.assertEqual(restored.status_code, 302)
+        self.assertIn('/login', restored.headers['Location'])
+        with self.app.app_context():
+            self.assertEqual(m.Host.query.count(), 2)
+            self.assertEqual(m.User.query.count(), 2)  # the backup's accounts
+            self.assertEqual(m.PolicyRule.query.filter_by(scope='hosts').count(), 1)
+
+    def test_backup_command_line(self):
+        import backup
+        import tempfile
+        folder = tempfile.mkdtemp()
+        with mock.patch.dict(os.environ, {'BACKUP_PASSPHRASE': 'Backup-Pass-0123'}), \
+                mock.patch('sys.stdout', new_callable=io.StringIO):
+            for _ in range(3):
+                self.assertEqual(backup.main(['export', '--out', folder, '--keep', '2']), 0)
+                time.sleep(1.05)  # names carry the time to the second
+        files = sorted(os.listdir(folder))
+        self.assertEqual(len(files), 2)
+        path = os.path.join(folder, files[-1])
+        self.assertEqual(oct(os.stat(path).st_mode & 0o777), '0o600')
+        out = os.path.join(folder, 'plain.zip')
+        with mock.patch.dict(os.environ, {'BACKUP_PASSPHRASE': 'Backup-Pass-0123'}), \
+                mock.patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(backup.main(['decrypt', path, '--out', out]), 0)
+        with open(out, 'rb') as f:
+            self.assertIn('web1', self._zip_text(f.read(), 'csv/hosts.csv'))
+
+    def test_hosts_pages_are_read_only_for_non_admins(self):
+        self.login('viewer', base.VIEWER_PASSWORD)
+        page = self.client.get('/hosts').get_data(as_text=True)
+        self.assertIn('web1', page)
+        self.assertNotIn('bulk-form" ', page.replace('id="bulk-form"', ''))
+        self.assertNotIn('name="op"', page)  # no bulk changes
+        self.assertNotIn('Credential set', page)  # credentials are not shown
+        self.assertEqual(self.client.get('/hosts/tags').status_code, 200)
+        with self.app.app_context():
+            host_id = self.models.Host.query.filter_by(name='web1').one().id
+        detail = self.client.get(f'/hosts/{host_id}').get_data(as_text=True)
+        # the random CSRF token can contain the letters "ops": leave token values out
+        detail = re.sub(r'(csrf[-_]token"[^>]*?(?:content|value)=")[^"]*', r'\1', detail)
+        self.assertNotIn('ops', detail)
+        for url, data in (('/hosts/bulk', {'op': 'delete', 'host': [str(host_id)]}),
+                          ('/hosts/tags', {'name': 'evil'}),
+                          (f'/hosts/{host_id}/tags', {'tag_name': 'evil'}),
+                          ('/hosts/networks', {'name': 'evil', 'ranges': '10.0.0.0/8'})):
+            with self.subTest(url=url):
+                self.assertIn(self.client.post(url, data=data).status_code, (302, 403))
+        with self.app.app_context():
+            self.assertEqual(self.models.Host.query.count(), 2)
+            self.assertIsNone(self.models.HostGroup.query.filter_by(name='evil').first())
+
+    def test_networks_tag_hosts_automatically(self):
+        self.login()
+        self.client.post('/hosts/networks', data={'name': 'lan-a', 'ranges': '10.0.0.10-10.0.0.15, 192.168.9.0/24'})
+        self.assertEqual(self.tags_of('web1'), {'web': 'manual', 'lan-a': 'network'})
+        self.assertNotIn('lan-a', self.tags_of('db1'))
+        # a host added later inside the range is tagged too
+        with self.app.app_context():
+            cred_id = self.models.CredentialSet.query.one().id
+            net_id = self.models.Network.query.one().id
+        self.client.post('/agents/hosts', data={'name': 'web2', 'address': '192.168.9.4', 'port': '22',
+                                                'credential_set_id': str(cred_id), 'enabled': 'on'})
+        self.assertEqual(self.tags_of('web2'), {'lan-a': 'network'})
+        # editing the host keeps its automatic tags; changing the range moves them
+        with self.app.app_context():
+            web1_id = self.models.Host.query.filter_by(name='web1').one().id
+        self.client.post(f'/agents/hosts/{web1_id}/edit', data={'name': 'web1', 'address': '10.0.0.11', 'port': '22',
+                                                               'credential_set_id': str(cred_id), 'enabled': 'on',
+                                                               'keep_tags': '1'})
+        self.assertEqual(self.tags_of('web1'), {'web': 'manual', 'lan-a': 'network'})
+        self.client.post(f'/hosts/networks/{net_id}', data={'ranges': '10.0.0.20/30'})
+        self.assertEqual(self.tags_of('web1'), {'web': 'manual'})
+        self.assertEqual(self.tags_of('db1'), {'db': 'manual', 'lan-a': 'network'})
+        # deleting the network removes its tag (nothing else uses it)
+        self.client.post(f'/hosts/networks/{net_id}/delete')
+        self.assertEqual(self.tags_of('db1'), {'db': 'manual'})
+        with self.app.app_context():
+            self.assertIsNone(self.models.HostGroup.query.filter_by(name='lan-a').first())
+
+    def test_network_tag_grants_reach_new_hosts(self):
+        self.login()
+        self.client.post('/hosts/networks', data={'name': 'dmz', 'ranges': '10.9.0.0/24'})
+        with self.app.app_context():
+            m = self.models
+            tag = m.HostGroup.query.filter_by(name='dmz').one()
+            self.assertEqual(tag.kind, 'network')
+            self.db.session.add(m.AgentGrant(agent_token_id=self.agent_id, host_group_id=tag.id,
+                                             action_id=m.Action.query.filter_by(name='disk_usage').one().id))
+            self.db.session.commit()
+            cred_id = m.CredentialSet.query.one().id
+        self.assertNotIn('edge1', [h['name'] for h in self.call('list_hosts')['hosts']])
+        self.client.post('/agents/hosts', data={'name': 'edge1', 'address': '10.9.0.7', 'port': '22',
+                                                'credential_set_id': str(cred_id), 'enabled': 'on'})
+        self.assertIn('edge1', [h['name'] for h in self.call('list_hosts')['hosts']])
+        # a network used by a grant keeps its tag (as a normal tag) when the network is deleted
+        with self.app.app_context():
+            net_id = self.models.Network.query.one().id
+        self.client.post(f'/hosts/networks/{net_id}/delete')
+        with self.app.app_context():
+            self.assertEqual(self.models.HostGroup.query.filter_by(name='dmz').one().kind, 'custom')
+
+    def test_bulk_tagging_and_all_matching(self):
+        self.login()
+        with self.app.app_context():
+            ids = [str(h.id) for h in self.models.Host.query.all()]
+        self.client.post('/hosts/bulk', data={'op': 'add_tag', 'tag_name': 'dont-touch', 'host': ids[:1]})
+        self.assertEqual(sum('dont-touch' in self.tags_of(n) for n in ('web1', 'db1')), 1)
+        # "all matching" uses the filter, not the ticked boxes
+        self.client.post('/hosts/bulk', data={'op': 'add_tag', 'tag_name': 'linux', 'scope': 'matching', 'q': '10.0.0.'})
+        self.assertIn('linux', self.tags_of('web1'))
+        self.assertIn('linux', self.tags_of('db1'))
+        self.client.post('/hosts/bulk', data={'op': 'remove_tag', 'tag_name': 'linux', 'scope': 'matching',
+                                              'tag': ['db'], 'mode': 'any'})
+        self.assertIn('linux', self.tags_of('web1'))
+        self.assertNotIn('linux', self.tags_of('db1'))
+        self.client.post('/hosts/bulk', data={'op': 'add_tag', 'tag_name': 'Bad Name', 'host': ids})
+        self.client.post('/hosts/bulk', data={'op': 'disable', 'scope': 'matching', 'tag': ['web']})
+        with self.app.app_context():
+            m = self.models
+            self.assertIsNone(m.HostGroup.query.filter_by(name='bad name').first())
+            self.assertFalse(m.Host.query.filter_by(name='web1').one().enabled)
+            self.assertTrue(m.Host.query.filter_by(name='db1').one().enabled)
+            self.assertTrue(m.AuditEvent.query.filter_by(action='host.bulk').count() >= 4)
+        page = self.client.get('/hosts?tag=web&tag=linux&mode=all').get_data(as_text=True)
+        self.assertIn('web1', page)
+        self.assertNotIn('>db1<', page)
+
+    def test_deleting_a_tag_removes_its_grants(self):
+        self.login()
+        with self.app.app_context():
+            web_id = self.models.HostGroup.query.filter_by(name='web').one().id
+        page = self.client.get('/hosts/tags').get_data(as_text=True)
+        self.assertIn('bot1', page)  # shows which agents use the tag
+        self.client.post(f'/hosts/tags/{web_id}/delete')
+        with self.app.app_context():
+            self.assertEqual(self.models.AgentGrant.query.filter_by(host_group_id=web_id).count(), 0)
+        self.assertEqual([h['name'] for h in self.call('list_hosts')['hosts']], ['db1'])
+
+    def test_csv_import_preview_then_apply(self):
+        self.login()
+        csv_text = ('address,name,port,tags,credential_set,description\n'
+                    '10.0.0.11,,22,pci,,updated web\n'      # existing web1: updated
+                    '10.0.5.1,app-01,,app;pci,ops,App\n'
+                    '10.0.5.2,,2222,app,,\n'                 # default credential set
+                    'not-an-ip,x,,,,\n'
+                    '10.0.5.3,app-01,,,,\n'                  # name taken by an earlier row
+                    '10.0.5.4,,,BAD TAG,,\n'
+                    '10.0.5.1,,,,,\n')                       # duplicate address
+        preview = self.client.post('/hosts/import', data={'content': csv_text, 'step': 'preview'}).get_data(as_text=True)
+        self.assertIn('10.0.5.2 has no credential set', preview)
+        with self.app.app_context():
+            self.assertEqual(self.models.Host.query.count(), 2)  # nothing saved by a preview
+            cred_id = self.models.CredentialSet.query.one().id
+        self.client.post('/hosts/import', data={'content': csv_text, 'step': 'apply', 'extra_tags': 'imported',
+                                                'default_credential_set_id': str(cred_id)})
+        with self.app.app_context():
+            m = self.models
+            self.assertEqual(sorted(h.name for h in m.Host.query.all()), ['app-01', 'db1', 'host-10-0-5-2', 'web1'])
+            self.assertEqual(m.Host.query.filter_by(name='host-10-0-5-2').one().port, 2222)
+            self.assertEqual(m.Host.query.filter_by(name='web1').one().description, 'updated web')
+            event = m.AuditEvent.query.filter_by(action='host.import').one()
+            self.assertIn('"created": 2', event.details)
+        self.assertEqual(set(self.tags_of('app-01')), {'app', 'pci', 'imported'})
+        self.assertEqual(set(self.tags_of('web1')), {'web', 'pci', 'imported'})
+
+    def test_csv_import_respects_allowed_networks(self):
+        self.login()
+        os.environ['ALLOWED_SCAN_NETWORKS'] = '10.0.0.0/24'
+        try:
+            self.client.post('/hosts/import', data={'content': 'address,credential_set\n10.1.1.1,ops\n10.0.0.50,ops\n',
+                                                    'step': 'apply'})
+        finally:
+            os.environ.pop('ALLOWED_SCAN_NETWORKS')
+        with self.app.app_context():
+            addresses = {h.address for h in self.models.Host.query.all()}
+        self.assertIn('10.0.0.50', addresses)
+        self.assertNotIn('10.1.1.1', addresses)
+
+    def test_import_from_scan_results_sets_os_and_tags(self):
+        import json
+        self.login()
+        with self.app.app_context():
+            m = self.models
+            cred_id = m.CredentialSet.query.one().id
+            scan = m.ScanSession(username='ops', auth_type='password', total_ips=4, status='completed')
+            self.db.session.add(scan)
+            self.db.session.commit()
+            info = lambda host, os_id, ver, pretty: json.dumps({'hostname': host, 'os': {  # noqa: E731
+                'ID': os_id, 'VERSION_ID': ver, 'PRETTY_NAME': pretty}})
+            self.db.session.add_all([
+                m.ScanResult(scan_session_id=scan.id, ip_address='10.0.0.11', status_code='success', port=22,
+                             credential_set_id=cred_id, server_info=info('web1.example', 'ubuntu', '24.04', 'Ubuntu 24.04 LTS')),
+                m.ScanResult(scan_session_id=scan.id, ip_address='10.0.7.1', status_code='success', port=22,
+                             credential_set_id=cred_id, server_info=info('db1.example', 'rocky', '9.4', 'Rocky Linux 9.4')),
+                m.ScanResult(scan_session_id=scan.id, ip_address='10.0.7.2', status_code='success', port=22,
+                             credential_set_id=None, server_info=info('typed.example', 'debian', '12', 'Debian 12')),
+                m.ScanResult(scan_session_id=scan.id, ip_address='10.0.7.3', status_code='failed'),
+            ])
+            self.db.session.commit()
+            scan_id = scan.id
+        page = self.client.get(f'/hosts/discover/{scan_id}').get_data(as_text=True)
+        self.assertIn('typed-in credentials', page)
+        self.assertIn('rocky-9', page)
+        self.client.post(f'/hosts/discover/{scan_id}', data={'address': ['10.0.0.11', '10.0.7.1', '10.0.7.2'],
+                                                             'extra_tags': 'found'})
+        with self.app.app_context():
+            m = self.models
+            names = sorted(h.name for h in m.Host.query.all())
+            # db1 is taken by another address, so the new host gets a suffix; 10.0.7.2 needs a credential set
+            self.assertEqual(names, ['db1', 'db1-2', 'web1'])
+            web1 = m.Host.query.filter_by(name='web1').one()
+            self.assertEqual((web1.os_name, web1.discovered_hostname), ('Ubuntu 24.04 LTS', 'web1.example'))
+            self.assertIsNotNone(web1.last_seen_at)
+        self.assertEqual(self.tags_of('web1'), {'web': 'manual', 'ubuntu-24.04': 'os', 'found': 'manual'})
+        self.assertEqual(self.tags_of('db1-2'), {'rocky-9': 'os', 'found': 'manual'})
+        self.client.post(f'/hosts/discover/{scan_id}', data={'address': ['10.0.7.2'],
+                                                             'default_credential_set_id': str(cred_id)})
+        self.assertEqual(self.tags_of('typed'), {'debian-12': 'os'})
+
+    def test_os_tag_names(self):
+        with self.app.app_context():
+            import host_repository as repo
+            self.assertEqual(repo.os_tag_name('rocky', '9.4'), 'rocky-9')
+            self.assertEqual(repo.os_tag_name('ubuntu', '24.04'), 'ubuntu-24.04')
+            self.assertEqual(repo.os_tag_name('alpine', '3.20.1'), 'alpine-3.20.1')
+            self.assertIsNone(repo.os_tag_name('', '1'))
+            nets, errors = repo.parse_ranges('10.0.0.1-5, 10.1.0.0/16 bogus 10.0.0.9-10.0.0.1')
+            self.assertEqual(len(errors), 2)
+            self.assertEqual(sum(n.num_addresses for n in nets), 5 + 65536)
+
+    # -- Host Repository phase 2: credential lists, target selections ---------------
+
+    def add_credential(self, username, priority=0):
+        from encryption_utils import encrypt_data
+        with self.app.app_context():
+            cred = self.models.CredentialSet(username=username, auth_type='password', priority=priority,
+                                             password_encrypted=encrypt_data('Other-Pa55word!'))
+            self.db.session.add(cred)
+            self.db.session.commit()
+            return cred.id
+
+    def set_host_credentials(self, name, ids):
+        with self.app.app_context():
+            host = self.models.Host.query.filter_by(name=name).one()
+            self.client.post(f'/agents/hosts/{host.id}/edit', data={
+                'name': host.name, 'address': host.address, 'port': str(host.port), 'enabled': 'on',
+                'keep_tags': '1', 'credential_set_ids': [str(i) for i in ids] + ['']})
+
+    def test_host_credential_sets_are_ordered_and_remember_the_last_one(self):
+        self.login()
+        with self.app.app_context():
+            ops = self.models.CredentialSet.query.filter_by(username='ops').one().id
+        glass = self.add_credential('breakglass')
+        self.set_host_credentials('web1', [glass, ops])
+        with self.app.app_context():
+            import host_repository
+            web1 = self.models.Host.query.filter_by(name='web1').one()
+            self.assertEqual(web1.credential_set_id, glass)
+            self.assertEqual(host_repository.credential_ids([web1.id])[web1.id], [glass, ops])
+            web1.last_credential_set_id = ops
+            self.db.session.commit()
+            self.assertEqual(host_repository.credential_ids([web1.id])[web1.id], [ops, glass])
+            web1.last_credential_set_id = None
+            self.db.session.commit()
+            host_id = web1.id
+        page = self.client.get(f'/hosts/{host_id}').get_data(as_text=True)
+        self.assertIn('1. breakglass', page)
+        self.assertIn('2. ops', page)
+        # agent runs try them in that order and remember the one that worked
+        calls = self.fake_ssh()
+        self.assertEqual(self.call('run_action', 'web1', 'disk_usage', {})['status'], 'succeeded')
+        self.assertEqual(calls['connect'][2], 'breakglass')
+        with self.app.app_context():
+            self.assertEqual(self.db.session.get(self.models.Host, host_id).last_credential_set_id, glass)
+        # bulk: add a set to the end, remove one (never the last one)
+        self.client.post('/hosts/bulk', data={'op': 'remove_credential', 'credential_set_id': str(glass),
+                                              'scope': 'matching'})
+        self.client.post('/hosts/bulk', data={'op': 'remove_credential', 'credential_set_id': str(ops),
+                                              'scope': 'matching'})
+        self.client.post('/hosts/bulk', data={'op': 'add_credential', 'credential_set_id': str(glass),
+                                              'scope': 'matching', 'tag': ['db']})
+        with self.app.app_context():
+            import host_repository
+            m = self.models
+            self.assertEqual(host_repository.listed_credential_ids(m.Host.query.filter_by(name='web1').one()), [ops])
+            self.assertEqual(host_repository.listed_credential_ids(m.Host.query.filter_by(name='db1').one()),
+                             [ops, glass])
+
+    def test_target_selection_and_live_count(self):
+        self.login()
+        with self.app.app_context():
+            m = self.models
+            cred_id = m.CredentialSet.query.one().id
+            web, db_tag = (m.HostGroup.query.filter_by(name=n).one() for n in ('web', 'db'))
+            for name, address, tags, enabled in (('web2', '10.0.0.12', [web], True), ('web3', '10.0.0.13', [web], False),
+                                                 ('both', '10.0.0.30', [web, db_tag], True)):
+                host = m.Host(name=name, address=address, port=22, credential_set_id=cred_id, enabled=enabled)
+                host.groups.extend(tags)
+                self.db.session.add(host)
+            self.db.session.commit()
+        count = lambda sel: self.client.post('/hosts/selection', json=sel).get_json()  # noqa: E731
+        r = count({'mode': 'tags', 'tags': ['web']})
+        self.assertEqual((r['count'], r['disabled']), (3, 1))  # web1, web2, both; web3 is disabled
+        self.assertEqual(count({'mode': 'tags', 'tags': ['web', 'db'], 'tag_mode': 'all'})['count'], 1)
+        r = count({'mode': 'tags', 'tags': ['web'], 'except_tags': ['db']})
+        self.assertEqual((r['count'], r['excluded']), (2, 1))
+        self.assertIn('except=db', r['list_url'])
+        self.assertIn('both', self.client.get('/hosts?tag=web').get_data(as_text=True))
+        self.assertNotIn('>both<', self.client.get(r['list_url']).get_data(as_text=True))
+        r = count({'mode': 'hosts', 'hosts': 'web1, nosuch\ndb1'})
+        self.assertEqual((r['count'], r['unknown']), (2, ['nosuch']))
+        self.assertEqual(count({'mode': 'all'})['count'], 4)
+        self.assertIn('Choose at least one tag', count({'mode': 'tags'})['problem'])
+        # viewers can count too (they see the repository read-only)
+        self.client.post('/logout')
+        self.login('viewer', base.VIEWER_PASSWORD)
+        self.assertEqual(count({'mode': 'all'})['count'], 4)
+
+    def test_scan_targets_repository_hosts(self):
+        self.login()
+        with self.app.app_context():
+            m = self.models
+            ops = m.CredentialSet.query.one().id
+            web1 = m.Host.query.filter_by(name='web1').one()
+            web1.port = 2222
+            self.db.session.commit()
+            web1_id = web1.id
+        glass = self.add_credential('breakglass', priority=5)
+        payload = {'target_source': 'hosts', 'targets': {'mode': 'tags', 'tags': ['web', 'db']},
+                   'use_host_credentials': True, 'custom_commands': 'uptime', 'concurrency': 2}
+        with mock.patch('ssh_utils.start_scan_session') as start:
+            response = self.client.post('/start_scan', json=payload)
+            self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+            targets = start.call_args.kwargs['ip_addresses']
+            self.assertIsNone(start.call_args.kwargs['username'])
+        by_address = {t['address']: t for t in targets}
+        self.assertEqual(by_address['10.0.0.11'], {'address': '10.0.0.11', 'port': 2222, 'host_id': web1_id,
+                                                   'credential_set_ids': [ops]})
+        # "also try the others" adds the remaining sets after the host's own, by priority
+        with mock.patch('ssh_utils.start_scan_session') as start:
+            self.client.post('/start_scan', json={**payload, 'try_other_credentials': True})
+            target = start.call_args.kwargs['ip_addresses'][0]
+        self.assertEqual(target['credential_set_ids'], [ops, glass])
+        with self.app.app_context():
+            session = self.models.ScanSession.query.order_by(self.models.ScanSession.id.desc()).first()
+            self.assertEqual(json.loads(session.target_selection)['tags'], ['db', 'web'])
+            self.assertEqual(session.total_ips, 2)
+        # unknown names and empty selections are refused
+        with mock.patch('ssh_utils.start_scan_session') as start:
+            bad = self.client.post('/start_scan', json={**payload, 'targets': {'mode': 'hosts', 'hosts': 'nosuch'}})
+            self.assertIn('not in the Host Repository', bad.get_json()['error'])
+            start.assert_not_called()
+        # non-admins may pick repository hosts with typed-in credentials, not the hosts' saved ones
+        self.client.post('/logout')
+        self.login('viewer', base.VIEWER_PASSWORD)
+        with mock.patch('ssh_utils.start_scan_session') as start:
+            self.assertEqual(self.client.post('/start_scan', json=payload).status_code, 403)
+            typed = {**payload, 'use_host_credentials': False, 'username': 'me', 'auth_type': 'password',
+                     'password': 'x'}
+            self.assertEqual(self.client.post('/start_scan', json=typed).status_code, 200)
+            target = start.call_args.kwargs['ip_addresses'][0]
+        self.assertNotIn('credential_set_ids', target)
+        self.assertEqual(start.call_args.kwargs['username'], 'me')
+
+    def test_scan_engine_uses_each_hosts_port_and_credentials(self):
+        import ssh_utils
+        with self.app.app_context():
+            m = self.models
+            ops = m.CredentialSet.query.one().id
+            web1 = m.Host.query.filter_by(name='web1').one()
+            session = m.ScanSession(username='x', auth_type='password', total_ips=2)
+            self.db.session.add(session)
+            self.db.session.commit()
+            session_id, web1_id = session.id, web1.id
+        glass = self.add_credential('breakglass', priority=9)
+        seen = []
+
+        def fake_scan(ip, port, attempts, *args):
+            seen.append((ip, port, [a['username'] for a in attempts]))
+            return {'status_code': 'success', 'ssh_status': True, 'credential_set_id': attempts[-1]['id']}
+        targets = [{'address': '10.0.0.11', 'port': 2222, 'host_id': web1_id, 'credential_set_ids': [ops, glass]},
+                   '10.0.0.99']
+        with mock.patch.object(ssh_utils, '_scan_host', side_effect=fake_scan):
+            ssh_utils.start_scan_session(session_id, targets, None, credential_set_ids=[ops, glass],
+                                         port=22).join(10)
+        self.assertEqual(sorted(seen), [('10.0.0.11', 2222, ['ops', 'breakglass']),   # host order kept
+                                        ('10.0.0.99', 22, ['breakglass', 'ops'])])  # by priority
+        with self.app.app_context():
+            m = self.models
+            result = m.ScanResult.query.filter_by(scan_session_id=session_id, ip_address='10.0.0.11').one()
+            self.assertEqual((result.host_id, result.port), (web1_id, 2222))
+            web1 = self.db.session.get(m.Host, web1_id)
+            self.assertEqual(web1.last_credential_set_id, glass)
+            self.assertIsNotNone(web1.last_seen_at)
+            self.assertEqual(self.db.session.get(m.ScanSession, session_id).status, 'completed')
+
+    def test_schedule_keeps_the_selection_and_resolves_it_each_run(self):
+        self.login()
+        form = {'name': 'nightly web', 'schedule_frequency': 'daily', 'start_date': '2026-01-01T00:00',
+                'is_active': 'y', 'concurrency': '5', 'command_template': '0', 'credential_set_id': '0',
+                'custom_commands': 'uptime', 'target_source': 'hosts', 'tsel_mode': 'tags', 'tsel_tags': ['web'],
+                'tsel_tag_mode': 'any', 'use_host_credentials': 'on'}
+        response = self.client.post('/schedules/create', data=form)
+        self.assertEqual(response.status_code, 302, response.get_data(as_text=True)[-2000:])
+        with self.app.app_context():
+            m = self.models
+            schedule = m.ScheduledScan.query.one()
+            self.assertEqual((schedule.target_source, schedule.use_host_credentials, schedule.subnets),
+                             ('hosts', True, ''))
+            schedule_id = schedule.id
+        self.assertIn('nosuch', self.client.post('/schedules/create', data={
+            **form, 'name': 'bad', 'tsel_mode': 'hosts', 'tsel_hosts': 'nosuch'}).get_data(as_text=True))
+        edit_page = self.client.get(f'/schedules/{schedule_id}/edit').get_data(as_text=True)
+        self.assertRegex(edit_page, r'<option value="web" selected>')
+
+        import scheduler
+
+        def run_once():
+            with mock.patch.object(scheduler, 'start_scan_session') as start, self.app.app_context():
+                scheduler.scheduler_service._execute_scheduled_scan(
+                    self.db.session.get(self.models.ScheduledScan, schedule_id))
+                return [t['address'] for t in start.call_args.kwargs['ip_addresses']]
+        self.assertEqual(run_once(), ['10.0.0.11'])
+        # a host tagged later is in the next run
+        self.client.post('/hosts/bulk', data={'op': 'add_tag', 'tag_name': 'web', 'scope': 'matching', 'tag': ['db']})
+        self.assertEqual(sorted(run_once()), ['10.0.0.11', '10.0.0.21'])
+
+    # -- Host Repository phase 3: credential sets limited to tags --------------------
+
+    def test_credential_sets_limited_to_tags(self):
+        import ssh_utils
+        self.login()
+        base_form = {'username': 'dbadmin', 'auth_type': 'password', 'password': 'Db-Pa55word!', 'priority': '50',
+                     'description': 'database admin'}
+        page = self.client.post('/add_credential', data={**base_form, 'usable_on': 'tags'},
+                                follow_redirects=True).get_data(as_text=True)
+        self.assertIn('Choose the tags', page)
+        self.client.post('/add_credential', data={**base_form, 'usable_on': 'tags', 'usable_tags': ['db']})
+        with self.app.app_context():
+            m = self.models
+            ops = m.CredentialSet.query.filter_by(username='ops').one().id
+            dba = m.CredentialSet.query.filter_by(username='dbadmin').one().id
+            web1, db1 = (m.Host.query.filter_by(name=n).one().id for n in ('web1', 'db1'))
+            session = m.ScanSession(username='x', auth_type='password', total_ips=4)
+            self.db.session.add(session)
+            self.db.session.commit()
+            session_id = session.id
+        self.assertEqual(self.client.get(f'/credential/{dba}').get_json()['usable_tags'], ['db'])
+        listing = self.client.get('/credentials').get_data(as_text=True)
+        self.assertIn('all hosts', listing)
+        self.assertIn('tag-custom me-1">db<', listing)
+
+        # scans: the set is only sent to hosts with the tag; typed addresses count as their host
+        seen = {}
+
+        def fake_scan(ip, port, attempts, *args):
+            seen[ip] = [a['username'] for a in attempts]
+            return {'status_code': 'failed', 'error_message': 'Authentication failed'}
+        targets = [{'address': '10.0.0.11', 'port': 22, 'host_id': web1, 'credential_set_ids': [dba, ops]},
+                   {'address': '10.0.0.21', 'port': 22, 'host_id': db1, 'credential_set_ids': [dba, ops]},
+                   '10.0.0.21', '10.9.9.9']
+        with mock.patch.object(ssh_utils, '_scan_host', side_effect=fake_scan):
+            ssh_utils.start_scan_session(session_id, targets, None, credential_set_ids=[dba, ops]).join(10)
+        self.assertEqual(seen['10.0.0.11'], ['ops'])
+        self.assertEqual(seen['10.0.0.21'], ['dbadmin', 'ops'])
+        self.assertEqual(seen['10.9.9.9'], ['ops'])
+        with self.app.app_context():
+            errors = {r.ip_address: r.error_message for r in self.models.ScanResult.query.filter_by(
+                scan_session_id=session_id)}
+        self.assertIn('limited to tags (db) and the host has none of them', errors['10.0.0.11'])
+        self.assertIn('not a Host Repository host', errors['10.9.9.9'])
+
+        # hosts can only be given the set if they have its tag
+        self.set_host_credentials('web1', [dba])
+        self.set_host_credentials('db1', [dba, ops])
+        self.client.post('/hosts/bulk', data={'op': 'add_credential', 'credential_set_id': str(dba), 'scope': 'matching'})
+        with self.app.app_context():
+            import host_repository
+            m = self.models
+            self.assertEqual(host_repository.listed_credential_ids(self.db.session.get(m.Host, web1)), [ops])
+            self.assertEqual(host_repository.listed_credential_ids(self.db.session.get(m.Host, db1)), [dba, ops])
+
+        # agents: same rule
+        calls = self.fake_ssh()
+        self.assertEqual(self.call('run_action', 'db1', 'memory_usage', {}, agent_id=self.other_id)['status'],
+                         'succeeded')
+        self.assertEqual(calls['connect'][2], 'dbadmin')
+
+        # the tag cannot be deleted while it limits a set (that would widen it to all hosts)
+        with self.app.app_context():
+            db_tag = self.models.HostGroup.query.filter_by(name='db').one().id
+        self.client.post(f'/hosts/tags/{db_tag}/delete')
+        with self.app.app_context():
+            self.assertIsNotNone(self.db.session.get(self.models.HostGroup, db_tag))
+        self.assertIn('dbadmin', self.client.get('/hosts/tags').get_data(as_text=True))
+
+        # narrowing a set warns about hosts that list it, and they then skip it
+        page = self.client.post('/edit_credential', data={**base_form, 'id': str(dba), 'password': '',
+                                                          'usable_on': 'tags', 'usable_tags': ['web']},
+                                follow_redirects=True).get_data(as_text=True)
+        self.assertIn('will not be used on them: db1', page)
+        self.assertIn('limited to tags this host does not have', self.client.get(f'/hosts/{db1}').get_data(as_text=True))
+        calls = self.fake_ssh()
+        self.call('run_action', 'db1', 'memory_usage', {}, agent_id=self.other_id)
+        self.assertEqual(calls['connect'][2], 'ops')
+
+    # -- Host Repository phase 4: protected tags, deny policy for scans and host lists -----
+
+    def run_scan(self, targets, commands):
+        """Run a scan with SSH faked below _scan_host; returns {address: ScanResult fields}."""
+        import ssh_utils
+        ran = []
+
+        def fake_run(client, command, **kwargs):
+            ran.append(command)
+            return {'exit_status': 0, 'stdout': 'ok', 'stderr': '', 'timed_out': False}
+        with self.app.app_context():
+            session = self.models.ScanSession(username='x', auth_type='password', total_ips=len(targets))
+            self.db.session.add(session)
+            self.db.session.commit()
+            session_id = session.id
+            cred = self.models.CredentialSet.query.filter_by(username='ops').one().id
+        with mock.patch.object(ssh_utils, '_try_connect', side_effect=lambda ip, port, attempts, errors:
+                               (mock.MagicMock(), attempts[0])), \
+                mock.patch.object(ssh_utils, 'check_sudo', return_value=(True, False)), \
+                mock.patch.object(ssh_utils, 'run_command', side_effect=fake_run):
+            ssh_utils.start_scan_session(session_id, targets, None, commands=commands,
+                                         credential_set_ids=[cred]).join(10)
+        with self.app.app_context():
+            rows = self.models.ScanResult.query.filter_by(scan_session_id=session_id).all()
+            return {r.ip_address: {'error': r.error_message, 'ssh': r.ssh_status,
+                                   'output': json.loads(r.command_output) if r.command_output else []}
+                    for r in rows}, ran
+
+    def test_protected_tags(self):
+        self.login()
+        with self.app.app_context():
+            db_tag = self.models.HostGroup.query.filter_by(name='db').one().id
+        page = self.client.post(f'/hosts/tags/{db_tag}/protect', data={'protected': 'on'},
+                                follow_redirects=True).get_data(as_text=True)
+        self.assertIn('Tag db is protected', page)
+        self.assertIn('Protected now:', self.client.get('/agents/policy').get_data(as_text=True))
+
+        # agents can neither see nor reach the host, alone or through its tag
+        self.assertNotIn('db1', [h['name'] for h in self.call('list_hosts', agent_id=self.other_id)['hosts']])
+        calls = self.fake_ssh()
+        with self.assertRaises(self.svc.AgentDenied):
+            self.call('run_action', 'db1', 'memory_usage', {}, agent_id=self.other_id)
+        with self.assertRaises(self.svc.AgentDenied):  # the tag alone now names no host
+            self.call('run_action_on_hosts', 'memory_usage', None, 'db', agent_id=self.other_id)
+        self.assertNotIn('connect', calls)
+
+        # target selections leave the host out and say so
+        count = self.client.post('/hosts/selection', json={'mode': 'all'}).get_json()
+        self.assertEqual((count['count'], count['protected']), (1, 1))
+
+        # a typed address of a protected host is never contacted
+        results, ran = self.run_scan(['10.0.0.21', '10.0.0.11'], ['uptime'])
+        self.assertIn('the host is protected (tag db)', results['10.0.0.21']['error'])
+        self.assertFalse(results['10.0.0.21']['ssh'])
+        self.assertEqual(ran, ['uptime'])
+
+        # protection can be lifted
+        self.client.post(f'/hosts/tags/{db_tag}/protect', data={})
+        self.assertIn('db1', [h['name'] for h in self.call('list_hosts', agent_id=self.other_id)['hosts']])
+        self.assertEqual(self.call('run_action', 'db1', 'memory_usage', {}, agent_id=self.other_id)['status'],
+                         'succeeded')
+
+    def test_deny_policy_for_scans_and_host_lists(self):
+        self.login()
+        post = lambda **form: self.client.post('/agents/policy', data=form, follow_redirects=True)  # noqa: E731
+        page = post(kind='command', value='uptime', applies_to='scans', scope='hosts',
+                    host_names='web1, nosuch').get_data(as_text=True)
+        self.assertIn('not in the Host Repository: nosuch', page)
+        page = post(kind='command', value='uptime', applies_to='scans', scope='hosts',
+                    host_names='web1').get_data(as_text=True)
+        self.assertIn('scans may not use uptime on 1 hosts: web1', page)
+        post(kind='path', value='/etc/secret', applies_to='both', scope='global')
+        post(kind='command', value='free', applies_to='agents', scope='hosts', host_names='db1\nweb1')
+
+        # scans: the host-list rule applies to web1 only (also when typed), the global rule everywhere
+        results, ran = self.run_scan(['10.0.0.11', '10.0.0.21', '10.9.9.9'],
+                                     ['uptime', 'cat /etc/secret', 'free -m'])
+        blocked = {ip: [o['command'] for o in r['output'] if o.get('security_blocked')] for ip, r in results.items()}
+        self.assertEqual(blocked['10.0.0.11'], ['uptime', 'cat /etc/secret'])
+        self.assertEqual(blocked['10.0.0.21'], ['cat /etc/secret'])
+        self.assertEqual(blocked['10.9.9.9'], ['cat /etc/secret'])
+        self.assertIn('deny policy', results['10.0.0.11']['output'][0]['stderr'])
+        self.assertEqual(ran.count('free -m'), 3)  # an agents-only rule does not touch scans
+
+        # agents: the scans-only rule does not apply; the agents host-list rule does
+        with self.app.app_context():
+            rules = self.svc.load_policy_rules()
+            web1 = self.models.Host.query.filter_by(name='web1').one()
+            commands, paths = self.svc.policy_for(rules, web1.id, {g.id for g in web1.groups})
+        self.assertIn('free', commands)
+        self.assertNotIn('uptime', commands)
+        self.assertIn('/etc/secret', paths)
+        self.assertIn('agents and scans', self.client.get('/agents/policy').get_data(as_text=True))
+
+        # deleting a host takes it off host lists; a list left empty is removed
+        with self.app.app_context():
+            db1 = self.models.Host.query.filter_by(name='db1').one().id
+        self.client.post(f'/agents/hosts/{db1}/delete')
+        self.client.post('/hosts/bulk', data={'op': 'delete', 'scope': 'selected', 'host': str(web1.id)})
+        with self.app.app_context():
+            left = self.models.PolicyRule.query.filter_by(scope='hosts').all()
+            self.assertEqual(left, [])
+            self.assertEqual(self.db.session.query(self.models.policy_rule_hosts).count(), 0)
+
+    # -- Host Repository phase 5: sync with review -------------------------------------
+
+    def test_sync_proposes_changes_and_applies_only_ticked_ones(self):
+        import ssh_utils
+        import host_sync
+        self.login()
+        with self.app.app_context():
+            m = self.models
+            ops = m.CredentialSet.query.filter_by(username='ops').one().id
+        self.client.post('/hosts/networks', data={'name': 'lab', 'ranges': '10.0.0.10-10.0.0.12'})
+        self.client.post('/hosts/sync', data={'frequency': 'daily', 'hour': '3', 'networks_mode': 'all',
+                                              'credential_set': [str(ops)], 'port': '22', 'concurrency': '5'})
+        info = lambda host, os_id, ver, pretty: json.dumps({'hostname': host, 'os': {  # noqa: E731
+            'ID': os_id, 'VERSION_ID': ver, 'PRETTY_NAME': pretty}})
+        seen = []
+
+        def fake_scan(ip, port, attempts, *args):
+            seen.append(ip)
+            if ip == '10.0.0.11':
+                return {'status_code': 'success', 'ssh_status': True, 'credential_set_id': ops,
+                        'server_info': info('web1', 'ubuntu', '24.04', 'Ubuntu 24.04 LTS')}
+            if ip == '10.0.0.10':
+                return {'status_code': 'success', 'ssh_status': True, 'credential_set_id': ops,
+                        'server_info': info('newbox.example', 'rocky', '9.4', 'Rocky Linux 9.4')}
+            if ip == '10.0.0.21':
+                return {'status_code': 'failed', 'ssh_status': False, 'error_message': 'Connection timed out'}
+            return {'status_code': 'failed', 'ssh_status': False, 'error_message': 'Connection refused'}
+        with mock.patch.object(ssh_utils, '_scan_host', side_effect=fake_scan):
+            response = self.client.post('/hosts/sync/run')
+            run_id = int(response.headers['Location'].rstrip('/').split('/')[-1])
+            with self.app.app_context():
+                run = self.db.session.get(self.models.SyncRun, run_id)
+                for _ in range(100):
+                    if self.db.session.get(self.models.ScanSession, run.scan_session_id).status != 'running':
+                        break
+                    self.db.session.expire_all()
+                    time.sleep(0.05)
+        # repository hosts with their own credentials; the network minus known addresses
+        self.assertEqual(sorted(seen), ['10.0.0.10', '10.0.0.11', '10.0.0.12', '10.0.0.21'])
+        page = self.client.get(f'/hosts/sync/{run_id}').get_data(as_text=True)
+        self.assertIn('Not answering', page)
+        self.assertIn('Connection timed out', page)
+        self.assertIn('Ubuntu 24.04 LTS', page)
+        self.assertIn('newbox', page)
+        self.assertNotIn('10.0.0.12', page.split('New hosts')[-1])  # no answer: not a new host
+        # nothing has changed yet
+        with self.app.app_context():
+            m = self.models
+            self.assertEqual(m.Host.query.count(), 2)
+            self.assertIsNone(m.Host.query.filter_by(name='web1').one().os_name)
+            self.assertTrue(m.Host.query.filter_by(name='db1').one().enabled)
+            self.assertEqual(self.db.session.get(m.SyncRun, run_id).status, 'review')
+            db1 = m.Host.query.filter_by(name='db1').one().id
+            web1 = m.Host.query.filter_by(name='web1').one().id
+        self.assertIn('Nothing changes until you review them', self.client.get('/hosts').get_data(as_text=True))
+
+        # apply: add the new host and disable db1, but leave the OS change unticked
+        self.client.post(f'/hosts/sync/{run_id}', data={'new': '10.0.0.10', 'disable': str(db1), 'extra_tags': 'found'})
+        with self.app.app_context():
+            m = self.models
+            new = m.Host.query.filter_by(address='10.0.0.10').one()
+            self.assertEqual(new.name, 'newbox')
+            self.assertEqual(new.os_name, 'Rocky Linux 9.4')
+            self.assertEqual({t.name for t in new.groups}, {'found', 'lab', 'rocky-9'})
+            self.assertFalse(self.db.session.get(m.Host, db1).enabled)
+            self.assertIsNone(self.db.session.get(m.Host, web1).os_name)
+            self.assertEqual(self.db.session.get(m.SyncRun, run_id).status, 'done')
+            actions = [e.action for e in m.AuditEvent.query.order_by(m.AuditEvent.id)]
+        self.assertIn('host.sync', actions)
+        self.assertIn('host.sync_review', actions)
+        # a review is applied once
+        self.assertIn('already handled', self.client.post(f'/hosts/sync/{run_id}', data={'os': str(web1)},
+                                                          follow_redirects=True).get_data(as_text=True))
+
+    def test_sync_schedule(self):
+        import host_sync
+        from datetime import datetime
+        settings = {**host_sync.DEFAULTS, 'frequency': 'daily', 'hour': 2}
+        self.assertEqual(host_sync.next_run_after(settings, datetime(2026, 1, 5, 1, 0)), datetime(2026, 1, 5, 2, 0))
+        self.assertEqual(host_sync.next_run_after(settings, datetime(2026, 1, 5, 2, 0)), datetime(2026, 1, 6, 2, 0))
+        weekly = {**settings, 'frequency': 'weekly', 'weekday': 2}  # Wednesday
+        self.assertEqual(host_sync.next_run_after(weekly, datetime(2026, 1, 5, 9, 0)), datetime(2026, 1, 7, 2, 0))
+        self.assertIsNone(host_sync.next_run_after({**settings, 'frequency': 'off'}, datetime(2026, 1, 5)))
+        with self.app.app_context():
+            host_sync.save_settings(settings, now=datetime(2026, 1, 5, 1, 0))
+            with mock.patch.object(host_sync, 'start_sync') as start:
+                self.assertIsNone(host_sync.scheduler_tick(now=datetime(2026, 1, 5, 1, 30)))  # not due
+                host_sync.scheduler_tick(now=datetime(2026, 1, 5, 2, 1))
+                host_sync.scheduler_tick(now=datetime(2026, 1, 5, 2, 2))  # already claimed
+            self.assertEqual(start.call_count, 1)
+            self.assertEqual(start.call_args[0][0], 'schedule')
+            self.assertEqual(host_sync.next_run(), datetime(2026, 1, 6, 2, 0))
+
+    # -- Host Repository phase 6: privilege methods ------------------------------------
+
+    def set_privilege(self, username, method, password=None):
+        from encryption_utils import encrypt_data
+        with self.app.app_context():
+            cred = self.models.CredentialSet.query.filter_by(username=username).one()
+            cred.privilege_method = method
+            cred.sudo_password_encrypted = encrypt_data(password) if password else None
+            self.db.session.commit()
+
+    def test_privilege_wrapping(self):
+        import privilege
+        import ssh_utils
+        seen = []
+
+        def fake_run(client, command, timeout=None, stdin_data=None, max_bytes=None):
+            seen.append((command, stdin_data))
+            ok = not command.startswith('dzdo -n')  # dzdo needs its password
+            return {'exit_status': 0 if ok else 1, 'stdout': 'x', 'stderr': '', 'timed_out': False}
+        with mock.patch.object(ssh_utils, 'run_command', side_effect=fake_run):
+            root = privilege.Root(object(), 'dzdo', 'Dz-Pa55')
+            self.assertTrue(root.check())
+            root.run('cat /etc/x', 'input')
+            self.assertEqual(seen[-1], ("dzdo -k -S -p '' sh -c 'cat /etc/x'", 'Dz-Pa55\ninput'))
+            root = privilege.Root(object(), 'doas', 'ignored')
+            self.assertTrue(root.check())
+            root.run('id -u')
+            self.assertEqual(seen[-1], ("doas -n sh -c 'id -u'", None))
+            root = privilege.Root(object(), 'none')
+            self.assertFalse(root.check())
+            with self.assertRaises(PermissionError):
+                root.run('id -u')
+        self.assertEqual(privilege.normalize('bogus'), 'sudo')
+
+    def test_su_through_a_terminal(self):
+        import privilege
+
+        class Channel:
+            def __init__(self, password_ok=True):
+                self.out = [b'Password: ']
+                self.status = None
+                self.password_ok = password_ok
+                self.command = self.pty = None
+                self.sent = b''
+
+            def get_pty(self, **kw):
+                self.pty = kw
+
+            def exec_command(self, command):
+                self.command = command
+
+            def recv_ready(self):
+                return bool(self.out)
+
+            def recv(self, n):
+                return self.out.pop(0)
+
+            def sendall(self, data):
+                self.sent += data
+                if self.password_ok:
+                    self.out += [b'\r\n', b'root-output\r\nline 2\r\n']
+                    self.status = 0
+                else:
+                    self.out += [b'\r\nsu: Authentication failure\r\n']
+                    self.status = 1
+
+            def exit_status_ready(self):
+                return self.status is not None and not self.out
+
+            def recv_exit_status(self):
+                return self.status
+
+            def close(self):
+                pass
+
+        def client_for(channel):
+            transport = mock.MagicMock()
+            transport.open_session.return_value = channel
+            client = mock.MagicMock()
+            client.get_transport.return_value = transport
+            return client
+        chan = Channel()
+        res = privilege.run_su(client_for(chan), 'cat /etc/shadow', 'R00t-Pa55', 5)
+        self.assertEqual(res['exit_status'], 0)
+        self.assertEqual(res['stdout'], 'root-output\nline 2\n')
+        self.assertEqual(chan.sent, b'R00t-Pa55\n')
+        self.assertEqual(chan.command, "LC_ALL=C LANG=C su root -c 'cat /etc/shadow'")
+        self.assertNotIn('R00t', res['stdout'])
+        bad = Channel(password_ok=False)
+        root = privilege.Root(client_for(bad), 'su', 'wrong')
+        self.assertFalse(root.check())
+        self.assertIn('su refused the root password', root.reason)
+
+        # agent runs: su with stdin goes through a private temporary file
+        self.set_privilege('ops', 'su', 'R00t-Pa55')
+        calls = self.fake_ssh(stdout='/tmp/tmp.abc')
+        def fake_su(client, command, password, timeout, max_bytes=None):
+            out = '/var/log/syslog\n' if command.startswith('readlink') else 'ok'
+            return {'exit_status': 0, 'stdout': out, 'stderr': '', 'timed_out': False}
+        with mock.patch.object(privilege, 'run_su', side_effect=fake_su) as su:
+            result = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/syslog'})
+        self.assertEqual(result['status'], 'succeeded', result)
+        commands = [c.args[1] for c in su.call_args_list]
+        self.assertEqual(commands[0], 'true')  # the check
+        self.assertIn('tail', commands[-1])
+        self.assertEqual(su.call_args_list[-1].args[2], 'R00t-Pa55')
+        self.assertTrue(result['command'].startswith('su root -c'))
+        self.assertNotIn('R00t-Pa55', json.dumps(result))
+
+    def test_no_root_access(self):
+        self.set_privilege('ops', 'none')
+        hosts = {h['name']: h for h in self.call('list_hosts')['hosts']}
+        self.assertFalse(hosts['web1']['root_access'])
+        self.assertNotIn('tail_log', hosts['web1']['actions'])  # needs root
+        self.assertIn('disk_usage', hosts['web1']['actions'])
+        calls = self.fake_ssh()
+        with self.assertRaises(self.svc.AgentDenied) as refused:
+            self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/syslog'})
+        self.assertIn('no root access', str(refused.exception))
+        self.assertNotIn('connect', calls)
+        self.assertEqual(self.call('run_action', 'web1', 'disk_usage', {})['status'], 'succeeded')
+
+        # scans: sudo lines run as the user, marked; other methods translate them
+        results, ran = self.run_scan(['10.0.0.11'], ['sudo cat /etc/hosts', 'uptime'])
+        self.assertEqual(ran, ['cat /etc/hosts', 'uptime'])
+        self.assertIn('ran without root', results['10.0.0.11']['output'][0]['stderr'])
+        self.set_privilege('ops', 'doas')
+        results, ran = self.run_scan(['10.0.0.11'], ['sudo cat /etc/hosts', 'sudo -u postgres psql'])
+        self.assertIn("doas -n sh -c 'cat /etc/hosts'", ran)
+        self.assertIn('need the sudo privilege method', results['10.0.0.11']['output'][1]['stderr'])
+
+    def test_credentials_page_root_access(self):
+        self.login()
+        form = {'username': 'rootie', 'auth_type': 'password', 'password': 'Login-Pa55', 'priority': '5',
+                'description': 'root via su', 'privilege_method': 'su'}
+        page = self.client.post('/add_credential', data=form, follow_redirects=True).get_data(as_text=True)
+        self.assertIn('su needs the root password', page)
+        self.client.post('/add_credential', data={**form, 'sudo_password': 'R00t-Pa55'})
+        with self.app.app_context():
+            cred = self.models.CredentialSet.query.filter_by(username='rootie').one()
+            cred_id = cred.id
+            self.assertEqual(cred.privilege_method, 'su')
+            self.assertIsNotNone(cred.sudo_password_encrypted)
+        self.assertEqual(self.client.get(f'/credential/{cred_id}').get_json()['privilege_method'], 'su')
+        self.assertIn('Root access', self.client.get('/credentials').get_data(as_text=True))
+        # moving away from su never keeps the root password as a sudo password
+        self.client.post('/edit_credential', data={**form, 'id': str(cred_id), 'password': '', 'privilege_method': 'sudo'})
+        with self.app.app_context():
+            cred = self.db.session.get(self.models.CredentialSet, cred_id)
+            self.assertEqual(cred.privilege_method, 'sudo')
+            self.assertIsNone(cred.sudo_password_encrypted)
+        self.assertIn('root_access', json.dumps([e['details'] for e in self.audit_events()]))
 
     # -- phase 2: deny policy, write actions, stdin, compose, bulk ------------------
 
@@ -1601,7 +2627,7 @@ class AgentAccessTestCase(unittest.TestCase):
         self.assertEqual(result['summary'], {'succeeded': 6})
         self.assertEqual(result['rollout'], {'staged': True, 'canary': ['web1', 'web2'], 'waves': 3, 'waves_run': 3,
                                              'stopped': False, 'reason': None, 'skipped': 0})
-        self.assertEqual(connected[:2], ['10.0.0.11', '10.0.0.12'])  # the canary runs first
+        self.assertEqual(sorted(connected[:2]), ['10.0.0.11', '10.0.0.12'])  # the canary runs first (in parallel)
         # read actions are not staged
         with self.app.app_context():
             self.models.Action.query.filter_by(name='disk_usage').one().risk = 'read'
@@ -1643,6 +2669,49 @@ class AgentAccessTestCase(unittest.TestCase):
             self.assertEqual(self.call('run_action', 'web6', 'disk_usage', {})['status'], 'succeeded')
             self.assertNotIn('Write actions paused', self.client.get(f'/agents/{self.agent_id}').get_data(as_text=True))
         self.assertIn('agent.resume_writes', self.audit_actions())
+
+    def test_builtin_actions_can_be_reset_to_this_release(self):
+        m = self.models
+        with self.app.app_context():
+            self.svc.seed_starter_actions()
+            fresh = [a.name for a in m.Action.query if self.svc.builtin_differences(a)]
+            self.assertEqual(fresh, [])  # a new installation matches the release
+            action = m.Action.query.filter_by(name='disk_usage').one()
+            action.command_template = 'df -h  # old version'
+            action.timeout_seconds = 99
+            self.db.session.commit()
+            self.assertEqual(self.svc.builtin_differences(action), ['command_template', 'timeout_seconds'])
+            action_id, enabled = action.id, action.enabled
+            grants = m.AgentGrant.query.filter_by(action_id=action_id).count()
+            custom = m.Action(name='my_custom', title='Mine', command_template='uptime', parameters='[]')
+            self.db.session.add(custom)
+            self.db.session.commit()
+            self.assertIsNone(self.svc.builtin_differences(custom))
+        self.login()
+        listing = self.client.get('/agents/actions').get_data(as_text=True)
+        self.assertIn('1 built-in action differs', listing)
+        form = self.client.get(f'/agents/actions/{action_id}/edit').get_data(as_text=True)
+        self.assertIn('Reset to built-in version', form)
+        self.assertIn('command_template, timeout_seconds', form)
+        self.client.post(f'/agents/actions/{action_id}/reset')
+        with self.app.app_context():
+            action = self.db.session.get(m.Action, action_id)
+            self.assertEqual(self.svc.builtin_differences(action), [])
+            self.assertEqual(action.enabled, enabled)
+            self.assertEqual(m.AgentGrant.query.filter_by(action_id=action_id).count(), grants)
+        self.assertIn('action.reset_builtin', self.audit_actions())
+        self.assertNotIn('built-in action', self.client.get('/agents/actions').get_data(as_text=True).split('<p class="lead">')[0])
+        # update all; a built-in version the global deny policy forbids is not applied
+        with self.app.app_context():
+            for name in ('disk_usage', 'memory_usage'):
+                m.Action.query.filter_by(name=name).one().command_template = 'true  # old'
+            self.db.session.commit()
+        self.add_rule('command', 'df')
+        self.client.post('/agents/actions/reset-builtin')
+        with self.app.app_context():
+            self.assertEqual(self.svc.builtin_differences(m.Action.query.filter_by(name='memory_usage').one()), [])
+            self.assertEqual(m.Action.query.filter_by(name='disk_usage').one().command_template, 'true  # old')
+        self.assertEqual(self.client.post('/agents/actions/99999/reset').status_code, 404)
 
     def test_list_groups_and_paged_hosts(self):
         groups = {g['name']: g for g in self.call('list_groups')['groups']}
@@ -1691,7 +2760,7 @@ class AgentAccessTestCase(unittest.TestCase):
         self.client.post('/agents/policy', data={'kind': 'path', 'value': '/srv/x', 'scope': 'host', 'host_id': '999'})
         with self.app.app_context():
             rule = self.models.PolicyRule.query.filter_by(value='docker compose restart').one()
-            self.assertEqual(rule.scope_label(), 'group db')
+            self.assertEqual(rule.scope_label(), 'tag db')
             self.assertIsNone(self.models.PolicyRule.query.filter_by(value='relative/path').first())
             self.assertIsNone(self.models.PolicyRule.query.filter_by(value='/srv/x').first())
             rule_id = rule.id

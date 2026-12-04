@@ -1,0 +1,70 @@
+{% extends 'base.html' %}
+{% from '_hosts.html' import nav with context %}
+{% block title %}Import hosts{% endblock %}
+{% block content %}
+<h1><i class="fas fa-file-csv me-2"></i> Import hosts from CSV</h1>
+{{ nav('import', nav) }}
+{% if not preview %}
+<div class="card mb-4"><div class="card-body">
+    <p>The first line must be a header. Only <code>address</code> is required:</p>
+<pre class="mb-2"><code>address,name,port,tags,credential_set,description
+10.20.0.15,web-01,22,web;pci,ops,Shop front end
+10.20.0.16,,2222,web,,
+10.30.0.5,db-01,,db,3,Main database</code></pre>
+    <ul class="small mb-0">
+        <li><strong>name</strong>: empty means <code>host-10-20-0-16</code>. <strong>tags</strong>: separated by <code>;</code>, created if new.</li>
+        <li><strong>credential_set</strong>: its number, user name or description; empty uses the default below.</li>
+        <li>A host that is already in the list (same address and port) is <strong>updated</strong>, not added twice.</li>
+        <li>Nothing is saved until you check the preview and confirm.</li>
+    </ul>
+</div></div>
+{% endif %}
+
+<form method="POST" enctype="multipart/form-data" class="card mb-4"><div class="card-body row g-3">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    {% if preview %}
+    <input type="hidden" name="content" value="{{ content }}">
+    {% else %}
+    <div class="col-md-6"><label class="form-label" for="file">CSV file (up to 5 MB)</label>
+        <input class="form-control" type="file" id="file" name="file" accept=".csv,text/csv"></div>
+    <div class="col-md-6"><label class="form-label" for="content">…or paste it</label>
+        <textarea class="form-control font-monospace" id="content" name="content" rows="4">{{ content }}</textarea></div>
+    {% endif %}
+    <div class="col-md-6"><label class="form-label" for="dcred">Default credential set</label>
+        <select class="form-select" id="dcred" name="default_credential_set_id">
+            <option value="">none: every new row must name one</option>
+            {% for c in credential_sets %}<option value="{{ c.id }}" {{ 'selected' if default_cred == c.id }}>{{ c.username }}{% if c.description %} ({{ c.description }}){% endif %}</option>{% endfor %}
+        </select></div>
+    <div class="col-md-6"><label class="form-label" for="extra">Also tag every imported host with</label>
+        <input class="form-control" id="extra" name="extra_tags" value="{{ extra_tags }}" placeholder="e.g. imported-2026-12"></div>
+    <div class="col-12 d-flex gap-2">
+        {% if preview %}
+        <button class="btn btn-primary" name="step" value="apply" {{ 'disabled' if not preview.rows }}>Import {{ preview.rows|length }} host(s)</button>
+        <button class="btn btn-outline-secondary" name="step" value="preview">Preview again</button>
+        <a class="btn btn-outline-secondary" href="{{ url_for('hosts_import') }}">Start over</a>
+        {% else %}
+        <button class="btn btn-primary" name="step" value="preview">Preview</button>
+        {% endif %}
+    </div>
+</div></form>
+
+{% if preview %}
+{% if preview.errors %}
+<div class="alert alert-warning"><strong>{{ preview.errors|length }} line(s) will be skipped:</strong>
+    <ul class="mb-0">{% for e in preview.errors[:50] %}<li>{{ e }}</li>{% endfor %}{% if preview.errors|length > 50 %}<li>…</li>{% endif %}</ul></div>
+{% endif %}
+{% set new = preview.rows|selectattr('action', 'equalto', 'create')|list|length %}
+<p><strong>{{ new }}</strong> new host(s), <strong>{{ preview.rows|length - new }}</strong> to update.</p>
+{% if preview.rows %}
+<div class="card"><div class="table-responsive"><table class="table table-sm table-striped mb-0">
+    <thead><tr><th>Line</th><th></th><th>Name</th><th>Address</th><th>Tags</th><th>Credential set</th><th>Description</th></tr></thead>
+    <tbody>{% for r in preview.rows[:500] %}
+    <tr><td>{{ r.line }}</td><td><span class="badge bg-{{ 'success' if r.action == 'create' else 'info' }}">{{ 'new' if r.action == 'create' else 'update' }}</span></td>
+        <td>{{ r.name }}</td><td>{{ r.address }}{% if r.port != 22 %}:{{ r.port }}{% endif %}</td><td>{{ r.tags|join(', ') }}</td>
+        <td>{{ r.credential_label or 'unchanged' }}</td><td><small>{{ r.description or '' }}</small></td></tr>
+    {% endfor %}</tbody>
+</table></div></div>
+{% if preview.rows|length > 500 %}<p class="text-muted small mt-1">Showing the first 500 rows.</p>{% endif %}
+{% endif %}
+{% endif %}
+{% endblock %}

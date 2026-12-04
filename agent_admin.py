@@ -17,10 +17,11 @@ from sqlalchemy.exc import IntegrityError
 
 import agent_service
 import audit
+import host_repository
 from agent_actions import (ACTION_NAME_RE, MAX_TEMPLATE_LENGTH, RISKS, validate_exemptions, check_command_policy, parse_parameters_json,
                            validate_action, validate_policy_value)
 from app import admin_required, app, db
-from models import (Action, ActionRun, AgentGrant, AgentToken, CredentialSet, Host, HostGroup,
+from models import (POLICY_AUDIENCES, Action, ActionRun, AgentGrant, AgentToken, CredentialSet, Host, HostGroup,
                     PolicyRule)
 from subnet_utils import disallowed_targets, parse_network_list
 
@@ -236,7 +237,10 @@ def _host_from_form(host):
     name = _form_text('name', 64).lower()
     address = _form_text('address', 64)
     port = _form_int('port', 22, 1, 65535)
-    cred_id = _form_int('credential_set_id', 0, 1, 2 ** 31)
+    # Ordered credential sets (credential_set_ids, blanks ignored); older forms send one credential_set_id
+    cred_ids = [int(v) for v in request.form.getlist('credential_set_ids') if v.isdigit()] or \
+        [v for v in [_form_int('credential_set_id', 0, 1, 2 ** 31)] if v]
+    cred_ids = list(dict.fromkeys(cred_ids))
     if not _valid_name(name):
         return f'Host name must be {_NAME_HELP}.'
     other = Host.query.filter_by(name=name).first()
@@ -250,41 +254,51 @@ def _host_from_form(host):
         return 'This address is outside ALLOWED_SCAN_NETWORKS.'
     if port is None:
         return 'Port must be between 1 and 65535.'
-    cred = db.session.get(CredentialSet, cred_id) if cred_id else None
-    if cred is None:
+    creds = CredentialSet.query.filter(CredentialSet.id.in_(cred_ids)).all() if cred_ids else []
+    if not cred_ids or len(creds) != len(cred_ids):
         return 'Choose a credential set.'
-    host.name, host.address, host.port, host.credential_set_id = name, address, port, cred.id
+    host.name, host.address, host.port, host.credential_set_id = name, address, port, cred_ids[0]
     host.description = _form_text('description', 255) or None
     host.enabled = request.form.get('enabled') == 'on'
-    group_ids = {int(g) for g in request.form.getlist('groups') if g.isdigit()}
-    host.groups = HostGroup.query.filter(HostGroup.id.in_(group_ids)).all() if group_ids else []
+    if host.id is None:
+        db.session.add(host)
+    db.session.flush()
+    host_repository.set_credentials(host, cred_ids)
+    if request.form.get('keep_tags') != '1':  # the host page edits tags separately
+        group_ids = {int(g) for g in request.form.getlist('groups') if g.isdigit()}
+        host_repository.set_manual_tags(host, group_ids)
+    host_repository.apply_network_tags([host.id])
+    blocked = host_repository.disallowed_credentials(host.id, cred_ids)
+    if blocked:
+        names = [c.username + (f' ({c.description})' if c.description else '') for c in creds if c.id in blocked]
+        return (f'Credential set {", ".join(names)} is limited to tags this host does not have. Add one of its '
+                f'tags to the host first, or choose another credential set.')
     return None
 
 
 def _host_audit(host):
     return dict(host=host.name, address=host.address, port=host.port,
-                credential_set_id=host.credential_set_id, enabled=host.enabled,
+                credential_set_id=host.credential_set_id,
+                credential_set_ids=host_repository.listed_credential_ids(host), enabled=host.enabled,
                 groups=[g.name for g in host.groups] or None)
 
 
 @app.route('/agents/hosts', methods=['GET', 'POST'])
 @admin_required
 def agent_hosts():
+    """Kept for old links and scripts: the hosts list is now the Host Repository (/hosts)."""
     if request.method == 'POST':
         host = Host()
         error = _host_from_form(host)
         if error:
+            db.session.rollback()
             flash(error, 'danger')
         else:
-            db.session.add(host)
             db.session.commit()
             audit.record('host.create', 'host', host.id, **_host_audit(host))
             flash(f'Host {host.name} added.', 'success')
-        return redirect(url_for('agent_hosts'))
-    return render_template('agent_hosts.html', hosts=Host.query.order_by(Host.name).all(),
-                           groups=HostGroup.query.order_by(HostGroup.name).all(),
-                           credential_sets=CredentialSet.query.order_by(CredentialSet.priority.desc()).all(),
-                           edit=None)
+        return redirect(url_for('hosts_list'))
+    return redirect(url_for('hosts_list'))
 
 
 @app.route('/agents/hosts/<int:host_id>/edit', methods=['GET', 'POST'])
@@ -296,15 +310,12 @@ def agent_host_edit(host_id):
         if error:
             db.session.rollback()
             flash(error, 'danger')
-            return redirect(url_for('agent_host_edit', host_id=host_id))
+            return redirect(url_for('host_detail', host_id=host_id))
         db.session.commit()
         audit.record('host.update', 'host', host.id, **_host_audit(host))
         flash(f'Host {host.name} saved.', 'success')
-        return redirect(url_for('agent_hosts'))
-    return render_template('agent_hosts.html', hosts=Host.query.order_by(Host.name).all(),
-                           groups=HostGroup.query.order_by(HostGroup.name).all(),
-                           credential_sets=CredentialSet.query.order_by(CredentialSet.priority.desc()).all(),
-                           edit=host)
+        return redirect(url_for('host_detail', host_id=host_id))
+    return redirect(url_for('host_detail', host_id=host_id))
 
 
 @app.route('/agents/hosts/<int:host_id>/delete', methods=['POST'])
@@ -312,41 +323,15 @@ def agent_host_edit(host_id):
 def agent_host_delete(host_id):
     host = db.session.get(Host, host_id) or abort(404)
     name = host.name
+    host_repository.delete_host_links([host.id])
     db.session.delete(host)
     db.session.commit()
     audit.record('host.delete', 'host', host_id, host=name)
     flash(f'Host {name} deleted.', 'success')
-    return redirect(url_for('agent_hosts'))
+    return redirect(url_for('hosts_list'))
 
 
-@app.route('/agents/groups', methods=['POST'])
-@admin_required
-def agent_group_create():
-    name = _form_text('name', 64).lower()
-    if not _valid_name(name):
-        flash(f'Group name must be {_NAME_HELP}.', 'danger')
-    elif HostGroup.query.filter_by(name=name).first():
-        flash('A group with this name already exists.', 'danger')
-    else:
-        group = HostGroup(name=name, description=_form_text('description') or None)
-        db.session.add(group)
-        db.session.commit()
-        audit.record('host_group.create', 'host_group', group.id, group=name)
-        flash(f'Group {name} added.', 'success')
-    return redirect(url_for('agent_hosts'))
-
-
-@app.route('/agents/groups/<int:group_id>/delete', methods=['POST'])
-@admin_required
-def agent_group_delete(group_id):
-    group = db.session.get(HostGroup, group_id) or abort(404)
-    name = group.name
-    AgentGrant.query.filter_by(host_group_id=group.id).delete()
-    db.session.delete(group)
-    db.session.commit()
-    audit.record('host_group.delete', 'host_group', group_id, group=name)
-    flash(f'Group {name} deleted (and the grants that used it).', 'success')
-    return redirect(url_for('agent_hosts'))
+# Creating and deleting tags (formerly host groups): see host_admin.py
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +345,56 @@ def agent_actions():
     categories = {}
     for action in actions:
         categories.setdefault(action.category or 'Other', []).append(action)
-    return render_template('agent_actions.html', categories=categories, total=len(actions))
+    changed = {a.name for a in actions if agent_service.builtin_differences(a)}
+    return render_template('agent_actions.html', categories=categories, total=len(actions), changed=changed)
+
+
+def _reset_one(action):
+    """Reset one action to its built-in version; returns an error text, or None when done."""
+    spec = agent_service.builtin_spec(action.name)
+    if spec is None:
+        return f'{action.name} is not a built-in action.'
+    definitions = spec.get('parameters', [])
+    errors, _warnings, preview = validate_action(action.name, spec['command_template'], definitions)
+    reason = None if errors else _global_policy_conflict(preview, spec.get('policy_exempt_paths') or [])
+    if errors or reason:
+        return (f'{action.name}: the built-in version conflicts with your deny policy for all hosts '
+                f'({reason or "; ".join(errors)}). Change the policy first, or edit the action.')
+    changed = agent_service.builtin_differences(action)
+    agent_service.reset_to_builtin(action)
+    db.session.commit()
+    audit.record('action.reset_builtin', 'action', action.id, changed_fields=changed, **_action_audit(action))
+    return None
+
+
+@app.route('/agents/actions/<int:action_id>/reset', methods=['POST'])
+@admin_required
+def agent_action_reset(action_id):
+    action = db.session.get(Action, action_id) or abort(404)
+    error = _reset_one(action)
+    if error:
+        flash(error, 'danger')
+        return redirect(url_for('agent_action_edit', action_id=action.id))
+    flash(f'Action {action.name} now has the built-in version of this release. Enabled state and grants are '
+          'unchanged.', 'success')
+    return redirect(url_for('agent_actions'))
+
+
+@app.route('/agents/actions/reset-builtin', methods=['POST'])
+@admin_required
+def agent_actions_reset_all():
+    done, failed = [], []
+    for action in Action.query.order_by(Action.name).all():
+        if agent_service.builtin_differences(action):
+            error = _reset_one(action)
+            (failed if error else done).append(error or action.name)
+    if done:
+        flash(f'{len(done)} built-in actions updated: {", ".join(done)}.', 'success')
+    for error in failed:
+        flash(error, 'danger')
+    if not done and not failed:
+        flash('All built-in actions already match this version.', 'info')
+    return redirect(url_for('agent_actions'))
 
 
 def _action_audit(action):
@@ -457,7 +491,8 @@ def agent_action_edit(action_id=None):
     categories = sorted({c for (c,) in db.session.query(Action.category).distinct() if c})
     return render_template('agent_action_form.html', action=action, form=form, errors=errors,
                            warnings=warnings, preview=preview, name_pattern=ACTION_NAME_RE.pattern,
-                           categories=categories, risks=RISKS)
+                           categories=categories, risks=RISKS,
+                           builtin_changed=agent_service.builtin_differences(action) if action else None)
 
 
 @app.route('/agents/actions/<int:action_id>/delete', methods=['POST'])
@@ -521,7 +556,8 @@ def agent_run_detail(run_id):
 # ---------------------------------------------------------------------------
 
 def _global_policy_conflict(command, exempt=()):
-    rules = PolicyRule.query.filter_by(scope='global').all()
+    rules = PolicyRule.query.filter(PolicyRule.scope == 'global',
+                                    (PolicyRule.applies_to != 'scans') | PolicyRule.applies_to.is_(None)).all()
     return check_command_policy(command, [r.value for r in rules if r.kind == 'command'],
                                 [r.value for r in rules if r.kind == 'path'], exempt)
 
@@ -533,36 +569,53 @@ def agent_policy():
         kind = request.form.get('kind')
         value = ' '.join(_form_text('value', 255).split())
         scope = request.form.get('scope', 'global')
-        rule = PolicyRule(kind=kind, value=value, scope=scope,
+        applies_to = request.form.get('applies_to', 'agents')
+        rule = PolicyRule(kind=kind, value=value, scope=scope, applies_to=applies_to,
                           description=_form_text('description', 255) or None)
         error = validate_policy_value(kind, value)
+        if applies_to not in POLICY_AUDIENCES:
+            error = error or 'Choose who the rule applies to.'
+        host_list = []
         if scope == 'group':
-            group = db.session.get(HostGroup, _form_int('host_group_id', 0, 1, 2 ** 31) or 0)
-            rule.host_group_id = group.id if group else None
-            error = error or (None if group else 'Choose a host group.')
+            tag = (HostGroup.query.filter_by(name=_form_text('tag_name', 64).lower()).first()
+                   or db.session.get(HostGroup, _form_int('host_group_id', 0, 1, 2 ** 31) or 0))
+            rule.host_group_id = tag.id if tag else None
+            error = error or (None if tag else 'Choose a tag.')
         elif scope == 'host':
             host = db.session.get(Host, _form_int('host_id', 0, 1, 2 ** 31) or 0)
             rule.host_id = host.id if host else None
             error = error or (None if host else 'Choose a host.')
+        elif scope == 'hosts':
+            names = list(dict.fromkeys(n.lower() for n in re.split(r'[\s,;]+', request.form.get('host_names') or '')
+                                       if n))[:5000]
+            host_list = Host.query.filter(Host.name.in_(names)).all() if names else []
+            unknown = sorted(set(names) - {h.name for h in host_list})
+            if not names:
+                error = error or 'Enter the names of the hosts.'
+            elif unknown:
+                error = error or ('These hosts are not in the Host Repository: ' + ', '.join(unknown[:10]))
         elif scope != 'global':
             error = 'Unknown scope.'
-        if not error and PolicyRule.query.filter_by(kind=kind, value=value, scope=scope,
-                                                    host_group_id=rule.host_group_id,
-                                                    host_id=rule.host_id).first():
+        if not error and scope != 'hosts' and PolicyRule.query.filter_by(
+                kind=kind, value=value, scope=scope, host_group_id=rule.host_group_id, host_id=rule.host_id,
+                applies_to=applies_to).first():
             error = 'This rule already exists.'
         if error:
             flash(error, 'danger')
         else:
             db.session.add(rule)
+            rule.hosts = host_list
             db.session.commit()
             audit.record('policy.create', 'policy_rule', rule.id, kind=kind, value=value,
-                         scope=rule.scope_label())
-            flash(f'Rule added: agents may not use {value} on {rule.scope_label()}.', 'success')
+                         scope=rule.scope_label(), applies_to=applies_to,
+                         hosts=[h.name for h in host_list][:200] or None)
+            flash(f'Rule added: {rule.audience_label()} may not use {value} on {rule.scope_label()}.', 'success')
         return redirect(url_for('agent_policy'))
     rules = PolicyRule.query.order_by(PolicyRule.scope, PolicyRule.kind, PolicyRule.value).all()
     return render_template('agent_policy.html', rules=rules,
-                           groups=HostGroup.query.order_by(HostGroup.name).all(),
-                           hosts=Host.query.order_by(Host.name).all())
+                           tags=HostGroup.query.order_by(HostGroup.kind, HostGroup.name).all(),
+                           hosts=Host.query.order_by(Host.name).limit(2000).all(),
+                           protected=HostGroup.query.filter_by(protected=True).order_by(HostGroup.name).all())
 
 
 @app.route('/agents/policy/<int:rule_id>/delete', methods=['POST'])
@@ -570,9 +623,12 @@ def agent_policy():
 def agent_policy_delete(rule_id):
     rule = db.session.get(PolicyRule, rule_id) or abort(404)
     label, kind, value = rule.scope_label(), rule.kind, rule.value
+    rule_hosts = [h.name for h in rule.hosts]
+    rule.hosts = []
     db.session.delete(rule)
     db.session.commit()
-    audit.record('policy.delete', 'policy_rule', rule_id, kind=kind, value=value, scope=label)
+    audit.record('policy.delete', 'policy_rule', rule_id, kind=kind, value=value, scope=label,
+                 hosts=rule_hosts[:200] or None)
     flash(f'Rule removed: {value} ({label}).', 'warning')
     return redirect(url_for('agent_policy'))
 

@@ -77,6 +77,10 @@ def get_encryption_key(key_file_path=None):
     key_file_path = key_file_path or KEY_FILE_PATH
 
     env_key = os.environ.get('ENCRYPTION_KEY')
+    if not env_key and os.environ.get('ENCRYPTION_KEY_FILE'):
+        # A secrets file (Docker/Kubernetes secrets), so the key is not stored beside the data
+        with open(os.environ['ENCRYPTION_KEY_FILE'], encoding='utf-8') as f:
+            env_key = f.read().strip()
     if env_key:
         return _validate_key(env_key, 'ENCRYPTION_KEY')
 

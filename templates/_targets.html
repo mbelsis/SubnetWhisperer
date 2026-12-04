@@ -1,0 +1,43 @@
+{# Target selection over the Host Repository, shared by Scan and Schedules.
+   Fields: tsel_mode, tsel_tags, tsel_tag_mode, tsel_except, tsel_hosts. #}
+{% macro target_picker(tags, sel=None, verb='These commands will run on') %}
+{% set sel = sel or {'mode': 'tags', 'tags': [], 'tag_mode': 'any', 'except_tags': [], 'hosts': []} %}
+<div class="target-picker" data-count-url="{{ url_for('hosts_selection_count') }}" data-verb="{{ verb }}">
+    <div class="row g-2">
+        <div class="col-md-4">
+            <label class="form-label" for="tsel_mode">Which hosts</label>
+            <select class="form-select tsel-mode" id="tsel_mode" name="tsel_mode">
+                <option value="tags" {{ 'selected' if sel.mode == 'tags' }}>hosts with these tags</option>
+                <option value="hosts" {{ 'selected' if sel.mode == 'hosts' }}>these hosts (by name)</option>
+                <option value="all" {{ 'selected' if sel.mode == 'all' }}>all hosts</option>
+            </select>
+        </div>
+        <div class="col-md-8 tsel-tags-box">
+            <label class="form-label" for="tsel_tags">Tags <span class="text-muted small">(Ctrl/Cmd-click for several)</span></label>
+            <select class="form-select" id="tsel_tags" name="tsel_tags" multiple size="4">
+                {% for kind, label in (('custom', 'Your tags'), ('network', 'Networks'), ('os', 'Operating systems')) %}
+                {% set group = tags|selectattr('kind', 'equalto', kind)|list %}
+                {% if group %}<optgroup label="{{ label }}">{% for t in group %}<option value="{{ t.name }}" {{ 'selected' if t.name in sel.tags }}>{{ t.name }}</option>{% endfor %}</optgroup>{% endif %}
+                {% endfor %}
+            </select>
+            <div class="mt-1">
+                <div class="form-check form-check-inline"><input class="form-check-input" type="radio" name="tsel_tag_mode" id="tsel_any" value="any" {{ 'checked' if sel.tag_mode != 'all' }}><label class="form-check-label" for="tsel_any">any of these tags</label></div>
+                <div class="form-check form-check-inline"><input class="form-check-input" type="radio" name="tsel_tag_mode" id="tsel_all" value="all" {{ 'checked' if sel.tag_mode == 'all' }}><label class="form-check-label" for="tsel_all">all of these tags</label></div>
+            </div>
+        </div>
+        <div class="col-md-8 tsel-hosts-box d-none">
+            <label class="form-label" for="tsel_hosts">Host names</label>
+            <textarea class="form-control font-monospace" id="tsel_hosts" name="tsel_hosts" rows="3" placeholder="web-01, web-02&#10;db-01">{{ (sel.hosts or [])|join('\n') }}</textarea>
+            <div class="form-text">Names as in the <a href="{{ url_for('hosts_list') }}" target="_blank">Hosts</a> list, separated by commas or new lines. You can paste hundreds.</div>
+        </div>
+        <div class="col-md-8 offset-md-4">
+            <label class="form-label" for="tsel_except">Except hosts with these tags <span class="text-muted small">(optional)</span></label>
+            <select class="form-select" id="tsel_except" name="tsel_except" multiple size="3">
+                {% for t in tags %}<option value="{{ t.name }}" {{ 'selected' if t.name in sel.except_tags }}>{{ t.name }}</option>{% endfor %}
+            </select>
+            <div class="form-text">For example leave out <code>dont-touch</code> or <code>production</code>.</div>
+        </div>
+    </div>
+    <div class="alert alert-secondary mt-3 mb-0 tsel-count" role="status" aria-live="polite">Choose the hosts…</div>
+</div>
+{% endmacro %}

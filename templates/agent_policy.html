@@ -2,55 +2,100 @@
 {% block title %}Deny policy{% endblock %}
 {% block content %}
 <h1><i class="fas fa-ban me-2"></i> Deny policy</h1>
-<p class="lead">Commands and paths agents may never use, on all hosts, a host group or one host. Every action is checked against the rules for its host before it runs; a match is refused and logged.</p>
+<p class="lead">Commands and paths that may never be used, by AI agents, by scans, or both: on all hosts, on hosts
+with a tag, on one host or on a list of hosts. Every agent action and every scan command is checked against the rules
+for its host before it runs; a match is refused and logged.</p>
+
+<div class="card mb-4 border-warning">
+    <div class="card-header"><i class="fas fa-shield-halved me-1"></i> Protected tags: no rule needed</div>
+    <div class="card-body">
+        <p class="mb-2">Hosts with a <strong>protected</strong> tag are out of reach entirely: scans and schedules leave them
+        out (even when their address is typed), and AI agents can neither see them nor run anything on them.
+        Use it for servers nobody should touch, for example a tag <code>dont-touch</code>.</p>
+        {% if protected %}
+        <p class="mb-2">Protected now: {% for t in protected %}<a class="badge bg-warning text-dark text-decoration-none me-1" href="{{ url_for('hosts_list', tag=t.name) }}"><i class="fas fa-shield-halved me-1"></i>{{ t.name }}</a>{% endfor %}</p>
+        {% else %}<p class="text-muted mb-2">No tag is protected.</p>{% endif %}
+        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('host_tags') }}">Protect a tag on the Tags page</a>
+    </div>
+</div>
+
 <div class="alert alert-secondary small">
-    <strong>Commands</strong> are a program name, optionally with its first arguments, and may use <code>*</code>: <code>reboot</code>, <code>mkfs*</code>, <code>docker system prune</code>, <code>systemctl stop ssh*</code>. They are matched on every command in an action, including <code>sh -c</code> scripts.
-    <strong>Paths</strong> are matched against paths written in the command and against path parameters, after following symlinks on the server: <code>/etc/shadow</code>, a folder and everything in it (<code>/root/</code>), patterns (<code>/home/*/.ssh/</code>, <code>*/.env</code>).
+    <strong>Commands</strong> are a program name, optionally with its first arguments, and may use <code>*</code>: <code>reboot</code>, <code>mkfs*</code>, <code>docker system prune</code>, <code>systemctl stop ssh*</code>. They are matched on every command, including <code>sudo</code> and <code>sh -c</code> scripts.
+    <strong>Paths</strong> are matched against paths written in the command (and, for agents, path parameters after following symlinks on the server): <code>/etc/shadow</code>, a folder and everything in it (<code>/root/</code>), patterns (<code>/home/*/.ssh/</code>, <code>*/.env</code>).
     Paths a command reaches indirectly (for example a recursive search of a parent folder) are not seen: for that, use the permissions of the SSH account on the servers.
+    For scans, rules apply to the commands you enter (template and custom commands); a blocked command shows as <strong>Blocked</strong> in the results. Rules on tags and hosts apply to typed addresses that are repository hosts.
 </div>
 
 <div class="card mb-4">
     <div class="card-header">Add a rule</div>
     <div class="card-body">
-        <form method="POST" class="row g-2 align-items-end">
+        <form method="POST" class="row g-2" id="rule-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="col-md-2"><label class="form-label" for="kind">Type</label>
                 <select class="form-select" id="kind" name="kind"><option value="command">Command</option><option value="path">Path</option></select></div>
-            <div class="col-md-3"><label class="form-label" for="value">Command or path</label>
+            <div class="col-md-4"><label class="form-label" for="value">Command or path</label>
                 <input class="form-control font-monospace" id="value" name="value" required maxlength="255" placeholder="reboot  or  /etc/ssh/"></div>
-            <div class="col-md-2"><label class="form-label" for="scope">Applies to</label>
-                <select class="form-select" id="scope" name="scope"><option value="global">All hosts</option><option value="group">Host group</option><option value="host">One host</option></select></div>
-            <div class="col-md-2"><label class="form-label" for="host_group_id">Group / host</label>
-                <select class="form-select" id="host_group_id" name="host_group_id"><option value="">group…</option>{% for g in groups %}<option value="{{ g.id }}">{{ g.name }}</option>{% endfor %}</select>
-                <select class="form-select mt-1" name="host_id" aria-label="Host"><option value="">host…</option>{% for h in hosts %}<option value="{{ h.id }}">{{ h.name }} ({{ h.address }})</option>{% endfor %}</select></div>
-            <div class="col-md-2"><label class="form-label" for="description">Why (optional)</label>
+            <div class="col-md-3"><label class="form-label" for="applies_to">Who may not use it</label>
+                <select class="form-select" id="applies_to" name="applies_to">
+                    <option value="agents">AI agents</option>
+                    <option value="scans">scans</option>
+                    <option value="both">agents and scans</option>
+                </select></div>
+            <div class="col-md-3"><label class="form-label" for="scope">Where</label>
+                <select class="form-select" id="scope" name="scope">
+                    <option value="global">all hosts</option>
+                    <option value="group">hosts with a tag</option>
+                    <option value="host">one host</option>
+                    <option value="hosts">a list of hosts</option>
+                </select></div>
+            <div class="col-md-6 scope-field" data-scope="group"><label class="form-label" for="tag_name">Tag</label>
+                <select class="form-select" id="tag_name" name="tag_name"><option value="">choose…</option>{% for t in tags %}<option value="{{ t.name }}">{{ t.name }}{% if t.kind != 'custom' %} ({{ t.kind }}){% endif %}</option>{% endfor %}</select></div>
+            <div class="col-md-6 scope-field" data-scope="host"><label class="form-label" for="host_id">Host</label>
+                <select class="form-select" id="host_id" name="host_id"><option value="">choose…</option>{% for h in hosts %}<option value="{{ h.id }}">{{ h.name }} ({{ h.address }})</option>{% endfor %}</select></div>
+            <div class="col-md-6 scope-field" data-scope="hosts"><label class="form-label" for="host_names">Host names</label>
+                <textarea class="form-control font-monospace" id="host_names" name="host_names" rows="2" placeholder="db-01, db-02"></textarea>
+                <div class="form-text">Separated by commas or new lines.</div></div>
+            <div class="col-md-5"><label class="form-label" for="description">Why (optional)</label>
                 <input class="form-control" id="description" name="description" maxlength="255"></div>
-            <div class="col-md-1"><button class="btn btn-primary w-100">Add</button></div>
+            <div class="col-md-1 d-flex align-items-end"><button class="btn btn-primary w-100">Add</button></div>
         </form>
     </div>
 </div>
 
 <div class="card"><div class="card-body p-0"><div class="table-responsive">
 <table class="table table-striped table-sm mb-0 align-middle">
-    <thead><tr><th>Applies to</th><th>Type</th><th>Command or path</th><th>Why</th><th></th></tr></thead>
+    <thead><tr><th>Who</th><th>Where</th><th>Type</th><th>Command or path</th><th>Why</th><th></th></tr></thead>
     <tbody>
     {% for r in rules %}
     <tr>
+        <td>{{ r.audience_label() }}</td>
         <td>{{ r.scope_label() }}</td>
         <td>{{ r.kind }}</td>
         <td><code>{{ r.value }}</code></td>
         <td class="text-muted">{{ r.description or '' }}</td>
         <td class="text-end">
-            <form method="POST" action="{{ url_for('agent_policy_delete', rule_id=r.id) }}" class="d-inline" onsubmit="return confirm('Remove this rule? Agents will be allowed to use {{ r.value }} again where an action does.');">
+            <form method="POST" action="{{ url_for('agent_policy_delete', rule_id=r.id) }}" class="d-inline" onsubmit="return confirm('Remove this rule? {{ r.audience_label()|capitalize }} will be allowed to use {{ r.value }} again.');">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button class="btn btn-sm btn-outline-danger">Remove</button>
             </form>
         </td>
     </tr>
     {% else %}
-    <tr><td colspan="5" class="text-muted p-3">No rules: only the always-blocked command list applies.</td></tr>
+    <tr><td colspan="6" class="text-muted p-3">No rules: only the always-blocked command list applies.</td></tr>
     {% endfor %}
     </tbody>
 </table>
 </div></div></div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+    const scope = document.getElementById('scope');
+    function sync() {
+        document.querySelectorAll('.scope-field').forEach(el => el.classList.toggle('d-none', el.dataset.scope !== scope.value));
+    }
+    scope.addEventListener('change', sync);
+    sync();
+})();
+</script>
 {% endblock %}

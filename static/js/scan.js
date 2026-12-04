@@ -112,6 +112,46 @@ document.addEventListener('DOMContentLoaded', function() {
     toggleAuthFields();
 
     // ------------------------------------------------------------------
+    // Targets: Host Repository hosts or typed addresses
+    // ------------------------------------------------------------------
+    const hostsBox = document.getElementById('hosts_box');
+    const addressesBox = document.getElementById('addresses_box');
+    const picker = hostsBox ? hostsBox.querySelector('.target-picker') : null;
+    const hostCredsBox = document.getElementById('host_credentials_box');
+    const useHostCreds = document.getElementById('use_host_credentials');
+    const tryOther = document.getElementById('try_other_credentials');
+    const otherCredsBox = document.getElementById('other_credentials_box');
+    const credSetSwitch = document.getElementById('cred_set_switch');
+
+    function fromRepository() {
+        const checked = document.querySelector('input[name="target_source"]:checked');
+        return !!(checked && checked.value === 'hosts');
+    }
+
+    function usingHostCredentials() {
+        return fromRepository() && !!(useHostCreds && useHostCreds.checked);
+    }
+
+    function toggleTargets() {
+        const hosts = fromRepository();
+        if (hostsBox) hostsBox.classList.toggle('d-none', !hosts);
+        if (addressesBox) addressesBox.classList.toggle('d-none', hosts);
+        ['port_box', 'validate_box'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.classList.toggle('d-none', hosts);
+        });
+        if (hostCredsBox) hostCredsBox.classList.toggle('d-none', !hosts);
+        const own = usingHostCredentials();
+        if (otherCredsBox) otherCredsBox.classList.toggle('d-none', own);
+        if (credSetSwitch) credSetSwitch.classList.toggle('d-none', own);
+        if (tryOther) tryOther.disabled = !own;
+    }
+
+    document.querySelectorAll('input[name="target_source"]').forEach(r => r.addEventListener('change', toggleTargets));
+    if (useHostCreds) useHostCreds.addEventListener('change', toggleTargets);
+    toggleTargets();
+
+    // ------------------------------------------------------------------
     // Messages
     // ------------------------------------------------------------------
     function clearMessages() {
@@ -133,12 +173,19 @@ document.addEventListener('DOMContentLoaded', function() {
     // Validation and payload
     // ------------------------------------------------------------------
     function validateForm() {
-        if (!subnetsTextarea.value.trim()) {
+        if (fromRepository()) {
+            if (picker && picker.dataset.count === '0') {
+                showMessage('No host matches the selection.');
+                return false;
+            }
+        } else if (!subnetsTextarea.value.trim()) {
             showMessage('Please enter at least one subnet or IP address.');
             return false;
         }
 
-        if (usingCredentialSets()) {
+        if (usingHostCredentials()) {
+            // each host's own credential sets
+        } else if (usingCredentialSets()) {
             const multiple = multipleCredentialsCheckbox && multipleCredentialsCheckbox.checked;
             if (!multiple && (!credentialSetSelect || !credentialSetSelect.value || credentialSetSelect.value === '0')) {
                 showMessage('Please select a credential set or enable "Try multiple credential sets".');
@@ -186,10 +233,20 @@ document.addEventListener('DOMContentLoaded', function() {
             concurrency: parseInt(concurrencyInput.value, 10) || 10,
             port: parseInt(portInput ? portInput.value : '22', 10) || 22,
             use_credential_sets: usingCredentialSets(),
-            multiple_credentials: usingCredentialSets() && !!(multipleCredentialsCheckbox && multipleCredentialsCheckbox.checked)
+            multiple_credentials: usingCredentialSets() && !!(multipleCredentialsCheckbox && multipleCredentialsCheckbox.checked),
+            target_source: fromRepository() ? 'hosts' : 'addresses'
         };
 
-        if (payload.use_credential_sets) {
+        if (fromRepository()) {
+            payload.subnets = '';
+            payload.targets = picker ? window.readTargetSelection(picker) : {};
+        }
+        if (usingHostCredentials()) {
+            payload.use_host_credentials = true;
+            payload.try_other_credentials = !!(tryOther && tryOther.checked);
+            payload.use_credential_sets = false;
+            payload.sudo_password = null;
+        } else if (payload.use_credential_sets) {
             if (!payload.multiple_credentials && credentialSetSelect) {
                 payload.credential_set_id = parseInt(credentialSetSelect.value, 10);
             }
@@ -432,6 +489,7 @@ document.addEventListener('DOMContentLoaded', function() {
             if (validationResult) validationResult.innerHTML = '';
             toggleCredentialSections();
             toggleAuthFields();
+            toggleTargets();
         });
     }
 
@@ -474,6 +532,8 @@ document.addEventListener('DOMContentLoaded', function() {
                     .then(({ ok, data }) => {
                         if (ok && data.success) {
                             subnetsTextarea.value = data.subnets || '';
+                            const addressesRadio = document.getElementById('source_addresses');
+                            if (addressesRadio) { addressesRadio.checked = true; toggleTargets(); }
                             if (validationResult) validationResult.innerHTML = '';
 
                             // Switch back to the scan form tab
