@@ -40,11 +40,12 @@ _LOG_SEARCH = _sh(r'''
 F=<<file>>; T=<<text>>; N=<<lines>>; C=<<context>>; M=<<match>>;
 [ -f "$F" ] || { echo "FAIL no file $F"; exit 1; };
 case $F in *.gz) R=zcat;; *) R=cat;; esac; I=-F; [ "$M" = ignore_case ] && I=-iF;
-t=$($R -- "$F" 2>/dev/null | grep -c $I -- "$T");
+# sudo logs this very command line, with the text in it: leave those lines out
+t=$($R -- "$F" 2>/dev/null | grep $I -- "$T" | grep -vcE 'COMMAND=.*sh -c ');
 echo "INFO $t matching lines in $F ($(du -h -- "$F" | cut -f1), last written $(date -r "$F" '+%Y-%m-%d %H:%M'))";
 [ "$t" -gt 0 ] || exit 0;
-echo "== first match"; $R -- "$F" | grep -m 1 -n $I -- "$T" | cut -c1-600;
-echo "== last $N matches"; $R -- "$F" | grep -n $I -C "$C" -- "$T" | tail -n "$((N * (2 * C + 1)))" | cut -c1-600
+echo "== first match"; $R -- "$F" | grep -n $I -- "$T" | grep -vE 'COMMAND=.*sh -c ' | head -n 1 | cut -c1-600;
+echo "== last $N matches"; $R -- "$F" | grep -n $I -C "$C" -- "$T" | grep -vE 'COMMAND=.*sh -c ' | tail -n "$((N * (2 * C + 1)))" | cut -c1-600
 ''', 'file', 'text', 'lines', 'context', 'match')
 
 _JOURNAL_SEARCH = _sh(r'''
@@ -585,7 +586,8 @@ for f in /root/.*_history /home/*/.*_history; do [ -f "$f" ] || continue; c=$(gr
 for d in /proc/[0-9]*; do [ "${d#/proc/}" = "$$" ] && continue; c=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null); case $c in *"sh -c K="*) continue;; esac; printf '%s' "$c" | grep -q $G -- "$V" && hit "process ${d#/proc/} ($(cat "$d/comm" 2>/dev/null))" "$c"; done; };
 main() { case $K in
 sha256) V=$(printf '%s' "$V" | tr 'A-F' 'a-f'); printf '%s' "$V" | grep -qE '^[0-9a-f]{64}$' || { echo "FAIL a sha256 value has 64 hexadecimal characters"; exit 1; };
-for d in /proc/[0-9]*; do e=$(readlink "$d/exe" 2>/dev/null) || continue; echo "$e ${d#/proc/}"; done | sort -u -k1,1 | while read e p; do [ "$(sha256sum "/proc/$p/exe" 2>/dev/null | cut -d' ' -f1)" = "$V" ] && hit "running program $e" "pid $p and others: see ir_process_detail"; done;
+# the program file may be deleted ("/path (deleted)"): hash what runs, through /proc
+for d in /proc/[0-9]*; do e=$(readlink "$d/exe" 2>/dev/null) || continue; echo "${d#/proc/} $e"; done | sort -u -k2 | while read p e; do [ "$(sha256sum "/proc/$p/exe" 2>/dev/null | cut -d' ' -f1)" = "$V" ] && hit "running program $e" "pid $p (ir_process_detail shows it)"; done;
 find /tmp /var/tmp /dev/shm /usr/local /opt /srv /var/www /home /root /etc/cron.d /var/spool/cron -xdev -type f -size -100M 2>/dev/null | head -n 20000 | xargs -r -d '\n' sha256sum 2>/dev/null | awk -v v="$V" '$1 == v {print substr($0, 67)}' | while IFS= read -r f; do hit "file $f" "$(stat -c '%U %a modified %y' "$f" | cut -c1-60)"; done;;
 address) ss -Htanup 2>/dev/null | grep -wF -- "$V" | head -n 10 | while IFS= read -r l; do hit "network connection" "$l"; done;
 ip neigh 2>/dev/null | grep -wF -- "$V" | while IFS= read -r l; do hit "neighbour table (same network)" "$l"; done; sweep -wF;;
@@ -774,7 +776,7 @@ o=$(dpkg -S "$f" 2>/dev/null | cut -d: -f1 | head -n 1); [ -z "$o" ] && command 
 [ -z "$o" ] || { echo "FAIL $f belongs to package $o: removing it would break the package. If it was replaced, reinstall the package instead"; exit 1; };
 mkdir -p "$Q" && chmod 700 /var/lib/subnet-whisperer "$Q" || exit 1; ts=$(date -u +%Y%m%dT%H%M%SZ); t="$Q/$h.$ts";
 u=$(for d in /proc/[0-9]*; do [ "$(readlink "$d/exe" 2>/dev/null)" = "$f" ] && echo "${d#/proc/}"; done | tr '\n' ' ');
-stat --printf '%n\n%U\n%G\n%a\n%y\n' -- "$f" > "$t.info" || exit 1;
+(umask 077; stat --printf '%n\n%U\n%G\n%a\n%y\n' -- "$f" > "$t.info") || exit 1;
 mv -- "$f" "$t" || { rm -f -- "$t.info"; echo "FAIL could not move $f"; exit 1; }; chmod 000 "$t";
 echo "OK $f moved to $t (no permissions, root only). Its place, owner and permissions are recorded: ir_restore_file with sha256 $h puts it back";
 [ -n "$u" ] && echo "WARN it is still running as pid ${u% }: the file is gone but the program is not (ir_process_control)";

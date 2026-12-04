@@ -206,7 +206,8 @@ check('starter actions present and disabled', {'disk_usage', 'tail_log', 'servic
       and 'badge bg-success">enabled' not in actions_page)
 
 
-def enable(name):
+def enable(name, change=None):
+    """Save the action enabled, as it is; change(form) can edit the form first."""
     page = web.get(f'/agents/actions/{ids[name]}/edit').text
     form = {
         'name': name,
@@ -216,12 +217,14 @@ def enable(name):
         'parameters': html.unescape(re.search(r'name="parameters"[^>]*>([\s\S]*?)</textarea>', page).group(1)),
         'timeout_seconds': re.search(r'name="timeout_seconds"[^>]*value="(\d+)"', page).group(1),
         'enabled': 'on', 'acknowledge': 'on',
-        'risk': 'write' if '<option value="write" selected' in page else 'read',
+        'risk': next((r for r in ('write', 'critical') if f'<option value="{r}" selected' in page), 'read'),
         'category': html.unescape(re.search(r'name="category"[^>]*value="([^"]*)"', page).group(1)),
         'exempt_paths': html.unescape(re.search(r'name="exempt_paths"[^>]*>([^<]*)</textarea>', page).group(1)),
     }
     if 'id="use_sudo" name="use_sudo" checked' in page:
         form['use_sudo'] = 'on'
+    if change:
+        change(form)
     return post(f'/agents/actions/{ids[name]}/edit', form)
 
 
@@ -1280,6 +1283,344 @@ check('the agent page shows the paused action', 'Write actions paused' in page a
 resume_writes()
 again = one('deb4', 'dns_set_servers', {'servers': '127.0.0.11', 'test_name': 'deb3'})
 check('after Resume the action runs again', again.get('status') == 'succeeded', json.dumps(again)[:600])
+
+# --- more_actions.py, and the protections for changes ----------------------------------------
+resume_writes()
+MORE_READ = ['log_search', 'journal_search', 'recent_changes', 'io_pressure', 'storage_health', 'path_trace',
+             'timer_status', 'postgres_health', 'mysql_health', 'redis_health', 'docker_inspect', 'docker_disk_usage',
+             'docker_events', 'security_sudoers', 'security_patch_status', 'security_secrets_exposure',
+             'security_boot_integrity', 'config_fingerprint', 'ir_ioc_search', 'ir_file_detail', 'ir_timeline',
+             'ir_rootkit_checks', 'ir_audit_search', 'ir_lateral_movement', 'ir_user_activity']
+MORE_CHANGE = ['service_reload', 'journal_vacuum', 'ir_process_control', 'ir_quarantine_file', 'ir_restore_file']
+MORE = MORE_READ + MORE_CHANGE
+actions_page = web.get('/agents/actions').text
+ids.update({name: aid for name, aid in re.findall(r'<td><strong>([a-z_0-9]+)</strong>[\s\S]*?/agents/actions/(\d+)/edit', actions_page)})
+check('all 30 actions of more_actions.py seeded', set(MORE) <= set(ids), sorted(set(MORE) - set(ids)))
+for name in MORE:
+    enable(name)
+check('a critical action keeps its risk when saved through the UI',
+      '<option value="critical" selected' in web.get(f"/agents/actions/{ids['ir_process_control']}/edit").text)
+USED = MORE + ['hosts_entry_set', 'hosts_entry_remove', 'dns_config', 'net_check', 'sysctl_show', 'ir_ssh_keys']
+detail = web.get(f'/agents/{agent2}').text
+cells = re.findall(r'name="grant" value="(\d+:\d+)"\s+(checked)?\s*aria-label="([a-z_0-9]+) on ([^"]+)"', detail)
+keep = [v for v, on, a, g in cells if on or (a in USED and g in ('lab', 'ir', 'rhel'))]
+web.post(f'/agents/{agent2}/grants', data={'csrf_token': csrf(f'/agents/{agent2}'), 'grant': keep})
+
+
+def call(tool, args):
+    (r,) = asyncio.run(agent_session(token2, [(tool, args)]))
+    return r
+
+
+def refusal(r):
+    return r.content[0].text if r.is_error and r.content else ''
+
+
+def analysis(batch_ids):
+    return sc(call('analyze_batches', {'batch_ids': batch_ids, 'min_hosts': 3}))
+
+
+# Every read action that needs no value, on Debian 12, Rocky 9 and CentOS 7
+EVERY = ['deb1', 'deb3', 'rocky', 'centos7']
+NOARG = ['recent_changes', 'io_pressure', 'storage_health', 'timer_status', 'postgres_health', 'mysql_health',
+         'redis_health', 'security_sudoers', 'security_patch_status', 'security_secrets_exposure',
+         'security_boot_integrity', 'config_fingerprint', 'ir_rootkit_checks', 'ir_lateral_movement']
+bad, outs = {}, {}
+for name in NOARG:
+    r, by = bulk(name, hosts=EVERY)
+    outs[name] = by
+    wrong = [(h, x['status'], x.get('error'), (x.get('stderr') or '')[-300:]) for h, x in by.items() if x['status'] != 'succeeded']
+    if wrong or len(by) != len(EVERY):
+        bad[name] = wrong or r
+check('14 read actions of more_actions.py succeed on Debian 12, Rocky 9 and CentOS 7', not bad, json.dumps(bad)[:3000])
+noise = {f'{n}@{h}': x['stderr'][-200:] for n, by in outs.items() for h, x in by.items()
+         if re.search(r'syntax error|not found|unexpected|invalid option|unrecognized', x.get('stderr') or '')}
+check('and print no shell or tool errors', not noise, json.dumps(noise)[:3000])
+sud = one('deb1', 'security_sudoers')
+show('security_sudoers deb1', sud.get('stdout'))
+check('security_sudoers: full root for ops, REC sudo records', 'ops ALL=(ALL) ALL: full root for ops' in sud.get('stdout', '')
+      and 'REC\tsudo\twho=ops' in sud.get('stdout', ''), sud.get('stdout'))
+pat = outs['security_patch_status']
+check('security_patch_status: release and patch record on each family', 'REC\tpatch\tkernel=' in pat['rocky']['stdout']
+      and 'release=debian 12' in pat['deb1']['stdout'] and 'release=centos 7' in pat['centos7']['stdout']
+      and 'FAIL CentOS Linux 7' in pat['centos7']['stdout'], json.dumps({h: x['stdout'][-400:] for h, x in pat.items()}))
+
+# Logs: the brute force lines on deb3, never this action's own sudo line; paths outside /var/log refused
+lg = one('deb3', 'log_search', {'file': '/var/log/auth.log', 'text': '198.51.100.7'})
+show('log_search deb3', lg.get('stdout'))
+check('log_search finds the 8 brute force lines and not its own command', 'INFO 8 matching lines' in lg.get('stdout', '')
+      and 'Accepted password for root from 198.51.100.7' in lg.get('stdout', '') and 'COMMAND=' not in lg.get('stdout', ''),
+      lg.get('stdout'))
+lg2 = one('deb3', 'log_search', {'file': '/var/log/auth.log', 'text': '198.51.100.7'})
+check('log_search gives the same count when run again', 'INFO 8 matching lines' in lg2.get('stdout', ''), lg2.get('stdout'))
+for path in ('/etc/passwd', '/var/log/../../etc/passwd'):
+    r = call('run_action', {'host': 'deb3', 'action': 'log_search', 'parameters': {'file': path, 'text': 'root'}})
+    check(f'log_search refuses {path}', r.is_error, str(r.content)[:300])
+js = one('deb1', 'journal_search', {})
+check('journal_search without a journal says where to look', js.get('status') == 'failed'
+      and 'no systemd journal: use log_search' in js.get('stdout', ''), json.dumps(js)[:400])
+pt = one('deb1', 'path_trace', {'target': '172.30.98.10'})
+show('path_trace deb1', pt.get('stdout'))
+check('path_trace to a lab host', pt.get('status') == 'succeeded' and '172.30.98.10' in pt.get('stdout', ''), json.dumps(pt)[:600])
+
+# Docker
+di = one('dind1', 'docker_inspect', {'container': 'app-sick-1'})
+show('docker_inspect dind1', di.get('stdout'))
+dd, de = one('dind1', 'docker_disk_usage'), one('dind1', 'docker_events', {'hours': 2})
+check('docker_inspect, docker_disk_usage and docker_events on the Docker host', all(x.get('status') == 'succeeded' for x in (di, dd, de))
+      and 'compose project: app service: sick' in di.get('stdout', '') and 'health: unhealthy' in di.get('stdout', '') and '<no value>' not in di.get('stdout', '') + de.get('stdout', ''),
+      json.dumps([x.get('stdout') or x for x in (di, dd, de)])[:2500])
+
+# Configuration drift: one host with a changed sshd_config stands out in the inventory
+sh_in('deb4', "cp -p /etc/ssh/sshd_config /tmp/sshd_config.lab; echo 'X11Forwarding yes' >> /etc/ssh/sshd_config; "
+              "echo '# only a comment' >> /etc/login.defs")
+cf, by = bulk('config_fingerprint', hosts=FLEET)
+an_cf = analysis([cf.get('batch_id')])
+sh_in('deb4', 'cat /tmp/sshd_config.lab > /etc/ssh/sshd_config; rm -f /tmp/sshd_config.lab; sed -i "/^# only a comment$/d" /etc/login.defs')
+inv = {i['setting']: i['values'] for i in an_cf.get('inventory', [])}
+ssh_inv = inv.get('/etc/ssh/sshd_config settings (sha256)', [])
+check('config_fingerprint: the host with a changed sshd_config stands out', [v['count'] for v in ssh_inv] == [3, 1]
+      and ssh_inv[1]['hosts'] == ['deb4'], json.dumps(ssh_inv))
+check('config_fingerprint: a change in comments only is not drift', len(inv.get('/etc/login.defs settings (sha256)', [])) == 1,
+      json.dumps(inv.get('/etc/login.defs settings (sha256)')))
+check('config_fingerprint prints hashes, never content', 'PermitRootLogin' not in json.dumps(by) and 'X11Forwarding' not in json.dumps(by))
+
+# Indicators: an address and a program hash from deb3, searched on all investigation hosts
+IRH = ['deb2', 'deb3', 'deb4']
+io, by = bulk('ir_ioc_search', {'kind': 'address', 'value': '198.51.100.7'}, IRH)
+show('ir_ioc_search address', '\n'.join(f"{h}: {x.get('stdout', '')[:500]}" for h, x in by.items()))
+check('ir_ioc_search: the attacker address is found on deb3 only (sudo logging the search is not a match)',
+      'FAIL log /var/log/auth.log' in by['deb3'].get('stdout', '') and all('OK no trace of address' in by[h].get('stdout', '')
+                                                                         for h in ('deb2', 'deb4')), json.dumps(by)[:1500])
+io2, by2 = bulk('ir_ioc_search', {'kind': 'address', 'value': '198.51.100.7'}, IRH)
+check('ir_ioc_search: still clean on the other hosts when run again', all('OK no trace of address' in by2[h].get('stdout', '')
+                                                                        for h in ('deb2', 'deb4')), json.dumps(by2)[:1500])
+implant = sh_in('deb3', "for d in /proc/[0-9]*; do grep -qa 4444 $d/cmdline 2>/dev/null && [ \"$(cat $d/comm)\" != sh ] && "
+                        "echo ${d#/proc/} $(sha256sum $d/exe | cut -d' ' -f1); done | head -n 1").stdout.split()
+check('lab: the implant runs on deb3', len(implant) == 2, str(implant))
+ipid, isha = (int(implant[0]), implant[1]) if len(implant) == 2 else (2, '0' * 64)
+ih, byh = bulk('ir_ioc_search', {'kind': 'sha256', 'value': isha}, IRH)
+show('ir_ioc_search sha256 deb3', byh['deb3'].get('stdout'))
+check('ir_ioc_search: the hash of the implant matches the running program on deb3 only',
+      'FAIL running program' in byh['deb3'].get('stdout', '') and 'OK no trace' in byh['deb2'].get('stdout', ''), json.dumps(byh)[:1500])
+an_io = analysis([io.get('batch_id'), ih.get('batch_id')])
+iocs = [f for f in an_io.get('findings', []) if f['kind'] == 'flag:ioc_match']
+check('analyze_batches: ioc_match findings are high and name deb3 only', iocs and all(f['severity'] == 'high'
+      and f['hosts'] == ['deb3'] for f in iocs), json.dumps(an_io.get('findings'))[:1500])
+r = call('run_action', {'host': 'deb3', 'action': 'ir_ioc_search', 'parameters': {'kind': 'text', 'value': 'x; id'}})
+check('ir_ioc_search refuses a value with shell characters', r.is_error, str(r.content)[:300])
+
+fd = one('deb3', 'ir_file_detail', {'file': '/usr/bin/w'})
+show('ir_file_detail deb3 /usr/bin/w', fd.get('stdout'))
+check('ir_file_detail: the trojaned program differs from its package', 'belongs to package procps' in fd.get('stdout', '')
+      and 'FAIL it differs from the file the package installed' in fd.get('stdout', '') and 'sha256: ' in fd.get('stdout', ''),
+      json.dumps(fd)[:900])
+r = call('run_action', {'host': 'deb3', 'action': 'ir_file_detail', 'parameters': {'file': '/etc/shadow'}})
+check('ir_file_detail: the deny policy still protects /etc/shadow', r.is_error or sc(r).get('status') == 'refused', str(r.content)[:300])
+tl = one('deb3', 'ir_timeline', {'from_hours_ago': 6, 'to_hours_ago': 0})
+show('ir_timeline deb3', tl.get('stdout'))
+check('ir_timeline: the planted persistence files are on the timeline', '/etc/cron.d/sysupd' in tl.get('stdout', '')
+      and '/etc/systemd/system/dbus-helper.service' in tl.get('stdout', ''), json.dumps(tl)[:900])
+tb = one('deb3', 'ir_timeline', {'from_hours_ago': 1, 'to_hours_ago': 5})
+check('ir_timeline: a period that ends before it starts fails with an explanation', tb.get('status') == 'failed'
+      and 'from_hours_ago must be larger' in tb.get('stdout', ''), json.dumps(tb)[:400])
+ua = one('deb3', 'ir_user_activity', {'user': 'sysupd'})
+show('ir_user_activity deb3 sysupd', ua.get('stdout'))
+check('ir_user_activity: the backdoor account, its groups and sudo rights', ua.get('status') == 'succeeded'
+      and 'uid 1500' in ua.get('stdout', '') and re.search(r'groups: .*\bsudo\b', ua.get('stdout', ''))
+      and '$' not in ua.get('stdout', '').split('== what the account may run')[0], json.dumps(ua)[:900])
+au = one('deb3', 'ir_audit_search', {'what': 'logins'})
+check('ir_audit_search without auditd says so', au.get('status') == 'succeeded' and 'auditd is not installed' in au.get('stdout', ''),
+      json.dumps(au)[:400])
+
+# Lateral movement: a private key on deb2 that deb4 accepts
+sh_in('deb2', "mkdir -p /root/.ssh && chmod 700 /root/.ssh && rm -f /root/.ssh/id_lab* && ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_lab")
+pub = sh_in('deb2', 'cat /root/.ssh/id_lab.pub').stdout.strip()
+sh_in('deb4', f"mkdir -p /home/ops/.ssh && echo {shlex.quote(pub)} >> /home/ops/.ssh/authorized_keys && chown -R ops: /home/ops/.ssh")
+lm, bylm = bulk('ir_lateral_movement', hosts=IRH)
+sk, _ = bulk('ir_ssh_keys', hosts=IRH)
+show('ir_lateral_movement deb2', bylm['deb2'].get('stdout'))
+an_lm = analysis([lm.get('batch_id'), sk.get('batch_id')])
+reach = [f for f in an_lm.get('findings', []) if f['kind'] == 'key_reach']
+check('ir_lateral_movement: the key without a passphrase is reported by path and fingerprint, never its content',
+      'WARN /root/.ssh/id_lab has no passphrase SHA256:' in bylm['deb2'].get('stdout', '')
+      and 'PRIVATE KEY' not in json.dumps(bylm) and pub.split()[1] not in json.dumps(bylm), bylm['deb2'].get('stdout'))
+check('analyze_batches: key_reach says the key on deb2 logs in to deb4', len(reach) == 1 and reach[0]['severity'] == 'high'
+      and sorted(reach[0]['hosts']) == ['deb2', 'deb4'], json.dumps(an_lm.get('findings'))[:1500])
+sh_in('deb2', 'rm -f /root/.ssh/id_lab /root/.ssh/id_lab.pub')
+sh_in('deb4', 'rm -rf /home/ops/.ssh')
+
+# --- protections for changes ---------------------------------------------------------------
+# service_reload tests the configuration first; verify_action checks every changed host
+rl, by = bulk('service_reload', {'service': 'nginx'}, ['deb1'])
+check('service_reload: configuration test, then reload', by['deb1']['status'] == 'succeeded'
+      and 'OK configuration test passed' in by['deb1']['stdout'] and 'OK nginx reloaded' in by['deb1']['stdout'], json.dumps(by)[:900])
+sh_in('debian', "echo 'broken {' > /etc/nginx/conf.d/zz-broken.conf")
+rb = one('deb1', 'service_reload', {'service': 'nginx'})
+sh_in('debian', 'rm -f /etc/nginx/conf.d/zz-broken.conf')
+check('service_reload: a broken configuration is not loaded', rb.get('status') == 'failed'
+      and 'FAIL the configuration test failed, nothing was reloaded' in rb.get('stdout', '')
+      and sh_in('debian', 'pgrep -x nginx >/dev/null && echo up').stdout.strip() == 'up', json.dumps(rb)[:900])
+resume_writes()
+
+vr = sc(call('run_action_on_hosts', {'action': 'hosts_entry_set', 'hosts': FLEET,
+                                     'parameters': {'ip': '10.9.9.7', 'names': 'verify.corp.lan'},
+                                     'verify_action': 'dns_config'}))
+byv = {x['host']: x for x in vr.get('results', [])}
+check('verify_action: the check ran on every changed host and the rollout went on', vr.get('summary') == {'succeeded': 4}
+      and all(byv[h].get('verify', {}).get('status') == 'succeeded' for h in FLEET), json.dumps(vr)[:1500])
+bulk('hosts_entry_remove', {'names': 'verify.corp.lan'}, FLEET)
+vf = sc(call('run_action_on_hosts', {'action': 'hosts_entry_set', 'hosts': FLEET,
+                                     'parameters': {'ip': '10.9.9.7', 'names': 'verify.corp.lan'},
+                                     'verify_action': 'log_search',
+                                     'verify_parameters': {'file': '/var/log/not-there.log', 'text': 'anything'}}))
+byv = {x['host']: x for x in vf.get('results', [])}
+show('verify_action that fails', json.dumps(vf.get('rollout')) + '\n' + json.dumps(vf.get('summary')))
+left = {h: 'verify.corp.lan' in sh_in(SERVICE[h], 'cat /etc/hosts').stdout for h in FLEET}
+check('verify_action: a failed check on the canary stops the rollout, the other hosts are never changed',
+      vf.get('rollout', {}).get('stopped') and [byv[h]['status'] for h in FLEET][2:] == ['skipped', 'skipped']
+      and left == {'deb1': True, 'deb2': True, 'deb3': False, 'deb4': False}
+      and 'log_search failed after the change' in json.dumps(vf), json.dumps(vf)[:1800] + str(left))
+bulk('hosts_entry_remove', {'names': 'verify.corp.lan'}, ['deb1', 'deb2'])
+resume_writes()
+r = call('run_action_on_hosts', {'action': 'hosts_entry_set', 'hosts': FLEET, 'parameters': {'ip': '10.9.9.7', 'names': 'v.corp.lan'},
+                                 'verify_action': 'hosts_entry_remove'})
+check('verify_action must be a read action', 'verify_action must be a read action' in refusal(r), str(r.content)[:300])
+r = call('run_action_on_hosts', {'action': 'dns_config', 'hosts': FLEET, 'verify_action': 'dns_config'})
+check('verify_action is refused for read actions', 'verify_action is for write actions' in refusal(r), str(r.content)[:300])
+
+# The kill switch stops a rollout that is under way (the slow check keeps the canary busy for 5 seconds)
+import threading
+held = {}
+t = threading.Thread(target=lambda: held.update(r=sc(call('run_action_on_hosts', {
+    'action': 'hosts_entry_set', 'hosts': FLEET, 'parameters': {'ip': '10.9.9.6', 'names': 'halt.corp.lan'},
+    'verify_action': 'io_pressure'}))))
+t.start()
+time.sleep(2.5)
+post('/agents/kill-switch', {'state': 'on'}, '/agents')
+t.join(120)
+post('/agents/kill-switch', {'state': 'off'}, '/agents')
+hr = held.get('r', {})
+byk = {x['host']: x for x in hr.get('results', [])}
+show('kill switch during a rollout', json.dumps(hr.get('rollout')) + '\n' + json.dumps(hr.get('summary')))
+left = {h: 'halt.corp.lan' in sh_in(SERVICE[h], 'cat /etc/hosts').stdout for h in FLEET}
+check('kill switch: a rollout under way stops, the hosts of the next wave are never changed',
+      [byk.get(h, {}).get('status') for h in ('deb3', 'deb4')] == ['skipped', 'skipped'] and 'kill switch' in json.dumps(hr)
+      and not left['deb3'] and not left['deb4'], json.dumps(hr)[:1800] + str(left))
+check('kill switch off: the agent works again', not call('list_hosts', {}).is_error)
+resume_writes()
+bulk('hosts_entry_remove', {'names': 'halt.corp.lan'}, ['deb1', 'deb2'])
+
+# Containment: critical actions take few hosts, need the hash, and can be undone
+six = ['deb1', 'deb2', 'deb3', 'deb4', 'rocky', 'centos7']
+r = call('run_action_on_hosts', {'action': 'ir_restore_file', 'hosts': six, 'parameters': {'sha256': 'a' * 64}})
+check('a critical action is refused on more than 5 hosts in one call', 'is a critical action: at most 5 hosts' in refusal(r),
+      str(r.content)[:300])
+wrong = one('deb3', 'ir_process_control', {'pid': ipid, 'sha256': 'b' * 64, 'do': 'kill'})
+check('ir_process_control refuses when the hash is not the one of the program', wrong.get('status') == 'failed'
+      and 'not the one given' in wrong.get('stdout', '') and sh_in('deb3', f'test -d /proc/{ipid} && echo there').stdout.strip() == 'there',
+      json.dumps(wrong)[:600])
+fz = one('deb3', 'ir_process_control', {'pid': ipid, 'sha256': isha, 'do': 'freeze'})
+state = sh_in('deb3', f'grep State /proc/{ipid}/status').stdout
+check('ir_process_control freeze: the implant is stopped and still there', fz.get('status') == 'succeeded' and 'T (stopped)' in state,
+      json.dumps(fz)[:600] + state)
+kl = one('deb3', 'ir_process_control', {'pid': ipid, 'sha256': isha, 'do': 'kill'})
+show('ir_process_control kill deb3', kl.get('stdout'))
+kept = sh_in('deb3', f'ls -l /var/tmp/sw-killed-{ipid}-*; ss -Hltn | grep -c ":4444 "').stdout
+check('ir_process_control kill: the implant is gone, its details and program are kept for root only', kl.get('status') == 'succeeded'
+      and 'OK process' in kl.get('stdout', '') and '.txt' in kept and '---------- ' in kept and kept.strip().endswith('0')
+      and sh_in('deb3', f'grep -c . /proc/{ipid}/cmdline 2>/dev/null').stdout.strip() in ('', '0'), json.dumps(kl)[:600] + kept)
+r = call('run_action', {'host': 'deb3', 'action': 'ir_process_control', 'parameters': {'pid': 1, 'sha256': isha, 'do': 'kill'}})
+check('ir_process_control refuses process 1', r.is_error, str(r.content)[:300])
+sh_in('deb3', "printf '#!/bin/sh\\necho dropper\\n' > /tmp/dropper; chmod 750 /tmp/dropper; chown ops: /tmp/dropper")
+dsha = sh_in('deb3', 'sha256sum /tmp/dropper').stdout.split()[0]
+qw = one('deb3', 'ir_quarantine_file', {'file': '/tmp/dropper', 'sha256': 'c' * 64})
+check('ir_quarantine_file refuses when the hash does not match', qw.get('status') == 'failed' and 'not the one given' in qw.get('stdout', '')
+      and sh_in('deb3', 'test -f /tmp/dropper && echo there').stdout.strip() == 'there', json.dumps(qw)[:600])
+q = one('deb3', 'ir_quarantine_file', {'file': '/tmp/dropper', 'sha256': dsha})
+qdir = sh_in('deb3', 'ls -l /var/lib/subnet-whisperer/quarantine; stat -c %a /var/lib/subnet-whisperer/quarantine; ls /tmp/dropper 2>&1').stdout
+check('ir_quarantine_file: the file is moved to a root-only folder without permissions', q.get('status') == 'succeeded'
+      and re.search(r'---------- 1 ops +ops ', qdir) and re.search(r'-rw------- 1 root +root .*\.info', qdir) and '\n700\n' in qdir and 'No such file' in qdir, qdir + json.dumps(q)[-500:])
+rs = one('deb3', 'ir_restore_file', {'sha256': dsha})
+back = sh_in('deb3', 'stat -c "%a %U" /tmp/dropper; sha256sum /tmp/dropper').stdout
+check('ir_restore_file: back in place with its owner, permissions and content', rs.get('status') == 'succeeded'
+      and back.startswith('750 ops') and dsha in back, json.dumps(rs)[:600] + back)
+sh_in('deb3', 'rm -f /tmp/dropper')
+for path in ('/usr/bin/w', '/etc/passwd', '/tmp/../etc/passwd'):
+    r = call('run_action', {'host': 'deb3', 'action': 'ir_quarantine_file', 'parameters': {'file': path, 'sha256': dsha}})
+    check(f'ir_quarantine_file refuses {path}', r.is_error, str(r.content)[:300])
+resume_writes()
+
+# One change at a time per host: while a kill waits for a process that ignores TERM, a second change is refused
+sh_in('debian', "nohup sh -c 'trap \"\" TERM; while :; do sleep 1; done' >/dev/null 2>&1 & sleep 1")
+stub = sh_in('debian', "for d in /proc/[0-9]*; do grep -qa 'trap' $d/cmdline 2>/dev/null && grep -qa 'while' $d/cmdline && "
+                       "echo ${d#/proc/} $(sha256sum $d/exe | cut -d' ' -f1); done | head -n 1").stdout.split()
+both = {}
+if len(stub) == 2:
+    t = threading.Thread(target=lambda: both.update(kill=one('deb1', 'ir_process_control', {'pid': int(stub[0]), 'sha256': stub[1],
+                                                                                         'do': 'kill'})))
+    t.start()
+    time.sleep(3)
+    both['second'] = one('deb1', 'hosts_entry_set', {'ip': '10.9.9.5', 'names': 'lock.corp.lan'})
+    t.join(120)
+check('one change at a time per host: the second change is refused while the first runs', both.get('kill', {}).get('status') == 'succeeded'
+      and both.get('second', {}).get('status') == 'refused' and 'another change (ir_process_control) is running on this host'
+      in both['second'].get('error', '') and 'lock.corp.lan' not in sh_in('debian', 'cat /etc/hosts').stdout,
+      json.dumps(both)[:1500] + str(stub))
+after_lock = one('deb1', 'hosts_entry_set', {'ip': '10.9.9.5', 'names': 'lock.corp.lan'})
+check('and accepted once the first has ended', after_lock.get('status') == 'succeeded', json.dumps(after_lock)[:600])
+one('deb1', 'hosts_entry_remove', {'names': 'lock.corp.lan'})
+
+# A list of allowed values, set by the administrator on a built-in action
+def allow(form):
+    params = json.loads(form['parameters'])
+    for p in params:
+        if p['name'] == 'target':
+            p['allowed'] = ['172.30.98.*', '*.corp.lan']
+    form['parameters'] = json.dumps(params)
+
+
+def disallow(form):
+    params = json.loads(form['parameters'])
+    for p in params:
+        p.pop('allowed', None)
+    form['parameters'] = json.dumps(params)
+
+
+r = enable('net_check', allow)
+check('the administrator saves a list of allowed values', '172.30.98.*' in web.get(f"/agents/actions/{ids['net_check']}/edit").text)
+ok_ = one('deb1', 'net_check', {'target': '172.30.98.10', 'port': 22})
+r = call('run_action', {'host': 'deb1', 'action': 'net_check', 'parameters': {'target': '10.255.255.1', 'port': 22}})
+check('allowed values: a listed target runs, any other is refused before anything is sent', ok_.get('status') == 'succeeded'
+      and 'is not one of the values an administrator allows' in refusal(r), json.dumps(ok_)[:300] + str(r.content)[:300])
+enable('net_check', disallow)
+again = one('deb1', 'net_check', {'target': '172.30.98.11', 'port': 22})
+check('without the list the action is as before', again.get('status') == 'succeeded', json.dumps(again)[:300])
+
+# sysctl_show reads settings only, never a file through the name
+sh_in('rocky', 'echo lab-secret-file > /tmp/secret; chmod 600 /tmp/secret')
+for names in ('kernel/../../../tmp/secret', 'kernel.hostname,../../tmp/secret', '/tmp/secret'):
+    r = call('run_action', {'host': 'rocky', 'action': 'sysctl_show', 'parameters': {'names': names}})
+    check(f'sysctl_show refuses the name {names}', r.is_error and 'lab-secret-file' not in str(r.content), str(r.content)[:300])
+sy = one('rocky', 'sysctl_show', {'names': 'kernel.hostname'})
+check('sysctl_show still shows a setting', sy.get('status') == 'succeeded' and 'kernel.hostname' in sy.get('stdout', ''), json.dumps(sy)[:400])
+
+# The timeout also ends the command on the server itself
+r = post('/agents/actions/new', {'name': 'lab_slow', 'title': 'Lab: a command that never ends', 'description': 'timeout test',
+                                 'command_template': 'sleep 4321', 'parameters': '[]', 'timeout_seconds': '4', 'risk': 'read',
+                                 'category': 'Lab', 'enabled': 'on', 'acknowledge': 'on', 'exempt_paths': ''})
+ids.update({name: aid for name, aid in re.findall(r'<td><strong>([a-z_0-9]+)</strong>[\s\S]*?/agents/actions/(\d+)/edit',
+                                                  web.get('/agents/actions').text)})
+detail = web.get(f'/agents/{agent2}').text
+cells = re.findall(r'name="grant" value="(\d+:\d+)"\s+(checked)?\s*aria-label="([a-z_0-9]+) on ([^"]+)"', detail)
+web.post(f'/agents/{agent2}/grants', data={'csrf_token': csrf(f'/agents/{agent2}'),
+                                            'grant': [v for v, on, a, g in cells if on or (a == 'lab_slow' and g == 'lab')]})
+slow = one('deb1', 'lab_slow')
+time.sleep(1)
+running = sh_in('debian', "ps -eo args | grep -c '^sleep 4321'").stdout.strip()
+check('timeout: the run is reported as timed out and the command is no longer running on the server',
+      slow.get('status') == 'timed_out' and running == '0', json.dumps(slow)[:600] + f' still running: {running}')
+# --- end of more_actions.py checks ---
 
 
 if USE_VMS:
