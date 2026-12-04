@@ -367,7 +367,8 @@ if [ -n "$c" ] && command -v docker >/dev/null 2>&1 && docker inspect "$c" >/dev
 elif [ -f "$f" ]; then O=$(tail -n "$N" "$f"); W="$f (stderr of $p)";
 else u=$(sed -n 's#^0::/.*/\([^/]*\.service\)$#\1#p' /proc/$p/cgroup | head -n 1); [ -n "$u" ] || { echo "FAIL cannot find where process $p logs: give the log file instead"; exit 1; };
 O=$(journalctl -u "$u" --since "-${H}h" -o cat --no-pager 2>/dev/null | tail -n "$N"); W="journal of $u"; fi;;
-*) [ -f "$S" ] || { echo "FAIL no file $S"; exit 1; }; O=$(tail -n "$N" "$S"); W="$S";; esac;
+*) [ -f "$S" ] || { echo "FAIL no file $S"; exit 1; };
+[ "$(readlink -f -- "$S")" = "$S" ] || { echo "FAIL $S is a link to $(readlink -f -- "$S"): give the real file"; exit 1; }; O=$(tail -n "$N" "$S"); W="$S";; esac;
 [ -n "$O" ] || { echo "INFO no log lines in $W"; exit 0; };
 echo "INFO $(printf '%s\n' "$O" | grep -c .) lines read from $W";
 R=$(printf '%s\n' "$O" | awk 'function flush() {if (tb && ex != "" && typ !~ /SystemExit$/) {k = typ " at " ((af != "") ? af : fr); c[k]++; e[k] = ex ((af != "" && af != fr) ? " (raised in " fr ")" : "")} tb = 0; ex = ""}
@@ -411,7 +412,7 @@ done
 
 _PY_ENV = _sh(r'''K=python;''' + _PROC_FUNCS + _PY_VER + r'''
 T=<<target>>;
-case $T in /*) VE=$T; [ -x "$T/bin/python" ] || { echo "FAIL $T has no bin/python: not a virtualenv"; exit 1; }; PY=$T/bin/python; U=$(stat -c %u "$T"); G=$(stat -c %g "$T"); C="";
+case $T in /*) VE=$T; [ "$(readlink -f -- "$T")" = "$T" ] || { echo "FAIL $T is a link to $(readlink -f -- "$T"): give the real folder"; exit 1; }; [ -x "$T/bin/python" ] || { echo "FAIL $T has no bin/python: not a virtualenv"; exit 1; }; PY=$T/bin/python; U=$(stat -c %u "$T"); G=$(stat -c %g "$T"); C="";
 run() { ras env PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 "$PY" "$@"; }; echo "INFO virtualenv $T";;
 *) ''' + _PICK.replace('T=<<target>>; C="";', 'C="";') + r'''
 F=$(tr '\0' '\n' < /proc/$P/cmdline | head -n 1); VE=""; for v in "${F%/bin/*}" "${EXE%/bin/*}"; do [ -f "$R$v/pyvenv.cfg" ] && { VE=$v; break; }; done;

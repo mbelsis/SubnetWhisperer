@@ -960,7 +960,8 @@ command -v sysctl >/dev/null 2>&1 || { echo "FAIL sysctl is not available"; exit
 if [ -z "$N" ]; then echo "== settings found in the sysctl configuration files"; N=$(grep -hE '^[[:space:]]*-?[a-z][a-z0-9_./-]*[[:space:]]*=' $F 2>/dev/null | sed -E 's/[[:space:]]*=.*//; s/^[[:space:]]*-?//' | sort -u); fi;
 [ -n "$N" ] || { echo "INFO no settings in the sysctl configuration files"; exit 0; };
 for k in $N; do
-if v=$(sysctl -n "$k" 2>/dev/null); then v=$(echo $v); else v="(not available)"; fi;
+case $k in */*|*..*) continue;; esac;
+if v=$(sysctl -n -- "$k" 2>/dev/null); then v=$(echo $v); else v="(not available)"; fi;
 e=$(printf '%s' "$k" | sed 's/[.]/[.\/]/g');
 src=$(grep -lE "^[[:space:]]*-?$e[[:space:]]*=" $F 2>/dev/null | tr '\n' ' ');
 echo "INFO $k = $v${src:+   (set in: $src)}";
@@ -1182,7 +1183,7 @@ SYSTEM_ACTIONS = [
     dict(name='sysctl_show', title='Kernel settings (sysctl)', category='Fleet configuration', use_sudo=True,
          command_template=_SYSCTL_SHOW,
          parameters=[{'name': 'names', 'type': 'pattern', 'allow_empty': True, 'default': '', 'max_length': 256,
-                      'regex': r'(|[a-z][a-z0-9_./-]{0,80}(?:[ ,][a-z][a-z0-9_./-]{0,80}){0,19})',
+                      'regex': r'(|(?!.*\.\.)[a-z][a-z0-9_.-]{0,80}(?:[ ,][a-z][a-z0-9_.-]{0,80}){0,19})',
                       'description': 'Settings to show, e.g. vm.swappiness,net.core.somaxconn (empty: every '
                                      'setting found in the sysctl configuration files)'}],
          description='Current value of kernel settings and the configuration files that set them. REC sysctl '

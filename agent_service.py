@@ -27,9 +27,10 @@ import compose_guard
 import nginx_guard
 import ir_analysis
 import ssh_utils
-from agent_actions import (ArgumentError, DEFAULT_POLICY, MAX_TEXT_BYTES, PHASE1_STARTER_NAMES,
-                           STARTER_ACTIONS, check_command_policy, check_path_rules, path_denied,
-                           render_command, stdin_parameter, validate_arguments, wrap_sudo)
+from agent_actions import (ArgumentError, CHANGE_RISKS, DEFAULT_POLICY, MAX_TEXT_BYTES, PATH_CHANGED_EXIT,
+                           PATH_CHANGED_MARK, PHASE1_STARTER_NAMES, STARTER_ACTIONS, check_command_policy,
+                           check_path_rules, guard_command, path_denied, render_command, stdin_parameter,
+                           validate_arguments, wrap_sudo)
 from app import app as flask_app, db
 from models import (Action, ActionRun, AgentGrant, AgentToken, AuditEvent, CredentialSet, Host,
                     HostGroup, PolicyRule, get_setting, set_setting)
@@ -60,6 +61,8 @@ AGENT_MAX_OUTPUT_BYTES = _env_int('AGENT_MAX_OUTPUT_BYTES', 64 * 1024, minimum=1
 # Bulk runs: hosts per run_action_on_hosts call, and how many run at the same time
 AGENT_MAX_HOSTS_PER_CALL = _env_int('AGENT_MAX_HOSTS_PER_CALL', 1000)
 AGENT_PARALLEL_HOSTS = _env_int('AGENT_PARALLEL_HOSTS', 20)
+# Critical actions (isolate a host, kill a process, lock an account): hosts per call
+AGENT_CRITICAL_MAX_HOSTS = _env_int('AGENT_CRITICAL_MAX_HOSTS', 5)
 # Staged rollout of write actions in bulk runs: the first hosts (canary) run first and must
 # succeed before the others start, then waves; 0 canary hosts turns staging off
 AGENT_ROLLOUT_CANARY_HOSTS = _env_int('AGENT_ROLLOUT_CANARY_HOSTS', 2, minimum=0)
@@ -71,6 +74,8 @@ AGENT_WRITE_FAILURE_WINDOW_MINUTES = _env_int('AGENT_WRITE_FAILURE_WINDOW_MINUTE
 WRITE_RESUME_KEY = 'write_failures_reset:{}'
 # Timeout of the short checks run before an action (path resolution, reading a compose file)
 SSH_CHECK_TIMEOUT = 15
+# The host stops a command at its timeout; we wait this much longer before hanging up
+SSH_TIMEOUT_GRACE = 15
 
 
 class AgentDenied(Exception):
@@ -208,8 +213,42 @@ class _ConcurrencyLimiter:
             self._running[agent_id] = max(self._running[agent_id] - 1, 0)
 
 
+class _HostChanges:
+    """One change at a time per host: two edits of the same server at once (two agents, or one
+    agent twice) would overwrite each other. In memory, like the limits above (one MCP process)."""
+
+    def __init__(self):
+        self._busy = {}
+        self._lock = threading.Lock()
+
+    def acquire(self, host_id, what):
+        """None when the host is free (and now taken), else what is running on it."""
+        with self._lock:
+            if host_id in self._busy:
+                return self._busy[host_id]
+            self._busy[host_id] = what
+            return None
+
+    def release(self, host_id):
+        with self._lock:
+            self._busy.pop(host_id, None)
+
+
 rate_limiter = _RateLimiter()
 concurrency_limiter = _ConcurrencyLimiter()
+host_changes = _HostChanges()
+
+
+def halt_reason(agent_id):
+    """Why runs of this agent must stop now, or None. Asked again before every host of a bulk
+    run: the kill switch and revoking a token must also stop a rollout that is under way."""
+    db.session.expire_all()  # read the current rows, not this session's copies
+    if kill_switch_on():
+        return 'agent access is switched off by an administrator (kill switch)'
+    agent = db.session.get(AgentToken, agent_id)
+    if agent is None or agent.status() != 'active':
+        return 'the agent token is no longer valid'
+    return None
 
 
 def deny(agent, source_ip, reason, tool, host=None, action=None):
@@ -342,10 +381,11 @@ def tool_list_groups(agent, source_ip):
     check_call_allowed(agent, source_ip, 'list_groups')
     grants = _usable_grants(agent)
     groups = HostGroup.query.filter(HostGroup.id.in_(list(grants))).order_by(HostGroup.name).all() if grants else []
+    usable = {h.id for h in visible_hosts(agent)}  # not disabled, not protected
     return {'groups': [{
         'name': g.name,
         'description': g.description or '',
-        'hosts': sum(1 for h in g.hosts if h.enabled),
+        'hosts': sum(1 for h in g.hosts if h.id in usable),
         'actions': sorted(a.name for a in grants[g.id].values()),
     } for g in groups]}
 
@@ -418,12 +458,18 @@ def tool_analyze_batches(agent, source_ip, batch_ids, window_minutes=20, min_hos
     if not runs:
         deny(agent, source_ip, 'no runs of yours with these batch ids', tool)
     host_ids = {r.host_id for r in runs if r.host_id}
-    own_users = {}
+    own_users = defaultdict(set)
     if host_ids:
-        for name, username in (db.session.query(Host.name, CredentialSet.username)
-                               .join(CredentialSet, Host.credential_set_id == CredentialSet.id)
-                               .filter(Host.id.in_(host_ids))):
-            own_users[name] = username
+        import host_repository
+        names = dict(db.session.query(Host.id, Host.name).filter(Host.id.in_(host_ids)))
+        per_host = host_repository.credential_ids(list(host_ids))
+        for host_id, primary in db.session.query(Host.id, Host.credential_set_id).filter(Host.id.in_(host_ids)):
+            per_host.setdefault(host_id, [])
+            if primary:
+                per_host[host_id] = list(per_host[host_id]) + [primary]
+        users = dict(db.session.query(CredentialSet.id, CredentialSet.username))
+        for host_id, cred_ids in per_host.items():
+            own_users[names.get(host_id)].update(users[c] for c in cred_ids if users.get(c))
     result = ir_analysis.analyze(
         [{'host': r.host_name, 'action': r.action_name, 'stdout': r.stdout or ''} for r in runs],
         window_minutes=window_minutes, min_hosts=min_hosts, own_users=own_users)
@@ -455,6 +501,7 @@ def _prepare(agent, source_ip, tool, action, arguments, host_name=None):
     text_def = stdin_parameter(definitions)
     return {
         'action_id': action.id, 'action_name': action.name, 'use_sudo': bool(action.use_sudo),
+        'change': action.risk in CHANGE_RISKS,
         'timeout': action.timeout_seconds or 30,
         'max_output': min(action.max_output_bytes or AGENT_MAX_OUTPUT_BYTES, AGENT_MAX_OUTPUT_BYTES),
         'definitions': definitions, 'values': values, 'command': command,
@@ -538,7 +585,7 @@ def paused_write_actions(agent_id):
         return {}
     rows = (db.session.query(ActionRun.action_name, db.func.count(ActionRun.id))
             .join(Action, Action.name == ActionRun.action_name)
-            .filter(ActionRun.agent_token_id == agent_id, Action.risk == 'write',
+            .filter(ActionRun.agent_token_id == agent_id, Action.risk.in_(CHANGE_RISKS),
                     ActionRun.requested_at >= _failure_window_start(agent_id),
                     db.or_(ActionRun.status == 'timed_out',
                            db.and_(ActionRun.status == 'failed', ActionRun.exit_status.isnot(None))))
@@ -552,7 +599,7 @@ def resume_write_actions(agent_id):
 
 
 def failure_budget_refusal(agent, action):
-    if action.risk != 'write' or not AGENT_WRITE_FAILURE_LIMIT:
+    if action.risk not in CHANGE_RISKS or not AGENT_WRITE_FAILURE_LIMIT:
         return None
     n = write_failures(agent.id, action.name)
     if n < AGENT_WRITE_FAILURE_LIMIT:
@@ -566,7 +613,7 @@ def failure_budget_refusal(agent, action):
 def _waves(targets, action):
     """Host waves for a bulk run: write actions on more hosts than the canary run in stages."""
     canary = AGENT_ROLLOUT_CANARY_HOSTS
-    if action.risk != 'write' or not canary or len(targets) <= canary:
+    if action.risk not in CHANGE_RISKS or not canary or len(targets) <= canary:
         return [targets], False
     rest = targets[canary:]
     size = AGENT_ROLLOUT_WAVE_HOSTS
@@ -601,8 +648,12 @@ def _clip(text, limit):
 
 
 def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=None, arguments=None,
-                             max_output_per_host=2000):
-    """Run one action on many hosts in parallel; returns a compact result per host."""
+                             max_output_per_host=2000, verify_action=None, verify_arguments=None):
+    """Run one action on many hosts in parallel; returns a compact result per host.
+
+    verify_action: a read action run on every changed host after each wave of a change; the
+    rollout stops when it fails anywhere (a change can exit 0 and still break the service).
+    """
     tool = 'run_action_on_hosts'
     check_call_allowed(agent, source_ip, tool)
     action = Action.query.filter_by(name=action_name).first() if isinstance(action_name, str) else None
@@ -625,6 +676,22 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
     if len(names) > AGENT_MAX_HOSTS_PER_CALL:
         deny(agent, source_ip, f'too many hosts ({len(names)}); the limit per call is '
              f'{AGENT_MAX_HOSTS_PER_CALL}', tool, None, action_name)
+    if action.risk == 'critical' and len(names) > AGENT_CRITICAL_MAX_HOSTS:
+        deny(agent, source_ip, f'{action.name} is a critical action: at most {AGENT_CRITICAL_MAX_HOSTS} hosts '
+             f'per call ({len(names)} given). Name the hosts it is needed on', tool, None, action_name)
+    verify = verify_plan = None
+    if verify_action:
+        verify = Action.query.filter_by(name=verify_action).first() if isinstance(verify_action, str) else None
+        if action.risk not in CHANGE_RISKS:
+            deny(agent, source_ip, 'verify_action is for write actions: it checks each host after the change',
+                 tool, None, action_name)
+        if verify is None or not verify.enabled or verify.risk != 'read' or \
+                not any(verify.id in actions for actions in grants.values()):
+            deny(agent, source_ip, 'verify_action must be a read action you were granted', tool, None,
+                 str(verify_action)[:64])
+        verify_plan = _prepare(agent, source_ip, tool, verify, verify_arguments)
+    # plain values: the worker threads must not touch this thread's database objects
+    verify_id, verify_name = (verify.id, verify.name) if verify_plan else (None, None)
     paused = failure_budget_refusal(agent, action)
     if paused:
         deny(agent, source_ip, paused, tool, None, action_name)
@@ -668,10 +735,11 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
             with flask_app.app_context():
                 try:
                     host = db.session.get(Host, host_id)
-                    if host is None:  # deleted after the checks above
+                    halted = halt_reason(ref.id)
+                    if host is None or halted:  # deleted, or access withdrawn, after the checks above
                         name = id_names[host_id]
                         return name, False, {'host': name, 'status': 'refused',
-                                             'error': 'the host no longer exists'}
+                                             'error': halted or 'the host no longer exists'}
                     run = run_on_host(ref, source_ip, host, plan, rules, batch_id=batch_id, audit_each=False)
                     return run.host_name, change_failed(run), {
                         'host': run.host_name, 'run_id': run.id, 'status': run.status,
@@ -681,7 +749,31 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
                 finally:
                     db.session.remove()
 
+        def check(host_id):
+            """The verify action on one changed host: (name, passed, short result)."""
+            with flask_app.app_context():
+                try:
+                    host = db.session.get(Host, host_id)
+                    name = id_names[host_id]
+                    reason = halt_reason(ref.id) or (None if host is not None else 'the host no longer exists')
+                    if not reason and verify_id not in {a.id for a in actions_for_host(agent_row(), host)}:
+                        reason = f'no grant for {verify_name} on this host'
+                    reason = reason or host_refusal(host, verify_plan, rules)
+                    if reason:
+                        return name, False, {'action': verify_name, 'status': 'refused', 'error': reason}
+                    run = run_on_host(ref, source_ip, host, verify_plan, rules, batch_id=batch_id, audit_each=False)
+                    return name, run.status == 'succeeded', {
+                        'action': verify_name, 'run_id': run.id, 'status': run.status,
+                        'exit_status': run.exit_status, 'error': run.error_message,
+                        'stdout': _clip(run.stdout, min(limit, 1000))}
+                finally:
+                    db.session.remove()
+
+        def agent_row():
+            return db.session.get(AgentToken, ref.id)
+
         id_names = {h.id: h.name for h in found.values()}
+        name_ids = {name: host_id for host_id, name in id_names.items()}
         stop = None
         done_waves = 0
         try:
@@ -690,14 +782,33 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
                          parameters=plan['public_values'])
             with ThreadPoolExecutor(max_workers=min(AGENT_PARALLEL_HOSTS, len(targets))) as pool:
                 for index, wave in enumerate(waves):
+                    halted = halt_reason(agent.id) if index else None
+                    if halted:
+                        stop = halted
+                        for host_id in [h for w in waves[index:] for h in w]:
+                            name = id_names[host_id]
+                            results[name] = {'host': name, 'status': 'skipped', 'error': 'rollout stopped: ' + stop}
+                        break
                     outcomes = list(pool.map(work, wave))
                     done_waves += 1
                     for name, _failed, result in outcomes:
                         results[name] = result
+                    unverified = []
+                    if verify_plan:
+                        changed = [name_ids[n] for n, _f, r in outcomes if r['status'] == 'succeeded']
+                        for name, passed, result in pool.map(check, changed):
+                            results[name]['verify'] = result
+                            if not passed:
+                                unverified.append(name)
+                    if unverified:
+                        stop = (f'{verify_name} failed after the change on ' + ', '.join(unverified[:10]) +
+                                ': look at these hosts before changing more')
                     if not staged or index == len(waves) - 1:
                         continue
                     failed = [name for name, f, _r in outcomes if f]
-                    if index == 0 and (failed or not any(r['status'] == 'succeeded' for _n, _f, r in outcomes)):
+                    if stop:
+                        pass
+                    elif index == 0 and (failed or not any(r['status'] == 'succeeded' for _n, _f, r in outcomes)):
                         stop = ('the canary hosts did not all succeed (' + ', '.join(
                             f"{n}: {r['status']}" for n, _f, r in outcomes) + '): the other hosts were not changed')
                     elif AGENT_WRITE_FAILURE_LIMIT and write_failures(agent.id, action.name) >= AGENT_WRITE_FAILURE_LIMIT:
@@ -711,9 +822,9 @@ def tool_run_action_on_hosts(agent, source_ip, action_name, hosts=None, group=No
                         break
         finally:
             concurrency_limiter.release(agent.id)
-        if staged:
+        if staged or stop:
             skipped = sum(len(w) for w in waves[done_waves:])
-            rollout = {'staged': True, 'canary': [id_names[h] for h in waves[0]], 'waves': len(waves),
+            rollout = {'staged': staged, 'canary': [id_names[h] for h in waves[0]], 'waves': len(waves),
                        'waves_run': done_waves, 'stopped': bool(stop), 'reason': stop, 'skipped': skipped}
             agent_logger.log(logging.WARNING if stop else logging.INFO,
                              "agent=%s ip=%s event=rollout batch=%s action=%s hosts=%s waves=%s/%s stopped=%s "
@@ -773,7 +884,14 @@ def run_on_host(agent, source_ip, host, plan, rules, batch_id=None, audit_each=T
 
     commands, paths = policy_for(rules, host.id, {g.id for g in host.groups})
     client = None
+    locked = False
     try:
+        if plan['change']:
+            busy = host_changes.acquire(host.id, plan['action_name'])
+            if busy:
+                raise _Refused(f"another change ({busy}) is running on this host: wait for it to finish, "
+                               f"then check the host before trying again")
+            locked = True
         import host_repository
         # The host's credential sets in order, the one that worked last time first
         order = host_repository.credential_ids([host.id]).get(host.id) or [host.credential_set_id]
@@ -852,7 +970,17 @@ def run_on_host(agent, source_ip, host, plan, rules, batch_id=None, audit_each=T
                     raise _Refused("the new nginx configuration adds settings that reach outside the "
                                    "web server, which the current file does not have: " + '; '.join(added))
 
-        res = remote(plan['command'], plan['text'], timeout=plan['timeout'], max_bytes=plan['max_output'])
+        started = time.monotonic()
+        res = remote(guard_command(plan['command'], plan['timeout'],
+                                   [(plan['values'][name], real) for name, real in resolved.items()],
+                                   shell='sh' if plan['use_sudo'] else '"${SHELL:-sh}"'),
+                     plan['text'], timeout=plan['timeout'] + SSH_TIMEOUT_GRACE, max_bytes=plan['max_output'])
+        if res['exit_status'] == PATH_CHANGED_EXIT and PATH_CHANGED_MARK in res['stderr']:
+            raise _Refused("a path of this action was re-pointed on the host between the check and the "
+                           "run (" + scrub(res['stderr'].strip())[:200] + "): nothing was run")
+        # 124: stopped by timeout(1) on the host; 137: it had to be killed
+        if res['exit_status'] in (124, 137) and time.monotonic() - started >= plan['timeout']:
+            res['timed_out'] = True
         run.stdout = scrub(res['stdout'])
         run.stderr = scrub(res['stderr'])
         run.exit_status = res['exit_status']
@@ -866,6 +994,8 @@ def run_on_host(agent, source_ip, host, plan, rules, batch_id=None, audit_each=T
     except Exception as e:
         run.status, run.error_message = 'failed', scrub(str(e)) or type(e).__name__
     finally:
+        if locked:
+            host_changes.release(host.id)
         if client is not None:
             client.close()
         run.finished_at = datetime.utcnow()

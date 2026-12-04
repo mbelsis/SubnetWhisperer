@@ -104,6 +104,7 @@
             <select class="form-select" id="risk" name="risk">
                 <option value="read" {% if form.risk == 'read' %}selected{% endif %}>read: only looks</option>
                 <option value="write" {% if form.risk == 'write' %}selected{% endif %}>write: changes things</option>
+                <option value="critical" {% if form.risk == 'critical' %}selected{% endif %}>critical: can cut a server off or stop what runs on it (few hosts per call)</option>
             </select>
             <div class="form-text">Choose <strong>write</strong> if the command changes anything on the server. Write actions run
                 on many servers in stages (a few first, the rest only if those worked) and are paused for an agent when they

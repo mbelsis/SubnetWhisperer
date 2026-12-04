@@ -257,7 +257,9 @@ async def run_action(host: str, action: str, ctx: Context,
 async def run_action_on_hosts(action: str, ctx: Context, group: str | None = None,
                               hosts: list[str] | None = None,
                               parameters: dict[str, Any] | None = None,
-                              max_output_per_host: int = 2000) -> dict[str, Any]:
+                              max_output_per_host: int = 2000,
+                              verify_action: str | None = None,
+                              verify_parameters: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run one action on many hosts in parallel: every host of a group, and/or a list of
     host names. Returns a summary of statuses and one short result per host (stdout cut
     to max_output_per_host characters, 200-16000); use get_run(run_id) for a host's full
@@ -269,9 +271,16 @@ async def run_action_on_hosts(action: str, ctx: Context, group: str | None = Non
     succeeded, then run in waves. The rollout stops when changes keep failing; hosts not
     run are listed with status skipped, and the result has a rollout object with the
     reason. Put hosts you know well first. After repeated failures a write action is paused
-    for you until an administrator resumes it: report the failed hosts to the user."""
+    for you until an administrator resumes it: report the failed hosts to the user.
+
+    verify_action (with verify_parameters): a read action that proves the change worked, e.g.
+    http_check or service_diagnose. The server runs it on every changed host after each wave
+    and stops the rollout when it fails anywhere; each result then has a verify object. Use
+    it for every change on more than a few hosts: a change can succeed and still break the
+    service. Only one change runs on a host at a time, and actions with risk "critical" take
+    a few hosts per call. The kill switch stops a rollout between hosts."""
     return await _call(ctx, agent_service.tool_run_action_on_hosts, action, hosts, group,
-                       parameters, max_output_per_host)
+                       parameters, max_output_per_host, verify_action, verify_parameters)
 
 
 @mcp.tool(annotations=READ_ONLY)

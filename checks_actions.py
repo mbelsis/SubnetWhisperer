@@ -116,6 +116,7 @@ _DIR = r'(?!.*\.\.)(?!/var/lib/docker)/(?:var|opt|srv|home|tmp|data|usr|mnt)(?:/
 
 _DISK_HOGS = _sh(r'''
 D=<<path>>; m=<<min_size_mb>>; [ -d "$D" ] || { echo "FAIL $D is not a folder"; exit 1; };
+[ "$(readlink -f -- "$D")" = "$D" ] || { echo "FAIL $D is a link to $(readlink -f -- "$D"): give the real folder"; exit 1; };
 df -hP "$D" | awk 'NR == 2 {printf "== %s: %s used of %s (%s), %s free, mounted on %s\n", $1, $3, $2, $5, $4, $6}';
 df -iP "$D" | awk 'NR == 2 && $5 + 0 > 90 {print "WARN " $5 " of inodes used: too many small files"}';
 echo "== largest folders (2 levels, this filesystem only)";

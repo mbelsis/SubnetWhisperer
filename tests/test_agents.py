@@ -247,6 +247,25 @@ class PolicyAndComposeTestCase(unittest.TestCase):
         with self.assertRaises(self.aa.ArgumentError):
             self.aa._check_value({'name': 'f', 'type': 'path', 'allowed_prefixes': ['/']}, '//etc/shadow')
 
+    def test_allowed_values_and_sysctl_names(self):
+        check = self.aa._check_value
+        d = {'name': 'servers', 'type': 'pattern', 'regex': r'[A-Za-z0-9., *-]+', 'allowed': ['10.0.0.53', '*.corp.example']}
+        self.assertEqual(self.aa.validate_parameter_definitions([d]), [])
+        for ok in ('10.0.0.53', 'ns1.corp.example', '10.0.0.53,ns2.corp.example', 'ns1.corp.example ns2.corp.example'):
+            self.assertEqual(check(d, ok), ok)
+        for bad in ('8.8.8.8', '10.0.0.53,8.8.8.8', 'corp.example.evil.net'):
+            with self.assertRaisesRegex(self.aa.ArgumentError, 'administrator allows'):
+                check(d, bad)
+        self.assertTrue(self.aa.validate_parameter_definitions([dict(d, allowed=[])]))
+        # sysctl reads /proc/sys/<name>: a name must not walk out of it (old sysctl follows ../)
+        show = next(a for a in self.aa.STARTER_ACTIONS if a['name'] == 'sysctl_show')
+        self.assertEqual(self.aa.validate_arguments(show['parameters'], {'names': 'vm.swappiness,net.ipv4.ip_forward'}),
+                         {'names': 'vm.swappiness,net.ipv4.ip_forward'})
+        for bad in ('kernel/../../../etc/shadow', 'kernel..', 'net/ipv4/ip_forward'):
+            with self.assertRaises(self.aa.ArgumentError):
+                self.aa.validate_arguments(show['parameters'], {'names': bad})
+        self.assertIn("exec \"$@\" sh -c 'uptime'", self.aa.guard_command('uptime', 30).replace("-c uptime", "-c 'uptime'"))
+
     def test_masking_covers_quoted_values_tokens_and_secrets(self):
         from security_utils import mask_sensitive_data as mask
         for text in ("PASSWORD='hunter2 with space' next", 'password: "hunter2 two" x', 'token=hunter2',
@@ -334,15 +353,23 @@ class PolicyAndComposeTestCase(unittest.TestCase):
 
     def test_security_audit_actions(self):
         security = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Security audit']
-        self.assertEqual(len(security), 21)  # 14 audits + security_defender + 6 service hardening checks
+        # 14 audits + security_defender + 6 service hardening checks + 5 in more_actions.py
+        self.assertEqual(len(security), 26)
         ir = [a for a in self.aa.STARTER_ACTIONS if a.get('category') == 'Incident investigation']
-        self.assertEqual(len(ir), 21)
+        self.assertEqual(len(ir), 31)
+        containment = {'ir_process_control', 'ir_quarantine_file', 'ir_restore_file'}
         for spec in ir:
             with self.subTest(action=spec['name']):
                 # investigation only reads; preserving evidence writes one archive under /var/tmp
-                expected = 'write' if spec['name'] == 'ir_preserve_evidence' else 'read'
+                # containment changes the host on purpose: critical, never with a policy exemption
+                expected = ('critical' if spec['name'] in containment else
+                            'write' if spec['name'] == 'ir_preserve_evidence' else 'read')
                 self.assertEqual(spec.get('risk', 'read'), expected)
-                self.assertEqual(self.aa.validate_exemptions(spec.get('policy_exempt_paths', []), 'read'), [])
+                if expected == 'critical':
+                    self.assertFalse(spec.get('policy_exempt_paths'))
+                    self.assertIn('sha256', [p['name'] for p in spec['parameters']])
+                else:
+                    self.assertEqual(self.aa.validate_exemptions(spec.get('policy_exempt_paths', []), 'read'), [])
                 self.assertNotIn('authorized_keys"; cat', spec['command_template'])
         for spec in security:
             with self.subTest(action=spec['name']):
@@ -597,6 +624,66 @@ class OpsActionsTestCase(unittest.TestCase):
         for name, values in bad:
             with self.subTest(action=name, values=values), self.assertRaises(self.aa.ArgumentError):
                 check(specs[name]['parameters'], values)
+
+    def test_more_actions(self):
+        """more_actions.py: logs, databases, Docker, extra audits, investigation and containment."""
+        from more_actions import MORE_ACTIONS
+        self.assertEqual(len(MORE_ACTIONS), 30)
+        names = {a['name'] for a in self.aa.STARTER_ACTIONS}
+        self.assertEqual(len(names), len(self.aa.STARTER_ACTIONS))  # no name used twice
+        changes = {'service_reload': 'write', 'journal_vacuum': 'write', 'ir_process_control': 'critical',
+                   'ir_quarantine_file': 'critical', 'ir_restore_file': 'critical'}
+        for spec in MORE_ACTIONS:
+            with self.subTest(action=spec['name']):
+                self.assertIn(spec['name'], names)
+                self.assertEqual(spec.get('risk', 'read'), changes.get(spec['name'], 'read'))
+                self.assertEqual(self.aa.validate_action(spec['name'], spec['command_template'],
+                                                         spec.get('parameters', []))[0], [])
+                for p in spec.get('parameters', []):
+                    self.assertNotEqual(p['type'], 'text')  # every value is an enum, a number, a path or a pattern
+        specs = {a['name']: a for a in MORE_ACTIONS}
+
+        def check(name, values):
+            try:
+                self.aa.validate_arguments(specs[name]['parameters'], values)
+            except self.aa.ArgumentError as e:
+                return [str(e)]
+            return []
+
+        self.assertEqual(check('ir_ioc_search', {'kind': 'address', 'value': '203.0.113.7'}), [])
+        self.assertTrue(check('ir_ioc_search', {'kind': 'address', 'value': '1.2.3.4; id'}))
+        self.assertTrue(check('ir_ioc_search', {'kind': 'text', 'value': '-rf'}))
+        self.assertTrue(check('ir_process_control', {'pid': 1, 'sha256': 'a' * 64, 'do': 'kill'}))
+        self.assertTrue(check('ir_process_control', {'pid': 50, 'sha256': 'xyz', 'do': 'kill'}))
+        self.assertEqual(check('ir_process_control', {'pid': 50, 'sha256': 'a' * 64, 'do': 'freeze'}), [])
+        self.assertTrue(check('ir_quarantine_file', {'file': '/usr/bin/ls', 'sha256': 'a' * 64}))
+        self.assertTrue(check('log_search', {'file': '/etc/shadow', 'text': 'root'}))
+        # isolating a host, blocking an address and locking an account need commands the default
+        # policy denies: they are deliberately not built in
+        self.assertFalse({'ir_isolate_host', 'ir_block_address', 'ir_lock_account'} & names)
+
+    def test_key_reach_and_ioc_findings(self):
+        fp = 'SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG'
+        runs = [{'host': 'jump', 'action': 'ir_lateral_movement',
+                 'stdout': f'REC\tprivkey\tpath=/root/.ssh/id_ed25519\tuser=root\tfp={fp}\tflag=key_no_passphrase'},
+                {'host': 'jump', 'action': 'ir_ssh_keys', 'stdout': f'REC\tkey\tuser=root\tfp={fp}'}]
+        runs += [{'host': f'db{i}', 'action': 'ir_ssh_keys', 'stdout': f'REC\tkey\tuser=postgres\tfp={fp}'}
+                 for i in range(2)]
+        runs.append({'host': 'db0', 'action': 'ir_ioc_search',
+                     'stdout': 'REC\tioc\tkind=address\tvalue=203.0.113.7\twhere=log /var/log/x\tflag=ioc_match'})
+        runs += [{'host': h, 'action': 'config_fingerprint',
+                  'stdout': f'REC\tconfig\tname=/etc/ssh/sshd_config\tsha256={v}'}
+                 for h, v in (('jump', 'aaaa'), ('db0', 'aaaa'), ('db1', 'bbbb'))]
+        import ir_analysis
+        result = ir_analysis.analyze(runs)
+        reach = [f for f in result['findings'] if f['kind'] == 'key_reach']
+        self.assertEqual(len(reach), 1)
+        self.assertEqual(reach[0]['severity'], 'high')
+        self.assertEqual(sorted(reach[0]['hosts']), ['db0', 'db1', 'jump'])
+        ioc = [f for f in result['findings'] if f['kind'] == 'flag:ioc_match']
+        self.assertEqual((ioc[0]['severity'], ioc[0]['hosts']), ('high', ['db0']))
+        drift = [i for i in result['inventory'] if i['setting'] == '/etc/ssh/sshd_config settings (sha256)']
+        self.assertEqual([v['count'] for v in drift[0]['values']], [2, 1])
 
     def test_app_actions(self):
         """Docker Swarm, Java and Python: read-only, pass the default deny policy, strict parameters."""
@@ -982,8 +1069,23 @@ class AgentAccessTestCase(unittest.TestCase):
             calls.setdefault('hosts', []).append(ip)
             return client, attempts[0]
 
+        def plain(command):
+            """The command without the guard added when it is sent (timeout on the host, path
+            re-check): what the tests compare. Returns (command, whether it is the action itself)."""
+            words = shlex.split(command)
+            sudo = bool(words) and words[0] == 'sudo'
+            guard = words[-1] if sudo else command
+            if 'exec "$@"' not in guard:
+                return command, False
+            inner = re.sub(r'^(?:\[ "\$\(readlink -f -- .*?exit 97; \}; )+', '', shlex.split(guard)[-1])
+            return (command[:command.index(' sh -c ')] + ' sh -c ' + shlex.quote(inner)) if sudo else inner, True
+
         def run_command(c, command, timeout=None, stdin_data=None, max_bytes=None):
-            if 'readlink -f -- ' in command:
+            sent = command
+            command, is_action = plain(command)
+            if is_action:
+                calls['sent'] = sent
+            elif 'readlink -f -- ' in command:
                 calls['checks'].append(command)
                 # Like the real readlink -f: a path that is no symlink resolves to itself
                 words = shlex.split(command)
@@ -991,7 +1093,7 @@ class AgentAccessTestCase(unittest.TestCase):
                 target = '' if readlink_fails else (symlinks or {}).get(asked, asked)
                 return {'exit_status': 0 if target else 1, 'stdout': target + '\n' if target else '',
                         'stderr': '', 'timed_out': False}
-            if files is not None and "cat -- " in command and 'mktemp' not in command:
+            if not is_action and files is not None and "cat -- " in command and 'mktemp' not in command:
                 calls['checks'].append(command)
                 content = next((text for path, text in files.items() if path in command), None)
                 return {'exit_status': 0 if content is not None else 1, 'stdout': content or '',
@@ -2761,6 +2863,104 @@ class AgentAccessTestCase(unittest.TestCase):
         self.assertIn('canary hosts did not all succeed', result['rollout']['reason'])
         self.assertEqual(sorted(connected), ['10.0.0.11', '10.0.0.12'])  # the others were never touched
         self.assertIn('run.rollout_stopped', self.audit_actions())
+
+    def verify_lab(self, broken=()):
+        """staged_lab where the change always succeeds and `uptime` (the check) fails on `broken`."""
+        self.staged_lab()
+        with self.app.app_context():  # granted in setUp, but disabled
+            self.models.Action.query.filter_by(name='uptime_load').one().enabled = True
+            self.db.session.commit()
+        bad = {f'10.0.0.{10 + int(h[3:])}' for h in broken}
+        seen = []
+
+        def run_command(c, command, timeout=None, stdin_data=None, max_bytes=None):
+            check = 'uptime' in command
+            seen.append((c.ip, 'check' if check else 'change'))
+            fail = check and c.ip in bad
+            return {'exit_status': 1 if fail else 0, 'stdout': 'down\n' if fail else 'OK\n', 'stderr': '',
+                    'timed_out': False}
+
+        p = mock.patch.object(self.svc.ssh_utils, 'run_command', side_effect=run_command)
+        p.start()
+        self.addCleanup(p.stop)
+        return seen
+
+    def test_verify_action_stops_a_rollout_that_breaks_hosts(self):
+        seen = self.verify_lab(broken={'web2'})
+        result = self.call('run_action_on_hosts', 'disk_usage', ['web1', 'web2', 'web3', 'web4'], None, None, 2000,
+                           'uptime_load', None)
+        by_host = {r['host']: r for r in result['results']}
+        self.assertEqual({h: r['status'] for h, r in by_host.items()},
+                         {'web1': 'succeeded', 'web2': 'succeeded', 'web3': 'skipped', 'web4': 'skipped'})
+        self.assertEqual(by_host['web1']['verify']['status'], 'succeeded')
+        self.assertEqual(by_host['web2']['verify']['status'], 'failed')
+        self.assertIn('uptime_load failed after the change on web2', result['rollout']['reason'])
+        self.assertNotIn(('10.0.0.13', 'change'), seen)
+        # it passes everywhere: every host is changed and checked
+        seen.clear()
+        result = self.call('run_action_on_hosts', 'disk_usage', ['web3', 'web4', 'web5'], None, None, 2000,
+                           'uptime_load', None)
+        self.assertEqual(result['summary'], {'succeeded': 3})
+        self.assertEqual(sorted(seen).count(('10.0.0.15', 'check')), 1)
+        # only a read action the agent was granted can be the check, and only for a change
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'must be a read action you were granted'):
+            self.call('run_action_on_hosts', 'disk_usage', ['web1'], None, None, 2000, 'disk_usage', None)
+        with self.assertRaisesRegex(self.svc.AgentDenied, 'verify_action is for write actions'):
+            self.call('run_action_on_hosts', 'uptime_load', ['web1'], None, None, 2000, 'uptime_load', None)
+
+    def test_kill_switch_stops_a_rollout_under_way(self):
+        self.staged_lab()
+        calls = []
+
+        def run_command(c, command, timeout=None, stdin_data=None, max_bytes=None):
+            calls.append(c.ip)
+            with self.app.app_context():
+                self.svc.set_kill_switch(True)  # an administrator pulls it while the canary runs
+            return {'exit_status': 0, 'stdout': 'OK\n', 'stderr': '', 'timed_out': False}
+
+        with mock.patch.object(self.svc.ssh_utils, 'run_command', side_effect=run_command), \
+                mock.patch.object(self.svc, 'AGENT_ROLLOUT_CANARY_HOSTS', 1):
+            result = self.call('run_action_on_hosts', 'disk_usage', ['web1', 'web2', 'web3'], None, None, 2000)
+        self.assertEqual([r['status'] for r in result['results']], ['succeeded', 'skipped', 'skipped'])
+        self.assertIn('kill switch', result['rollout']['reason'])
+        self.assertEqual(calls, ['10.0.0.11'])
+
+    def test_one_change_at_a_time_per_host_and_critical_actions_take_few_hosts(self):
+        self.staged_lab()
+        with self.app.app_context():
+            host_id = self.models.Host.query.filter_by(name='web1').one().id
+        self.assertIsNone(self.svc.host_changes.acquire(host_id, 'nginx_config_write'))
+        try:
+            result = self.call('run_action', 'web1', 'disk_usage', {})
+            self.assertEqual(result['status'], 'refused')
+            self.assertIn('another change (nginx_config_write) is running', result['error'])
+        finally:
+            self.svc.host_changes.release(host_id)
+        self.assertEqual(self.call('run_action', 'web1', 'disk_usage', {})['status'], 'succeeded')
+        self.assertIsNone(self.svc.host_changes.acquire(host_id, 'x'))  # released after the run
+        self.svc.host_changes.release(host_id)
+        with self.app.app_context():
+            self.models.Action.query.filter_by(name='disk_usage').one().risk = 'critical'
+            self.db.session.commit()
+        with mock.patch.object(self.svc, 'AGENT_CRITICAL_MAX_HOSTS', 2):
+            with self.assertRaisesRegex(self.svc.AgentDenied, 'critical action: at most 2 hosts'):
+                self.call('run_action_on_hosts', 'disk_usage', ['web1', 'web2', 'web3'], None, None, 2000)
+            result = self.call('run_action_on_hosts', 'disk_usage', ['web1', 'web2'], None, None, 2000)
+        self.assertEqual(result['summary'], {'succeeded': 2})
+
+    def test_command_is_sent_with_a_host_side_timeout_and_path_recheck(self):
+        calls = self.fake_ssh()
+        self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/syslog'})
+        self.assertIn('set -- "$t" -k 5 30', calls['sent'])
+        self.assertIn('readlink -f -- /var/log/syslog', calls['sent'])
+        # the link was re-pointed between the check and the run: nothing ran
+        with mock.patch.object(self.svc.ssh_utils, 'run_command', side_effect=lambda c, command, **kw: (
+                {'exit_status': 0, 'stdout': '/var/log/syslog\n', 'stderr': '', 'timed_out': False}
+                if 'exec "$@"' not in command else
+                {'exit_status': 97, 'stdout': '', 'stderr': 'sw-path-changed: /var/log/syslog\n', 'timed_out': False})):
+            result = self.call('run_action', 'web1', 'tail_log', {'file': '/var/log/syslog'})
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('re-pointed', result['error'])
 
     def test_failure_budget_pauses_a_write_action_until_resumed(self):
         self.staged_lab(failing={'web3', 'web4', 'web5'})

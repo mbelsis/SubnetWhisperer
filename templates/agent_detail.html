@@ -41,7 +41,7 @@
                 <tbody>
                 {% for a in actions %}
                 <tr>
-                    <td>{{ a.name }} {% if a.risk == 'write' %}<span class="badge bg-danger">write</span>{% endif %} {% if a.exempt_paths() %}<span class="badge bg-primary" title="{{ a.exempt_paths()|join(', ') }}">policy exempt</span>{% endif %} {% if a.use_sudo %}<span class="badge bg-warning text-dark">root</span>{% endif %}
+                    <td>{{ a.name }} {% if a.risk == 'write' %}<span class="badge bg-danger">write</span>{% elif a.risk == 'critical' %}<span class="badge bg-dark border border-danger text-danger">critical</span>{% endif %} {% if a.exempt_paths() %}<span class="badge bg-primary" title="{{ a.exempt_paths()|join(', ') }}">policy exempt</span>{% endif %} {% if a.use_sudo %}<span class="badge bg-warning text-dark">root</span>{% endif %}
                         {% if not a.enabled %}<span class="badge bg-secondary">disabled</span>{% endif %}</td>
                     {% for g in groups %}
                     <td class="text-center"><input class="form-check-input" type="checkbox" name="grant" value="{{ g.id }}:{{ a.id }}" {% if (g.id, a.id) in granted %}checked{% endif %} aria-label="{{ a.name }} on {{ g.name }}"></td>

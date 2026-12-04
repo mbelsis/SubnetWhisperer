@@ -37,7 +37,7 @@
 {% for category, actions in categories.items() %}
 {% set cid = 'cat-' ~ loop.index %}
 {% set n_enabled = actions|selectattr('enabled')|list|length %}
-{% set n_write = actions|selectattr('risk', 'equalto', 'write')|list|length %}
+{% set n_write = actions|rejectattr('risk', 'equalto', 'read')|list|length %}
 {% set n_update = actions|selectattr('name', 'in', changed)|list|length %}
 <div class="accordion-item action-category" data-category="{{ category }}">
     <h2 class="accordion-header">
@@ -63,7 +63,7 @@
         <td><strong>{{ a.name }}</strong>{% if a.name in changed %} <span class="badge bg-info" title="Differs from the built-in version in this release">update</span>{% endif %}<br><small class="text-muted">{{ a.title }}</small></td>
         <td><code class="small" title="Open the action to see the full command">{{ a.command_template|truncate(140, True, '…') }}</code></td>
         <td>{% for p in a.parameter_definitions() %}<span class="badge bg-secondary me-1">{{ p.name }}: {{ p.type }}</span>{% endfor %}</td>
-        <td>{% if a.risk == 'write' %}<span class="badge bg-danger">write</span>{% else %}<span class="badge bg-info">read</span>{% endif %}
+        <td>{% if a.risk == 'write' %}<span class="badge bg-danger">write</span>{% elif a.risk == 'critical' %}<span class="badge bg-dark border border-danger text-danger">critical</span>{% else %}<span class="badge bg-info">read</span>{% endif %}
             {% if a.use_sudo %}<span class="badge bg-warning">sudo</span>{% endif %}
             {% if a.exempt_paths() %}<span class="badge bg-primary" title="May read paths the deny policy protects: {{ a.exempt_paths()|join(', ') }}">policy exempt</span>{% endif %}</td>
         <td>{% if a.enabled %}<span class="badge bg-success">enabled</span>{% else %}<span class="badge bg-secondary">disabled</span>{% endif %}</td>

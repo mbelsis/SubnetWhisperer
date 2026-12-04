@@ -317,6 +317,7 @@ All settings are environment variables. [.env.example](.env.example) documents e
 | `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8765` | Where the MCP server listens (`python mcp_server.py`) |
 | `MCP_ALLOWED_HOSTS` | *(empty)* | Host names the MCP server answers to (e.g. `mcp.example.com,mcp.example.com:*`). Empty: localhost only when bound to localhost, any host otherwise (every request still needs a token) |
 | `AGENT_MAX_OUTPUT_BYTES` | `65536` | Output returned to an agent per stream (stdout, stderr) |
+| `AGENT_CRITICAL_MAX_HOSTS` | `5` | Hosts in one bulk call of an agent action with risk `critical` (ending a process, quarantining a file) |
 | `MCP_AUTH_FAILURES_PER_IP` | `20` | Failed token checks from one address before it is refused for 15 minutes |
 | `DOCKER_LOG_MAX_SIZE` / `DOCKER_LOG_MAX_FILE` | `10m` / `5` | Size limit of the containers' own Docker logs |
 | `START_SCHEDULER` | `true` | Set to `false` to disable the background scheduler |

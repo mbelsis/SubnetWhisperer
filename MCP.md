@@ -215,7 +215,7 @@ all hosts. Each reset is audited as `action.reset_builtin`, with the fields that
 
 ### 5.2 Security audit actions
 
-All 21 are read-only and run as root. Their output lines start with `OK`, `WARN`, `FAIL` or `INFO`, so a person or an agent can scan them. `security_audit` checks the most important item of each area in one call and ends with `== summary: N FAIL, N WARN, N OK`. Run it on a whole group with `run_action_on_hosts`, then use the detail actions where it finds problems:
+All 21 (and the 5 more in section 5.5.1) are read-only and run as root. Their output lines start with `OK`, `WARN`, `FAIL` or `INFO`, so a person or an agent can scan them. `security_audit` checks the most important item of each area in one call and ends with `== summary: N FAIL, N WARN, N OK`. Run it on a whole group with `run_action_on_hosts`, then use the detail actions where it finds problems:
 
 | Action | Checks |
 |---|---|
@@ -253,8 +253,8 @@ Output that looks like a secret (`password: ...`) is masked like all output. Cro
 
 ### 5.3 Incident investigation actions
 
-20 read-only actions help a security team find signs of a break-in on many servers at once,
-plus `ir_preserve_evidence`, which saves volatile evidence. The read-only ones change nothing: no process is killed, no service restarted, nothing that would warn an attacker.
+27 read-only actions help a security team find signs of a break-in on many servers at once,
+plus `ir_preserve_evidence`, which saves volatile evidence, and three containment actions (below). The read-only ones change nothing: no process is killed, no service restarted, nothing that would warn an attacker.
 Each prints human lines (`OK`, `WARN`, `FAIL`, `INFO`) and **records** for correlation:
 
 ```
@@ -320,6 +320,39 @@ evidence lines, not key material or password hashes.
 **Limits.** A rootkit can make a server lie to `ps`, `ss`, `ls` and `sha256sum`: a clean result
 is weaker evidence than a dirty one, and differences between servers are the strongest signal.
 Log lines and file names may be written by an attacker; the agent treats them as data.
+
+#### More investigation actions
+
+| Action | Parameters | What it answers |
+|---|---|---|
+| `ir_ioc_search` | `kind` (`sha256`, `address`, `domain`, `file_name`, `text`), `value` | Is this indicator anywhere on the server: running programs, files in the usual drop places, connections, logs (also rotated), 30 days of journal, configuration, scheduled jobs, shell histories. Run it on the whole fleet. Matches are flagged `ioc_match`. |
+| `ir_file_detail` | `file` | One file in depth: the four timestamps, attributes, SUID and capabilities, SHA-256 and MD5, the package it belongs to and whether it still matches, whether it runs now, addresses written in a program. Never the content. |
+| `ir_timeline` | `from_hours_ago`, `to_hours_ago` | One list in time order: files written or moved, logins, sudo commands, account changes, services, crashes, packages. |
+| `ir_rootkit_checks` | | Asks the same question two ways: hidden processes and ports, forced libraries, known rootkit traces, hidden folder entries, immutable system files, eBPF programs. |
+| `ir_audit_search` | `what`, `since`, `user` | Events from the auditd log (`ausearch`). |
+| `ir_lateral_movement` | | Outbound SSH, tunnels, forwarded agents, private keys on the host (fingerprint, passphrase or not), known hosts, attack tools. |
+| `ir_user_activity` | `user`, `days` | One account: groups, sudo rights, logins, processes, keys, scheduled jobs, files written, suspicious history lines. |
+
+`analyze_batches` adds a **`key_reach`** finding when a private key found by
+`ir_lateral_movement` on one host is accepted (`ir_ssh_keys`) on other hosts.
+
+#### Containment actions (risk `critical`)
+
+| Action | Parameters | What it does |
+|---|---|---|
+| `ir_process_control` | `pid`, `sha256`, `do` (`freeze`, `resume`, `kill`) | Freezes, resumes or ends one process. The SHA-256 of its program must match, so a reused process number is refused. `kill` first saves the process details and a copy of the program under `/var/tmp` (root only). System processes are refused. |
+| `ir_quarantine_file` | `file`, `sha256` | Moves a file to `/var/lib/subnet-whisperer/quarantine` with no permissions and records where it was. Refuses links, files of a package and a hash that does not match. Only under `/tmp`, `/var/tmp`, `/dev/shm`, `/home`, `/var/www`, `/srv`, `/opt`, `/usr/local` and the cron folders. |
+| `ir_restore_file` | `sha256` | Puts a quarantined file back. Nothing is overwritten. |
+
+Like every action, they do nothing until you grant them to an agent for a group. Grant them
+to an incident response agent only. A bulk call accepts at most `AGENT_CRITICAL_MAX_HOSTS`
+hosts (default 5) for a `critical` action.
+
+**Not built in, on purpose:** isolating a host from the network, blocking an address, locking
+an account and removing an SSH key. They need firewall and account commands or paths that the
+default deny policy forbids (`iptables`, `nft`, `usermod`, `passwd`, `/home/*/.ssh/`). If you
+want an agent to do them, write the action yourself (section 5.6) and allow exactly that
+command on exactly those hosts in the deny policy (section 7): that decision stays with you.
 
 ### 5.4 Application troubleshooting: Docker Swarm, Java and Python
 
@@ -462,6 +495,28 @@ changed.
 SSH keys and `sshd` settings are not offered: they live under `/etc/ssh/` and
 `/home/*/.ssh/`, which the default deny policy protects for every action that writes.
 
+### 5.5.1 More troubleshooting, database, Docker and audit actions
+
+| Action | Risk | What it shows or does |
+|---|---|---|
+| `log_search` | read | Lines of one file under `/var/log/` that contain a text, with context lines; also rotated and compressed copies |
+| `journal_search` | read | The systemd journal by unit, text, priority and hours |
+| `recent_changes` | read | What changed in the last hours: packages, configuration files, units, restarts, reboots, logins |
+| `io_pressure` | read | Disk saturation per device, I/O pressure, the processes reading and writing most |
+| `storage_health` | read | SMART, RAID, filesystem errors, read-only mounts, inodes |
+| `path_trace` | read | Route to a host: hops, where it stops, MTU |
+| `timer_status` | read | systemd timers and cron jobs: last run and result |
+| `postgres_health`, `mysql_health`, `redis_health` | read | Connections against the limit, long queries, locks, replication, memory. Statistics only, never table data |
+| `docker_inspect` | read | One container's configuration; environment values are hidden |
+| `docker_disk_usage`, `docker_events` | read | What fills Docker's disk; what Docker did in the last hours |
+| `service_reload` | write | Tests the configuration, then reloads one of a fixed list of services |
+| `journal_vacuum` | write | Shrinks the journal to a chosen size |
+| `security_sudoers` | read | Every sudo rule and what makes it dangerous |
+| `security_patch_status` | read | Kernel and reboot state, pending CVEs, programs still running replaced libraries, end-of-life releases |
+| `security_secrets_exposure` | read | Private keys and credential files other users can read. Places only, never content |
+| `security_boot_integrity` | read | Secure Boot, kernel lockdown, disk and swap encryption |
+| `config_fingerprint` | read | A hash of each main configuration file (comments ignored). With `analyze_batches`, the inventory shows which hosts differ |
+
 ### 5.6 Creating your own action
 
 Go to **AI Agents › Actions › New action** and fill in:
@@ -505,6 +560,18 @@ Parameters:
 Optional keys for all types: `description` (shown to the agent) and `default`. A `pattern`
 parameter can also have `"allow_empty": true`, for optional values such as a version. Give it
 `"default": ""` as well.
+
+A `pattern` parameter can carry **`"allowed"`**: a list of up to 200 values, with `*` and `?`
+as wildcards. The value must then also match one of them. For a value that is a list
+(separated by spaces or commas), every item must match. Use it to narrow a built-in action
+without rewriting it: for example `"allowed": ["*.internal.example.com", "10.20.*"]` on the
+`target` of `net_check` and `http_check` keeps an agent from probing anything else, and
+`"allowed": ["net.ipv4.*", "vm.swappiness"]` on `sysctl_set` limits which settings it can
+change.
+
+**Risk** is `read`, `write` or `critical`. `write` and `critical` are both changes: staged
+rollout, the failure budget, one change at a time per host. `critical` is for actions that end
+processes or take data away: a bulk call accepts only `AGENT_CRITICAL_MAX_HOSTS` hosts.
 
 **Template rules**, enforced when you save:
 - Write a placeholder as a separate word (`tail -n {lines} -- {file}`) or after an assignment
@@ -710,12 +777,23 @@ Resume, the pause ends by itself once enough failures have left the window.
 | `AGENT_ROLLOUT_WAVE_HOSTS` | `20` | Hosts per wave after the canary |
 | `AGENT_WRITE_FAILURE_LIMIT` | `5` | Failed changes of one write action by one agent before it is paused. `0` turns the budget off. |
 | `AGENT_WRITE_FAILURE_WINDOW_MINUTES` | `60` | The window for the limit |
+| `AGENT_CRITICAL_MAX_HOSTS` | `5` | Hosts in one bulk call of a `critical` action |
 
 They are environment variables, read at start. Set them for both the MCP server and the web
 app (the agent's page uses the limit to show paused actions), then restart both.
 
 For risky changes on a large fleet, use a smaller wave (for example `5`) and a lower failure
 limit. To change a few lab servers quickly, set `AGENT_ROLLOUT_CANARY_HOSTS=0`.
+
+**Verification.** A bulk call can name a `verify_action`: a read action granted to the agent
+(for example `service_status` or `http_check`), with `verify_parameters`. It runs on each
+changed host right after the change. A host where it fails counts as failed, and the rollout
+stops there, even when the change itself reported success.
+
+**Other protections for changes.** Only one change runs on a host at a time; a second one is
+refused until the first ends. The [kill switch](#14-emergency-stop-and-revoking) and revoking
+the token stop a rollout between hosts, not only new calls. Every command runs under a
+timeout on the server itself, so it ends there even if the connection is lost.
 
 **What staging does not do.** It does not undo changes already made on hosts that ran before
 the stop. Each write action handles that on its own host. It does not replace testing a new
@@ -985,7 +1063,7 @@ immediately. Agents that already installed the zip need the new version.
 | `list_hosts` | `group`, `limit` (≤1000, default 200), `offset` | `total` and hosts: name, description, groups, actions |
 | `list_actions` | | Actions: name, title, category, description, parameters, `risk`, `runs_as_root`, `policy_exemptions`, timeout |
 | `run_action` | `host`, `action`, `parameters` | Run record: `run_id`, `status`, `exit_status`, `stdout`, `stderr`, `truncated`, `command`, `error`, timing |
-| `run_action_on_hosts` | `action`, `group` and/or `hosts`, `parameters`, `max_output_per_host` (200–16000) | `batch_id`, `summary` of statuses, one short result per host; for write actions on more hosts than the canary, `rollout` (canary, waves, stopped and why; hosts not run are `skipped`) |
+| `run_action_on_hosts` | `action`, `group` and/or `hosts`, `parameters`, `max_output_per_host` (200–16000), `verify_action`, `verify_parameters` | `batch_id`, `summary` of statuses, one short result per host; for write actions on more hosts than the canary, `rollout` (canary, waves, stopped and why; hosts not run are `skipped`) |
 | `get_run` | `run_id` | The full run record, including full output |
 | `list_runs` | `status`, `limit`, `batch_id` | The agent's own recent runs, without output |
 | `analyze_batches` | `batch_ids` (1–50), `window_minutes` (default 20), `min_hosts` (default 3) | Findings across hosts from the records of the agent's own runs: incident investigation (section 5.3) and fleet checks (section 5.5). Also `inventory` (which hosts have which value of a setting: DNS servers, time servers, timezone, syslog target, agent versions; for the same host, a later batch wins), `hashes_to_check`, and a summary by severity |
@@ -1082,6 +1160,7 @@ Set these in `.env` (see `.env.example`):
 | `AGENT_PARALLEL_HOSTS` | `20` | Hosts run at the same time in a bulk call |
 | `AGENT_ROLLOUT_CANARY_HOSTS` | `2` | Write actions in a bulk call: hosts that must succeed before the others start (`0` turns staging off) |
 | `AGENT_ROLLOUT_WAVE_HOSTS` | `20` | Write actions in a bulk call: hosts per wave after the canary |
+| `AGENT_CRITICAL_MAX_HOSTS` | `5` | Hosts in one bulk call of a `critical` action |
 | `AGENT_WRITE_FAILURE_LIMIT` | `5` | Failed changes of one write action by one agent before it is paused for that agent (`0` turns it off) |
 | `AGENT_WRITE_FAILURE_WINDOW_MINUTES` | `60` | Window for the failure limit |
 | `ACTION_RUN_RETENTION_DAYS` | keep all | Delete finished runs older than this |

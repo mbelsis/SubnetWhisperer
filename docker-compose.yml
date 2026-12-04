@@ -49,6 +49,7 @@ x-app-environment: &app-environment
   AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-0}
   ACTION_RUN_RETENTION_DAYS: ${ACTION_RUN_RETENTION_DAYS:-0}
   AGENT_MAX_OUTPUT_BYTES: ${AGENT_MAX_OUTPUT_BYTES:-65536}
+  AGENT_CRITICAL_MAX_HOSTS: ${AGENT_CRITICAL_MAX_HOSTS:-5}
 
 # Limit Docker's own container logs (default json-file driver has no limit).
 # The app also writes a rotating log file to ./logs (LOG_TO_FILE).

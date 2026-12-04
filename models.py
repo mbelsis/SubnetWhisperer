@@ -507,7 +507,7 @@ class Action(db.Model):
     command_template = db.Column(db.Text, nullable=False)
     parameters = db.Column(db.Text, default='[]', nullable=False)  # JSON list of definitions
     use_sudo = db.Column(db.Boolean, default=False, nullable=False)
-    risk = db.Column(db.String(10), default='read', nullable=False)  # read | write
+    risk = db.Column(db.String(10), default='read', nullable=False)  # read | write | critical
     category = db.Column(db.String(64))  # groups actions in the UI and for agents
     timeout_seconds = db.Column(db.Integer, default=30, nullable=False)
     max_output_bytes = db.Column(db.Integer)  # optional, below AGENT_MAX_OUTPUT_BYTES

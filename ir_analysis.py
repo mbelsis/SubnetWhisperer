@@ -47,6 +47,7 @@ RARITY_KEYS = {
     'proc': (('exe',), 'program running'),
     'suid': (('path',), 'SUID/SGID file'),
     'cap': (('path', 'caps'), 'file capability'),
+    'sudo': (('who', 'rule'), 'sudo rule'),
 }
 
 # Flags set by actions, with the severity they get when reported
@@ -70,6 +71,9 @@ FLAG_SEVERITY = {
     'expired': 'medium', 'expires_soon': 'low',
     # security_tls_ports (checks_actions.py)
     'old_tls': 'medium', 'weak_cipher': 'high', 'weak_key': 'medium',
+    # ir_ioc_search, ir_rootkit_checks, ir_lateral_movement (more_actions.py)
+    'ioc_match': 'high', 'rootkit_sign': 'high', 'hidden_port': 'high', 'attack_tool': 'high',
+    'agent_socket': 'medium', 'key_no_passphrase': 'medium', 'outbound_ssh': 'low',
 }
 
 # ir_web_attacks categories that can break in (answered with 2xx: check whether they worked)
@@ -93,9 +97,15 @@ INVENTORY_KEYS = {
     ('sysctl', 'value'): 'value',
     ('banner', 'sha256'): 'content (sha256)',
     ('tls', 'sha256'): 'certificate (sha256)',
+    ('config', 'sha256'): 'settings (sha256)',
+    ('patch', 'kernel'): 'running kernel',
+    ('patch', 'reboot_needed'): 'reboot needed',
+    ('patch', 'release'): 'release',
+    ('boot', 'secure_boot'): 'Secure Boot',
+    ('boot', 'root_encrypted'): 'root filesystem encrypted',
 }
 # Kinds whose records describe one named item each: the inventory groups them per name
-_NAMED_KINDS = ('agent', 'agent_update', 'sysctl', 'banner', 'tls')
+_NAMED_KINDS = ('agent', 'agent_update', 'sysctl', 'banner', 'tls', 'config')
 
 
 def parse_records(text):
@@ -234,6 +244,12 @@ def _account_findings(changes, window, min_hosts):
     return findings
 
 
+def _is_own(own_users, host, user):
+    """own_users: {host: user name, or a collection of user names} that Subnet Whisperer logs in with."""
+    names = own_users.get(host)
+    return user == names if isinstance(names, str) or names is None else user in names
+
+
 def _login_findings(logins, window, min_hosts, own_users):
     findings = []
     accepted = [r for r in logins if r['result'] == 'accepted' and r['ts']]
@@ -251,7 +267,7 @@ def _login_findings(logins, window, min_hosts, own_users):
                 best = events[start:end + 1]
         hosts = {e['host'] for e in best}
         if len(hosts) >= min_hosts:
-            own = all(own_users.get(e['host']) == user for e in best)
+            own = all(_is_own(own_users, e['host'], user) for e in best)
             sources = sorted({e['src'] for e in best if e['src']})
             minutes = int(window.total_seconds() // 60)
             findings.append(_finding(
@@ -271,7 +287,7 @@ def _login_findings(logins, window, min_hosts, own_users):
     for src, events in by_src.items():
         hosts = {e['host'] for e in events}
         users = sorted({e['user'] for e in events})
-        own = all(own_users.get(e['host']) == e['user'] for e in events)
+        own = all(_is_own(own_users, e['host'], e['user']) for e in events)
         if len(hosts) >= 2 and not own:
             public = _is_public(src)
             findings.append(_finding(
@@ -357,6 +373,33 @@ def _webattack_findings(attacks, min_hosts):
                 'high' if _is_public(ip) and answered else 'medium', 'web_attack_multi_host',
                 f"{ip} attacked {len(hosts)} web servers ({total} requests: {', '.join(cats)})",
                 hosts, evidence, source=ip))
+    return findings
+
+
+def _key_reach_findings(per_host):
+    """A private key kept on one host (ir_lateral_movement) that other hosts accept (ir_ssh_keys)."""
+    accepted = defaultdict(set)  # fingerprint -> {(host, user)}
+    for host, records in per_host.items():
+        for kind, fields in records:
+            if kind == 'key' and fields.get('fp', '').startswith('SHA256:'):
+                accepted[fields['fp']].add((host, fields.get('user', '?')))
+    findings = []
+    for host, records in per_host.items():
+        for kind, fields in records:
+            fp = fields.get('fp', '')
+            if kind != 'privkey' or fp not in accepted:
+                continue
+            reach = sorted(h for h in accepted[fp] if h[0] != host)
+            if not reach:
+                continue
+            open_key = 'key_no_passphrase' in fields.get('flag', '')
+            targets = sorted({h for h, _ in reach})
+            findings.append(_finding(
+                'high' if open_key else 'medium', 'key_reach',
+                f"the private key {fields.get('path', '?')} on {host} "
+                f"({'no passphrase' if open_key else 'passphrase protected'}) logs in to {len(targets)} other "
+                f"hosts: whoever controls {host} can reach them",
+                [host] + targets, [f"{h} as {u}" for h, u in reach][:40], fp=fp))
     return findings
 
 
@@ -504,6 +547,7 @@ def analyze(runs, window_minutes=20, min_hosts=3, rare_fraction=0.2, own_users=N
     findings += _webattack_findings(attacks, min_hosts)
     hosts_reporting = {kind: set().union(*(action_hosts[a] for a in actions)) for kind, actions in kind_actions.items()}
     findings += _rarity_findings(per_host, hosts_reporting, rare_fraction)
+    findings += _key_reach_findings(per_host)
     inventory, fleet_findings = _inventory(per_host, action_hosts, kind_actions)
     findings += fleet_findings
 

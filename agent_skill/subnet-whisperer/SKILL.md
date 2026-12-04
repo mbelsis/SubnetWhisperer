@@ -51,6 +51,16 @@ an enum must be one of the listed values).
   with a write action, the first hosts of your list are the canary and the others run only
   if the canary succeeded, then in waves. Hosts not run come back as `skipped`, and the
   result's `rollout` says why. Put hosts you know well first.
+- **Verify a change as part of the call.** `run_action_on_hosts` takes `verify_action` (a
+  read action you were granted, with `verify_parameters`): it runs on every changed host
+  right after the change, and a host where it fails stops the rollout. Use it for every
+  bulk change that has a natural check (`service_status` after a reload, `http_check` after
+  a web change, `net_check` after a network change).
+- **`critical` actions are the dangerous ones** (`risk` in `list_actions`): they end
+  processes or take files away. Use them only when the user asked for that exact step, on
+  the hosts named, a few hosts per call (the server limits it), and never as a first move.
+- **One change at a time per host.** A second change on a host that is still running one is
+  refused; wait for the first and try again once.
 - **When changes keep failing, stop.** After repeated failed changes the server pauses that
   write action for you (the refusal says so). Find the cause on the failed hosts with
   `get_run`, report it to the user, and do not try other actions to get the same change
@@ -83,7 +93,23 @@ problem (and on a healthy one of the same role, to compare).
 - "Disk full": `disk_hogs` on the folder. Deleted files still held open are freed only when
   the program restarts; say which program. For logs, see "Fix log rotation" below.
 - "Network problems": `network_health` (errors and drops, conntrack table, retransmissions,
-  listen queue overflows), then `net_check` to specific peers.
+  listen queue overflows), then `net_check` to specific peers. `path_trace` shows the route,
+  the hop where it stops, and the MTU.
+- "It worked yesterday": `recent_changes` (packages, configuration files, services restarted,
+  reboots, logins in the last hours) on the broken host. What changed just before the
+  problem started is the first suspect.
+- "What does the log say": `log_search` (a file under /var/log, with context lines) and
+  `journal_search` (one unit or all, by priority and time). Search for the error text or the
+  request id; do not page through whole logs.
+- "Slow disk": `io_pressure` (which device is saturated, which processes read and write) and
+  `storage_health` (SMART, RAID, filesystem errors, read-only mounts, inodes).
+- "A scheduled job did not run": `timer_status` (systemd timers and cron: last run, result).
+- "Database slow or refusing connections": `postgres_health`, `mysql_health` or
+  `redis_health` (connections against the limit, long queries, locks, replication lag,
+  memory). They read statistics only, never table data.
+- "A configuration change needs loading": `service_reload` (write; it tests the
+  configuration first and refuses to reload a broken one), with `verify_action`
+  `service_status`. "The journal fills the disk": `journal_vacuum` (write).
 Report the cause with the evidence line, and the fix as a recommendation.
 
 ### Audit server security
@@ -114,6 +140,14 @@ or `INFO`; `== title` lines start a section.
    and cache servers, `security_file_permissions`. `security_tls_ports` prints `tls_port`
    records: `analyze_batches` merges the weak ones across hosts.
 
+   Deeper checks when the user asks for them or a finding points there:
+   `security_sudoers` (who can become root and through which rule), `security_patch_status`
+   (kernel and reboot state, pending CVEs, programs still running old libraries),
+   `security_secrets_exposure` (keys and credential files other users can read; it reports
+   places only), `security_boot_integrity` (Secure Boot, disk encryption) and
+   `config_fingerprint`. Run `config_fingerprint` on a whole group and pass the batch to
+   `analyze_batches`: its `inventory` lists, per configuration file, which hosts differ.
+   A host that differs from its peers is where to look, whatever the baseline says.
    Also useful: `security_failed_logins` (brute-force attempts, with an `hours`
    parameter), `security_cron` (scheduled jobs, recent changes) and `security_suid_files`
    (slow on big disks; run it on a few hosts, not on everything at once).
@@ -175,7 +209,27 @@ restarting anything. The one exception is `ir_preserve_evidence` (one root-only 
    can browse the web, look the SHA-256 values up yourself (for example VirusTotal, CIRCL
    hashlookup, or the distribution's package checksums for that version). Send only hashes,
    never file contents, host names or addresses. Servers never call out.
-10. Report to the user:
+10. Follow what you found, with the focused actions:
+   - an address, domain, file name or hash from one host: `ir_ioc_search` on **every** group
+     you can reach. Each match is a finding flagged `ioc_match`; it tells you how far it went.
+   - a suspicious file: `ir_file_detail` (timestamps, hashes, package, whether it runs now).
+   - a moment in time (first bad login, first web-shell request): `ir_timeline` around it.
+   - a suspicious account: `ir_user_activity`.
+   - doubt about what a host reports: `ir_rootkit_checks`.
+   - hosts with auditd: `ir_audit_search`, whose log is harder to forge than text logs.
+   - where it could spread: `ir_lateral_movement` together with `ir_ssh_keys` on the group,
+     then `analyze_batches`: a `key_reach` finding names a private key kept on one host that
+     logs in to others. Check those hosts next.
+11. Containment, only when the user decides on it, and after `ir_preserve_evidence` on that
+   host. These actions are `critical`:
+   - `ir_process_control` with `do=freeze` stops a process and keeps its memory and
+     connections as evidence; prefer it to `kill`. It needs the pid and the SHA-256 of the
+     program from `ir_process_detail`, and refuses when they no longer belong together.
+   - `ir_quarantine_file` moves a file (path and SHA-256 from `ir_file_detail`) to a
+     root-only folder; `ir_restore_file` puts it back.
+   There is no action to isolate a host, block an address, lock an account or remove a key:
+   recommend those to the user, they are done by people or by actions an administrator adds.
+12. Report to the user:
    - a verdict per host: compromised (strong evidence), suspicious, or nothing found, with
      your confidence;
    - indicators of compromise: addresses, users, key fingerprints, file paths, hashes,
@@ -281,6 +335,10 @@ they are connected."
    `state=exited` with a non-zero `exit_code`.
 3. For each problem container: `docker_log_errors` (error lines) and `docker_logs` (recent
    lines) to find the cause; `docker_stats` for CPU or memory pressure.
+   `docker_inspect` shows how one container is configured (image, limits, mounts, ports,
+   restart policy, the last out-of-memory kill; environment values are hidden),
+   `docker_events` what Docker did in the last hours (kills, restarts, health changes), and
+   `docker_disk_usage` what fills the Docker disk.
 4. If a restart is the right fix: `docker_restart` for one container, or
    `docker_restart_failed` for all unhealthy or crashed containers on a host. Then run
    `docker_health` again to confirm they stay up.

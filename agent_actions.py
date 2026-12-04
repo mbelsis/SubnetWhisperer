@@ -22,7 +22,10 @@ import shlex
 from security_utils import _split_simple_commands, _strip_prefixes, _tokenize, sanitize_command
 
 PARAM_TYPES = ('enum', 'int', 'path', 'pattern', 'text')
-RISKS = ('read', 'write')
+# read: only looks. write: changes things. critical: a change that can cut a server off or stop
+# what runs on it (isolating it, killing a process, locking an account): a few hosts per call.
+RISKS = ('read', 'write', 'critical')
+CHANGE_RISKS = ('write', 'critical')
 # Longest command template an admin can save (the longest starter, agent_set_manager, is about 7000)
 MAX_TEMPLATE_LENGTH = 8000
 TEXT_CHECKS = ('compose', 'nginx', 'certificate', 'certificate_chain', 'banner')
@@ -53,7 +56,11 @@ _ALLOWED_KEYS = {
     'int': {'name', 'type', 'description', 'min', 'max', 'default'},
     'path': {'name', 'type', 'description', 'allowed_prefixes', 'name_pattern', 'default'},
     # allow_empty: the empty string is a valid value (an optional setting)
-    'pattern': {'name', 'type', 'description', 'regex', 'max_length', 'default', 'allow_empty'},
+    # allowed: the values an administrator accepts on top of the format, as a list of patterns
+    # with * (e.g. ["10.0.0.53", "*.corp.example"]). A value with several items separated by
+    # spaces or commas is accepted when every item matches. Use it for anything servers will
+    # trust: DNS and time servers, package mirrors, proxies, log targets, URLs to request.
+    'pattern': {'name', 'type', 'description', 'regex', 'max_length', 'default', 'allow_empty', 'allowed'},
     # Free text, e.g. a file's new content. Only ever sent on stdin, never on the command line.
     # check "compose": refuse new content that adds host access (see compose_guard.py)
     # check "nginx": refuse new nginx directives that reach outside the web server (nginx_guard.py)
@@ -277,6 +284,12 @@ def validate_parameter_definitions(definitions):
                 errors.append(f"{where}: max_length must be between 1 and 256.")
             if 'allow_empty' in d and not isinstance(d['allow_empty'], bool):
                 errors.append(f"{where}: allow_empty must be true or false.")
+            if 'allowed' in d and (
+                    not isinstance(d['allowed'], list) or not d['allowed'] or len(d['allowed']) > 200
+                    or not all(isinstance(v, str) and v and len(v) <= 256 and not _CONTROL_RE.search(v)
+                               for v in d['allowed'])):
+                errors.append(f"{where}: allowed must be a list of 1-200 values or patterns with * "
+                              "(max 256 characters each).")
         if 'default' in d and not any(e.startswith(where) for e in errors):
             try:
                 _check_value(d, d['default'])
@@ -333,6 +346,8 @@ def _check_value(d, value):
         raise ArgumentError("must not start with '-'")
     if not re.fullmatch(d['regex'], value):
         raise ArgumentError(f"must match the pattern {d['regex']}")
+    if d.get('allowed') and not value_allowed(value, d['allowed']):
+        raise ArgumentError("is not one of the values an administrator allows: " + ', '.join(d['allowed'][:20]))
     return value
 
 
@@ -357,6 +372,16 @@ def check_certificate_text(text, max_count=1):
             x509.load_pem_x509_certificate(block.group(0).encode('ascii'))
         except Exception:
             raise ArgumentError('contains an invalid certificate') from None
+
+
+def value_allowed(value, patterns):
+    """The whole value matches an allowed pattern, or each of its items (split on spaces and commas) does."""
+    def one(item):
+        return any(fnmatch.fnmatchcase(item, p) for p in patterns)
+    if one(value):
+        return True
+    items = [i for i in re.split(r'[ ,]+', value) if i]
+    return len(items) > 1 and all(one(i) for i in items)
 
 
 def check_path_rules(d, path):
@@ -691,6 +716,32 @@ def render_command(template, values):
     for kind, value in segments:
         parts.append(shlex.quote(str(values[value])) if kind == 'param' else value)
     return ''.join(parts)
+
+
+PATH_CHANGED_EXIT = 97
+PATH_CHANGED_MARK = 'sw-path-changed'
+
+
+def guard_command(command, timeout, resolved_paths=(), shell='sh'):
+    """The command as it is sent to a host, with two protections around it.
+
+    resolved_paths: (path as given, where it pointed when it was checked). The check and the
+    command are separate SSH requests, so someone on the host could re-point a link in
+    between; the command refuses to start when a path no longer resolves to what was checked.
+    That leaves a window of a few milliseconds instead of a network round trip.
+
+    timeout: the host stops the command itself (timeout(1), when it has one). Without it a
+    command that outlives our deadline keeps running after we hang up, and a change counted
+    as failed would still complete.
+
+    shell: what runs the command inside (sh under sudo, as before; the login shell otherwise).
+    """
+    checks = ''.join(
+        f'[ "$(readlink -f -- {shlex.quote(given)})" = {shlex.quote(real)} ] || '
+        f'{{ echo {shlex.quote(PATH_CHANGED_MARK + ": " + given)} >&2; exit {PATH_CHANGED_EXIT}; }}; '
+        for given, real in resolved_paths)
+    return ('t=$(command -v timeout) && "$t" -k 1 2 true 2>/dev/null && '
+            f'set -- "$t" -k 5 {int(timeout)} || set --; exec "$@" {shell} -c {shlex.quote(checks + command)}')
 
 
 def wrap_sudo(command, with_password):
@@ -1212,7 +1263,10 @@ from ops_actions import OPS_ACTIONS  # noqa: E402 (NGINX, agents, Defender, flee
 from checks_actions import CHECK_ACTIONS  # noqa: E402 (troubleshooting, hardening, more investigation)
 from apps_actions import APP_ACTIONS  # noqa: E402 (Docker Swarm, Java, Python)
 
-STARTER_ACTIONS = STARTER_ACTIONS + SECURITY_ACTIONS + IR_ACTIONS + OPS_ACTIONS + CHECK_ACTIONS + APP_ACTIONS
+from more_actions import MORE_ACTIONS  # noqa: E402 (more troubleshooting, audits, investigation, containment)
+
+STARTER_ACTIONS = (STARTER_ACTIONS + SECURITY_ACTIONS + IR_ACTIONS + OPS_ACTIONS + CHECK_ACTIONS + APP_ACTIONS
+                   + MORE_ACTIONS)
 
 PHASE1_STARTER_NAMES = ('disk_usage', 'memory_usage', 'uptime_load', 'os_release', 'listening_ports',
                         'service_status', 'failed_units', 'tail_log', 'recent_logins')

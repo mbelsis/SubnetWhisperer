@@ -84,6 +84,12 @@ password), the sudo rules file, and the contents of `/etc/ssh/`. These are prote
 
 ---
 
+More audit questions:
+- *"Who can become root on the database servers, and how?"*
+- *"Which servers need a reboot to finish their updates, and which CVEs are still open?"*
+- *"Are there private keys or password files lying around that everyone can read?"*
+- *"Which servers have a different SSH or sudo configuration than the rest of their group?"*
+
 ## Investigate a possible break-in
 
 **Ask for example:** *"Check the web servers for signs of a break-in."* or *"Has anyone logged
@@ -109,8 +115,33 @@ More examples:
   before looking further, so the evidence is captured as it was. It does so only on servers
   where your administrator granted this action, and lists the archives in its report.
 
+Following a lead:
+- *"We found 203.0.113.77 in the logs of web-03. Is that address anywhere else in the fleet?"*
+  The same works for a file hash, a domain or a file name.
+- *"What happened on app-02 between 02:00 and 04:00 last night?"* One list in time order:
+  files, logins, sudo commands, services, packages.
+- *"Tell me everything about the file /tmp/.x on web-03."* and *"What has the account deploy
+  done in the last two weeks?"*
+- *"If web-03 is compromised, where can the attacker go from there?"* The agent looks for
+  private keys on that server and reports which other servers accept them.
+
+Containment, only when you ask for it and your administrator granted it:
+- *"Freeze process 4242 on app-02."* The process stops but keeps its memory and connections
+  as evidence. *"Kill it"* ends it, after saving its details and a copy of the program.
+- *"Quarantine /tmp/.x on web-03."* The file is moved to a locked folder, not deleted, and can
+  be put back.
+
+The agent must name the process or file by its fingerprint as well, so it cannot hit the wrong
+one. Isolating a server, blocking an address and locking an account are not offered: the agent
+recommends them and people do them.
+
 ## Check health and fix problems
 
+- *"The shop worked yesterday. What changed on web-02 since then?"*
+- *"Search the nginx error log on the web servers for 'upstream timed out'."*
+- *"Is the database on db-01 healthy? Connections, slow queries, replication?"* For
+  PostgreSQL, MySQL or MariaDB, and Redis. The agent reads statistics, never your data.
+- *"The nightly backup did not run on app-04. Why?"* and *"Are the disks of db-02 healthy?"*
 - *"Which servers are low on disk or memory?"*
 - *"app-07 cannot reach the database db1 on port 5432. Why?"* The agent checks from app-07
   itself: does the name resolve, which route, is the port refused (nothing listening) or
@@ -219,7 +250,8 @@ What can be changed this way:
 These are not offered, on purpose:
 
 - change SSH keys or SSH server settings;
-- change the firewall;
+- change the firewall, isolate a server or block an address;
+- lock accounts or change passwords;
 - reboot or shut down servers, or delete data in bulk;
 - read password files, private keys, or anything under `/root/`;
 - run commands that were not prepared as actions.
